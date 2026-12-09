@@ -111,6 +111,8 @@ thread_local std::shared_ptr<GameThreadCtx> t_ctx_owner;
 thread_local GameThreadCtx* t_ctx_fast = nullptr;
 thread_local u64 t_ctx_session = 0;
 std::atomic<int> g_witness_ext_override{-1};
+std::atomic<bool> g_multi_draw_enabled{false};
+std::atomic<u32> g_max_multi_draw_batch{0};
 
 void FinalizePrimaryBuildBeforeClose(GameThreadCtx& ctx) noexcept {
     GameThreadCtx::Build& build = ctx.build;
@@ -124,6 +126,7 @@ void FinalizePrimaryBuildBeforeClose(GameThreadCtx& ctx) noexcept {
     const bool will_publish = build.open && span.draws != 0 && build.cmdbuf &&
                               span.dwords != 0 && build.committed_dwords == span.dwords;
     if (will_publish) {
+        FlushPendingMultiDraw(build);
         if (const vk::QueryPool qpool = SpanOcclusionQueryPool(); qpool) {
             build.occ.FinalizeBeforeEnd([&](u32 slot) { build.cmdbuf.endQuery(qpool, slot); });
         }
@@ -144,6 +147,7 @@ void FinalizePrimaryBuildBeforeClose(GameThreadCtx& ctx) noexcept {
     if (pstream->main_cb) {
         (void)pstream->main_cb.end();
     }
+    build.multi_draw.Reset();
     span.primary_stream = nullptr;
     build.cmdbuf = vk::CommandBuffer{};
     if (ctx.primary_pool) {
@@ -179,6 +183,7 @@ bool TryRecordPrimaryBuildCompute(GameThreadCtx& ctx, DcbStream& stream, u64 cs_
     if (stream.shadow.depth_control.depth_enable && stream.shadow.depth_buffer.DepthValid()) {
         rt_ranges[rt_count++] = {stream.shadow.depth_buffer.DepthAddress(), 65536ull};
     }
+    FlushPendingMultiDraw(ctx.build);
     return TryRecordStreamComputeDispatch(
         *ctx.build.primary_stream, comp_ctx, cs_ud, dim_x, dim_y, dim_z,
         std::span<const std::pair<u64, u64>>{rt_ranges.data(), rt_count});
@@ -574,13 +579,17 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
             }
             if (span_occ_ok) {
                 if (ctx.build.span.draws != 0 && ctx.build.cmdbuf) {
+                    FlushPendingMultiDraw(ctx.build);
                     const vk::QueryPool qpool = *g_span_occ.pool;
                     ctx.build.occ.CommitEventAfterDraws(
                         occ_event_addr,
                         [&](const SpanOcclusionEventRecord& rec) {
                             ctx.build.occ_recorded_events.push_back(rec);
                         },
-                        [&](u32 slot) { ctx.build.cmdbuf.endQuery(qpool, slot); });
+                        [&](u32 slot) {
+                            FlushPendingMultiDraw(ctx.build);
+                            ctx.build.cmdbuf.endQuery(qpool, slot);
+                        });
                     ctx.build.delta.CommitDraw();
                     if (hash_span) {
                         ctx.build.committed_hash = ctx.build.pending_hash;
@@ -1095,6 +1104,17 @@ bool IndirectSpanEnabled() noexcept {
            !IndirectGuard::DrawGuardEnabled(BineHost::IndirectDrawGuard());
 }
 
+bool MultiDrawEnabled() noexcept {
+    return Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_MULTI_DRAW") &&
+           Detail::g_multi_draw_enabled.load(std::memory_order_acquire);
+}
+
+u32 MaxMultiDrawBatchSize() noexcept {
+    return MultiDrawEnabled()
+               ? Detail::g_max_multi_draw_batch.load(std::memory_order_acquire)
+               : 0u;
+}
+
 bool SpanOcclusionActive() noexcept {
     return SpanOcclusionEnabled() && g_span_occ.ready.load(std::memory_order_acquire);
 }
@@ -1107,6 +1127,9 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
                         BbLayer::GpuMemory* gpu_memory,
                         VideoCore::BufferCache* buffer_cache) {
     if (!Enabled()) {
+        Detail::g_multi_draw_enabled.store(false, std::memory_order_release);
+        Detail::g_max_multi_draw_batch.store(0u, std::memory_order_release);
+        GcnV2::Spirv::SetMultiDrawRuntimeUsable(false);
         return;
     }
     if (g_initialized.load(std::memory_order_acquire)) {
@@ -1178,6 +1201,18 @@ void RecorderInitialize(const Instance& instance, Scheduler& scheduler,
                     "prep=%d; plan IDs will be unavailable)\n",
                     int(V2Ready::GpuFlatPrepUsable()), int(V2Ready::GpuPrepAvailable()));
     }
+    const bool multi_draw_usable =
+        !bb_env_off("BB_GAME_VK_DIRECT_MULTI_DRAW") &&
+        instance.IsMultiDrawSupported() &&
+        instance.SupportsShaderDrawParameters() &&
+        instance.MaxMultiDrawCount() >= 2u;
+    g_multi_draw_enabled.store(multi_draw_usable, std::memory_order_release);
+    g_max_multi_draw_batch.store(
+        multi_draw_usable
+            ? std::min<u32>(instance.MaxMultiDrawCount(), MultiDrawCoalescer::kMaxBatch)
+            : 0u,
+        std::memory_order_release);
+    GcnV2::Spirv::SetMultiDrawRuntimeUsable(multi_draw_usable);
     g_recorder_shutting_down.store(false, std::memory_order_relaxed);
     const u64 sess = g_session.fetch_add(1, std::memory_order_acq_rel) + 1u;
     g_initialized.store(true, std::memory_order_release);
@@ -1194,6 +1229,9 @@ void RecorderShutdown() noexcept {
     }
     g_active_session.store(0ull, std::memory_order_release);
     g_recorder_shutting_down.store(true, std::memory_order_release);
+    g_multi_draw_enabled.store(false, std::memory_order_release);
+    g_max_multi_draw_batch.store(0u, std::memory_order_release);
+    GcnV2::Spirv::ResetMultiDrawRuntimeUsable();
     g_headless_test_mode.store(false, std::memory_order_release);
     g_initialized.store(false, std::memory_order_release);
     // Invalidates every thread's cached `t_ctx` before its context is destroyed.

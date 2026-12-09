@@ -218,6 +218,9 @@ struct Counters {
     std::atomic<u64> other_non_contig{0};
     std::atomic<u64> other_invalid{0};
     std::atomic<u64> other_dcb_switch{0};
+    std::atomic<u64> multidraw_batches{0};
+    std::atomic<u64> multidraw_draws{0};
+    std::atomic<u64> multidraw_saved_cmds{0};
     std::atomic<u64> other_imported_switch{0};
     /// OnSubmitGfx found another thread's context with an open span inside the submitted range.
     std::atomic<u64> other_ctx_open_at_submit{0};
@@ -555,6 +558,8 @@ extern thread_local std::shared_ptr<GameThreadCtx> t_ctx_owner;
 extern thread_local GameThreadCtx* t_ctx_fast;
 extern thread_local u64 t_ctx_session;
 extern std::atomic<int> g_witness_ext_override;
+extern std::atomic<bool> g_multi_draw_enabled;
+extern std::atomic<u32> g_max_multi_draw_batch;
 
 /// BB_GAME_VK_DIRECT_PROFILE: time spent on the game threads' recording path. Per-context plain
 /// u64 counters (written under ctx_mutex, read by Report) instead of one atomic shared by every
@@ -754,6 +759,8 @@ struct GameThreadCtx {
         u64 last_hw_vb_first_block = 0;
         u64 last_hw_vb_end_block = 0;
         u32 last_emitted_draw_id = ~0u;
+        bool multi_draw_dedup_draw_id = false;
+        MultiDrawCoalescer multi_draw{};
 
         /// BB_GAME_VK_HOTPATH_V3: O(1) generation-stamped exact dedup for `span.mirror_refs`
         /// (replaces O(N^2) linear scan on every VB/IB/indirect draw; 0 B in PT_TLS).
@@ -1075,6 +1082,7 @@ struct GameThreadCtx {
         kSessSeedDirtyPages    = 1ull << 52,
         kSessReadVbMirrors     = 1ull << 53,
         kSessDirtyFastPath     = 1ull << 54,
+        kSessMultiDraw         = 1ull << 55,
         kSessInitialized       = 1ull << 63,
     };
     u64 session_flags = 0;
@@ -1737,5 +1745,56 @@ inline void DeferPrimarySpanRetire(Scheduler& scheduler, GameThreadCtx* owner,
             }
         });
 }
+
+
+namespace Detail {
+
+extern Counters g_count;
+
+struct VkCmdMultiDrawSink {
+    vk::CommandBuffer cmd{};
+
+    void PushDrawId(vk::PipelineLayout layout, u32 offset, u32 row_id) const noexcept {
+        cmd.pushConstants(layout, AllGraphicsStageBits, offset, sizeof(u32), &row_id);
+    }
+    void DrawIndexed(u32 index_count, u32 instance_count, u32 first_index, s32 vertex_offset,
+                     u32 first_instance) const noexcept {
+        cmd.drawIndexed(index_count, instance_count, first_index, vertex_offset, first_instance);
+    }
+    void Draw(u32 vertex_count, u32 instance_count, u32 first_vertex,
+              u32 first_instance) const noexcept {
+        cmd.draw(vertex_count, instance_count, first_vertex, first_instance);
+    }
+    void DrawMultiIndexed(u32 draw_count, const vk::MultiDrawIndexedInfoEXT* infos,
+                          u32 instance_count, u32 first_instance) const noexcept {
+        cmd.drawMultiIndexedEXT(draw_count, infos, instance_count, first_instance,
+                                static_cast<u32>(sizeof(vk::MultiDrawIndexedInfoEXT)), nullptr);
+    }
+    void DrawMulti(u32 draw_count, const vk::MultiDrawInfoEXT* infos, u32 instance_count,
+                   u32 first_instance) const noexcept {
+        cmd.drawMultiEXT(draw_count, infos, instance_count, first_instance,
+                         static_cast<u32>(sizeof(vk::MultiDrawInfoEXT)));
+    }
+};
+
+inline void FlushPendingMultiDraw(GameThreadCtx::Build& build) noexcept {
+    if (!build.multi_draw.HasPending()) {
+        return;
+    }
+    if (!build.cmdbuf) {
+        build.multi_draw.Reset();
+        return;
+    }
+    MultiDrawCoalescer::Stats stats{};
+    build.multi_draw.Flush(VkCmdMultiDrawSink{build.cmdbuf}, build.last_emitted_draw_id,
+                           build.multi_draw_dedup_draw_id, &stats);
+    if (stats.batches != 0u) {
+        g_count.multidraw_batches.fetch_add(stats.batches, std::memory_order_relaxed);
+        g_count.multidraw_draws.fetch_add(stats.draws, std::memory_order_relaxed);
+        g_count.multidraw_saved_cmds.fetch_add(stats.saved_cmds, std::memory_order_relaxed);
+    }
+}
+
+} // namespace Detail
 
 } // namespace Vulkan::GameVkDirect

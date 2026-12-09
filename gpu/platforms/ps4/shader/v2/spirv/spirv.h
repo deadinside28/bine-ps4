@@ -67,6 +67,13 @@ inline std::atomic<u8>& PassParamsBdaRuntimeState() noexcept {
     static std::atomic<u8> state{0};
     return state;
 }
+/// 0 = not initialized by GameVkDirect runtime (defaults to false so standalone unit tests keep
+/// stable pre-MultiDraw SPIR-V unless ReadyInfo::SetMultiDraw(true) or SetMultiDrawRuntimeUsable(true)
+/// is active); 1 = runtime disabled; 2 = runtime active.
+inline std::atomic<u8>& MultiDrawRuntimeState() noexcept {
+    static std::atomic<u8> state{0};
+    return state;
+}
 } // namespace detail
 
 inline void SetPassParamsBdaRuntimeUsable(bool usable) noexcept {
@@ -85,12 +92,39 @@ inline void ResetPassParamsBdaRuntimeUsable() noexcept {
     return !bb_env_off("BB_PASS_PARAMS_BDA");
 }
 
+inline void SetMultiDrawRuntimeUsable(bool usable) noexcept {
+    detail::MultiDrawRuntimeState().store(usable ? 2u : 1u, std::memory_order_release);
+}
+
+inline void ResetMultiDrawRuntimeUsable() noexcept {
+    detail::MultiDrawRuntimeState().store(0u, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool MultiDrawDefaultActive() noexcept {
+    const u8 rt = detail::MultiDrawRuntimeState().load(std::memory_order_acquire);
+    if (rt != 0u) {
+        return rt == 2u;
+    }
+    return false;
+}
+
+/// Reserved VS->PS flat u32 varying location carrying the resolved ReadyGpuDrawRow index.
+/// Shares TableRowLocation (29): Ready and Table modes are mutually exclusive, and MotionVectors
+/// uses locations 30..31.
+inline constexpr u32 ReadyMultiDrawRowLocation = ::Shader::AbiV2::TableRowLocation;
+
+/// High bit set on pushed draw_id for indirect draws (where Vulkan increments gl_DrawID across
+/// sub-draws that share a single prepared ReadyGpuDrawRow): VS strips bit 31 and pins gl_DrawID=0.
+inline constexpr u32 ReadyMultiDrawPinnedRowBit = 0x80000000u;
+
 /// Wrapper for ReadyInfo::gpu_flat_prep that remains 1 byte and aggregate-friendly while encoding
 /// the BB_PASS_PARAMS_BDA ABI bit into u64(ready.gpu_flat_prep) for GplStateCache keys.
 struct ReadyGpuFlatPrepFlag {
     static constexpr u8 kEnabledBit = 1u << 0;
     static constexpr u8 kBdaOverrideBit = 1u << 1;
     static constexpr u8 kBdaValueBit = 1u << 2;
+    static constexpr u8 kMultiDrawOverrideBit = 1u << 3;
+    static constexpr u8 kMultiDrawValueBit = 1u << 4;
 
     u8 raw = 0;
 
@@ -101,6 +135,10 @@ struct ReadyGpuFlatPrepFlag {
     constexpr ReadyGpuFlatPrepFlag(bool enabled, bool pass_params_bda) noexcept
         : raw(u8((enabled ? kEnabledBit : 0u) | kBdaOverrideBit |
                  (pass_params_bda ? kBdaValueBit : 0u))) {}
+    constexpr ReadyGpuFlatPrepFlag(bool enabled, bool pass_params_bda, bool multi_draw) noexcept
+        : raw(u8((enabled ? kEnabledBit : 0u) | kBdaOverrideBit |
+                 (pass_params_bda ? kBdaValueBit : 0u) | kMultiDrawOverrideBit |
+                 (multi_draw ? kMultiDrawValueBit : 0u))) {}
 
     constexpr ReadyGpuFlatPrepFlag& operator=(bool enabled) noexcept {
         if (!enabled) {
@@ -109,7 +147,9 @@ struct ReadyGpuFlatPrepFlag {
             raw = kEnabledBit;
         } else {
             raw = u8(kEnabledBit | kBdaOverrideBit |
-                     (PassParamsBdaDefaultActive() ? kBdaValueBit : 0u));
+                     (PassParamsBdaDefaultActive() ? kBdaValueBit : 0u) |
+                     kMultiDrawOverrideBit |
+                     (MultiDrawDefaultActive() ? kMultiDrawValueBit : 0u));
         }
         return *this;
     }
@@ -120,6 +160,15 @@ struct ReadyGpuFlatPrepFlag {
 
     constexpr void ClearPassParamsBdaOverride() noexcept {
         raw = u8(raw & ~(kBdaOverrideBit | kBdaValueBit));
+    }
+
+    constexpr void SetMultiDraw(bool on) noexcept {
+        raw = u8((raw & ~kMultiDrawValueBit) | kMultiDrawOverrideBit |
+                 (on ? kMultiDrawValueBit : 0u));
+    }
+
+    constexpr void ClearMultiDrawOverride() noexcept {
+        raw = u8(raw & ~(kMultiDrawOverrideBit | kMultiDrawValueBit));
     }
 
     [[nodiscard]] constexpr bool Enabled() const noexcept {
@@ -136,16 +185,28 @@ struct ReadyGpuFlatPrepFlag {
         return PassParamsBdaDefaultActive();
     }
 
+    [[nodiscard]] bool MultiDrawActive() const noexcept {
+        if (!Enabled()) {
+            return false;
+        }
+        if ((raw & kMultiDrawOverrideBit) != 0u) {
+            return (raw & kMultiDrawValueBit) != 0u;
+        }
+        return MultiDrawDefaultActive();
+    }
+
     constexpr operator bool() const noexcept { return Enabled(); }
     explicit constexpr operator int() const noexcept { return Enabled() ? 1 : 0; }
 
     /// ComputeGplStateReadyFlags shifts u64(ready.gpu_flat_prep) by 14: bit 0 lands on bit 14,
-    /// bit 10 lands on unused bit 24, separating 12-byte BDA push SPIR-V from 52-byte SPIR-V.
+    /// bit 10 lands on unused bit 24 (12-byte BDA push), and bit 11 lands on unused bit 25
+    /// (BB_GAME_VK_DIRECT_MULTI_DRAW gl_DrawID + Location 29 flat row varying).
     explicit operator u64() const noexcept {
         if (!Enabled()) {
             return 0ull;
         }
-        return 1ull | (PassParamsBdaActive() ? (1ull << 10) : 0ull);
+        return 1ull | (PassParamsBdaActive() ? (1ull << 10) : 0ull) |
+               (MultiDrawActive() ? (1ull << 11) : 0ull);
     }
 };
 static_assert(sizeof(ReadyGpuFlatPrepFlag) == 1);
@@ -285,6 +346,10 @@ struct ReadyInfo {
         return gpu_flat_prep.PassParamsBdaActive();
     }
     constexpr void SetPassParamsBda(bool on) noexcept { gpu_flat_prep.SetPassParamsBda(on); }
+    [[nodiscard]] bool MultiDrawActive() const noexcept {
+        return gpu_flat_prep.MultiDrawActive();
+    }
+    constexpr void SetMultiDraw(bool on) noexcept { gpu_flat_prep.SetMultiDraw(on); }
 };
 
 /// BB_V2_READY_TYPED: the shared runtime typed-buffer decoder (spirv_ready_typed.cpp) lowers
@@ -1142,7 +1207,7 @@ struct BindlessInfo {
 /// OpSource, so compile-only callers keep their current modules.
 /// Auxiliary SPIR-V shaders taking PS4 HwFragmentRuntimeInfo / OutputMaps.
 [[nodiscard]] std::vector<u32> EmitAuxTessShader(AuxTessKind kind,
-                                                 const Shader::HwFragmentRuntimeInfo& fs_info);
+                                                 const Shader::HwFragmentRuntimeInfo& fs_info, bool forward_ready_row = false);
 
 [[nodiscard]] std::vector<u32> EmitDiscardFragmentShader(const Shader::OutputMaps& outputs);
 

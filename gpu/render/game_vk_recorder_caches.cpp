@@ -1216,6 +1216,8 @@ void ResetBuildState(GameThreadCtx::Build& build) noexcept {
     build.last_hw_vb_first_block = 0;
     build.last_hw_vb_end_block = 0;
     build.last_emitted_draw_id = ~0u;
+    build.multi_draw_dedup_draw_id = false;
+    build.multi_draw.Reset();
     build.mirror_ref_dedup.Reset();
     build.dirty_fastpath.Reset();
 }
@@ -1281,6 +1283,7 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
     const bool publish = span.draws != 0 && build.cmdbuf && span.dwords != 0 &&
                          build.committed_dwords == span.dwords;
     if (publish) {
+        FlushPendingMultiDraw(build);
         if (const vk::QueryPool qpool = SpanOcclusionQueryPool(); qpool) {
             build.occ.FinalizeBeforeEnd([&](u32 slot) { build.cmdbuf.endQuery(qpool, slot); });
         } else {

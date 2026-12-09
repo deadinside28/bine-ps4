@@ -541,6 +541,18 @@ void Report() noexcept {
                 (unsigned long long)g_count.draw_base_vertex.exchange(0, std::memory_order_relaxed),
                 (unsigned long long)g_count.draw_base_instance.exchange(0,
                                                                         std::memory_order_relaxed));
+    {
+        const u64 md_batches = g_count.multidraw_batches.exchange(0, std::memory_order_relaxed);
+        const u64 md_draws = g_count.multidraw_draws.exchange(0, std::memory_order_relaxed);
+        const u64 md_saved = g_count.multidraw_saved_cmds.exchange(0, std::memory_order_relaxed);
+        if (MultiDrawEnabled() || md_batches != 0u) {
+            std::printf("Game VK direct multidraw: %llu batches, %llu draws (%.1f draws/batch), "
+                        "%llu draw cmds saved\n",
+                        (unsigned long long)md_batches, (unsigned long long)md_draws,
+                        md_batches != 0u ? double(md_draws) / double(md_batches) : 0.0,
+                        (unsigned long long)md_saved);
+        }
+    }
     const u64 pipe_total =
         g_count.spans_rejected_pipeline.exchange(0, std::memory_order_relaxed);
     const u64 exec_total = g_count.spans_rejected_execute.exchange(0, std::memory_order_relaxed);
