@@ -893,6 +893,272 @@ ResCache::Epoch CaptureResEpoch() noexcept {
     };
 }
 
+namespace {
+std::atomic<int> g_stage_res_reuse_override{-1};
+
+[[nodiscard]] bool StageResReuseEnabled() noexcept {
+    const int ov = g_stage_res_reuse_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    return BB_ENV_CACHED_BOOL("BB_GAME_VK_STAGE_RES_REUSE", true);
+}
+
+void ApplyStageHostSlots(const StageResCache::Entry& e, u32 stage_image_base,
+                         HostRowIndices& dst) noexcept {
+    if (e.has_storage_image) {
+        dst.has_storage_image = true;
+    }
+    if (e.ordinal_overflow) {
+        dst.ordinal_overflow = true;
+    }
+    u32 im = e.host_image_mask;
+    while (im != 0u) {
+        const u32 ord = u32(std::countr_zero(im));
+        im &= im - 1u;
+        if (stage_image_base == 8u) {
+            if (ord < 8u) {
+                dst.images[8u + ord] = e.host_images[ord];
+            }
+        } else if (ord < 8u) {
+            dst.images[ord] = e.host_images[ord];
+        } else {
+            dst.ps_images_ext[ord - 8u] = e.host_images[ord];
+        }
+    }
+    u32 sm = e.host_sampler_mask;
+    while (sm != 0u) {
+        const u32 ord = u32(std::countr_zero(sm));
+        sm &= sm - 1u;
+        if (stage_image_base == 8u) {
+            if (ord < 8u) {
+                dst.samplers[8u + ord] = e.host_samplers[ord];
+            }
+        } else if (ord < 8u) {
+            dst.samplers[ord] = e.host_samplers[ord];
+        } else {
+            dst.ps_samplers_ext[ord - 8u] = e.host_samplers[ord];
+        }
+    }
+}
+
+void CaptureStageHostSlots(const HostRowIndices& src, u32 stage_image_base,
+                           StageResCache::Entry& dst) noexcept {
+    dst.host_image_mask = 0;
+    dst.host_sampler_mask = 0;
+    dst.has_storage_image = src.has_storage_image;
+    dst.ordinal_overflow = src.ordinal_overflow;
+    if (stage_image_base == 8u) {
+        for (u32 ord = 0; ord < 8u; ++ord) {
+            if (src.images[8u + ord] != 0xFFFFu) {
+                dst.host_images[ord] = src.images[8u + ord];
+                dst.host_image_mask |= u16(1u << ord);
+            }
+            if (src.samplers[8u + ord] != 0xFFFFu) {
+                dst.host_samplers[ord] = src.samplers[8u + ord];
+                dst.host_sampler_mask |= u16(1u << ord);
+            }
+        }
+        return;
+    }
+    for (u32 ord = 0; ord < 8u; ++ord) {
+        if (src.images[ord] != 0xFFFFu) {
+            dst.host_images[ord] = src.images[ord];
+            dst.host_image_mask |= u16(1u << ord);
+        }
+        if (src.samplers[ord] != 0xFFFFu) {
+            dst.host_samplers[ord] = src.samplers[ord];
+            dst.host_sampler_mask |= u16(1u << ord);
+        }
+        if (src.ps_images_ext[ord] != 0xFFFFu) {
+            dst.host_images[8u + ord] = src.ps_images_ext[ord];
+            dst.host_image_mask |= u16(1u << (8u + ord));
+        }
+        if (src.ps_samplers_ext[ord] != 0xFFFFu) {
+            dst.host_samplers[8u + ord] = src.ps_samplers_ext[ord];
+            dst.host_sampler_mask |= u16(1u << (8u + ord));
+        }
+    }
+}
+
+WitnessCheck RegisterStageWithReuse(const ProgramWitness& witness,
+                                   std::span<const u32> expected_spec_keys,
+                                   std::span<const u32> ud, u64& required_seq, u32& images,
+                                   u32& samplers, u64& res_key_hash, ResCache* res_cache,
+                                   DrawResTags* out_tags, HostRowIndices* host_indices,
+                                   u32 stage_image_base, u32 aux_slot,
+                                   const ResCache::Epoch* pre_epoch = nullptr) noexcept {
+    if (!StageResReuseEnabled() || res_cache == nullptr || !witness.ready_res_cacheable ||
+        aux_slot != ~0u || (stage_image_base != 8u && stage_image_base != 0u) ||
+        expected_spec_keys.size() > StageResCache::kMaxSpecKeys) {
+        return RegisterOneStageResources(witness, expected_spec_keys, ud, required_seq, images,
+                                         samplers, res_key_hash, res_cache, out_tags, host_indices,
+                                         stage_image_base, aux_slot);
+    }
+    if (!res_cache->stage_res_cache) {
+        res_cache->stage_res_cache = std::make_unique<StageResCache>();
+    }
+    StageResCache& src = *res_cache->stage_res_cache;
+    const u32 stage_idx = (stage_image_base == 8u) ? 0u : 1u;
+    const ResCache::Epoch live_epoch =
+        pre_epoch != nullptr ? *pre_epoch : CaptureResEpoch();
+    const u16 ud_mask = witness.ready_res_ud_mask;
+    const u32 set_idx = StageResCache::SetIndex(&witness, ud_mask, ud, expected_spec_keys);
+    auto& set = src.stages[stage_idx][set_idx];
+    const bool want_host = host_indices != nullptr;
+
+    for (u32 w = 0; w < StageResCache::kWays; ++w) {
+        auto& e = set[w];
+        if (!e.valid || e.witness != &witness || e.ud_mask != ud_mask ||
+            !(e.epoch == live_epoch) || (want_host && !e.has_host_indices) ||
+            !StageResCache::SpecKeysEqual(e.spec_key_count, e.spec_keys, expected_spec_keys) ||
+            !DrawResCache::MaskedUdEqual(ud_mask, e.ud_vals, ud)) {
+            continue;
+        }
+        if (!e.res_tags.StillValid()) {
+            e.valid = false;
+            continue;
+        }
+        bool stamps_ok = true;
+        for (u8 k = 0; k < e.srt_count; ++k) {
+            if (!BbMem::ChunkEpoch::StampHolds(e.srt_stamp[k], e.srt_va[k], e.srt_size[k])) {
+                stamps_ok = false;
+                break;
+            }
+        }
+        if (!stamps_ok) {
+            e.valid = false;
+            continue;
+        }
+        e.lru = 1;
+        set[1u - w].lru = 0;
+        required_seq = std::max(required_seq, e.required_seq);
+        images += e.images;
+        samplers += e.samplers;
+        static const bool gc_fix = !bb_env_off("BB_V2_READY_GC_FIX");
+        if (gc_fix) {
+            for (u8 i = 0; i < e.res_tags.count; ++i) {
+                V2Ready::NoteImageTagUsed(e.res_tags.tags[i]);
+            }
+        }
+        if (out_tags != nullptr) {
+            for (u8 i = 0; i < e.res_tags.count; ++i) {
+                out_tags->Add(e.res_tags.tags[i], e.res_tags.gens[i]);
+            }
+        }
+        if (host_indices != nullptr) {
+            ApplyStageHostSlots(e, stage_image_base, *host_indices);
+        }
+        return WitnessCheck::Match;
+    }
+
+    // Capture external SRT chunk epochs BEFORE reading T#/S# descriptors.
+    u8 srt_count = 0;
+    std::array<u64, 8> srt_va{};
+    std::array<u32, 8> srt_size{};
+    std::array<u64, 8> srt_stamp{};
+    bool srt_ok = true;
+    const u64 addr_mask = kFetchAddressMask;
+    for (u8 r = 0; r < witness.ready_res_table_root_count; ++r) {
+        const u32 root = witness.ready_res_table_roots[r];
+        if (root + 1u >= ud.size() || srt_count >= srt_va.size()) {
+            srt_ok = false;
+            break;
+        }
+        const u64 base = (u64(ud[root]) | (u64(ud[root + 1u]) << 32)) & addr_mask;
+        if (base == 0) {
+            continue;
+        }
+        const u32 min_off = witness.ready_res_table_min_off[r];
+        const u32 end_off = witness.ready_res_table_end_off[r];
+        const u32 sz = end_off > min_off ? (end_off - min_off) : 0u;
+        if (sz == 0u) {
+            continue;
+        }
+        const u64 va = base + u64(min_off);
+        srt_va[srt_count] = va;
+        srt_size[srt_count] = sz;
+        srt_stamp[srt_count] = BbMem::ChunkEpoch::StampNow(va, sz);
+        ++srt_count;
+    }
+
+    DrawResTags local_tags{};
+    HostRowIndices local_host{};
+    u64 local_req_seq = 0;
+    u32 local_images = 0;
+    u32 local_samplers = 0;
+    const WitnessCheck res = RegisterOneStageResources(
+        witness, expected_spec_keys, ud, local_req_seq, local_images, local_samplers, res_key_hash,
+        res_cache, &local_tags, host_indices != nullptr ? &local_host : nullptr, stage_image_base,
+        aux_slot);
+    if (res != WitnessCheck::Match) {
+        return res;
+    }
+
+    required_seq = std::max(required_seq, local_req_seq);
+    images += local_images;
+    samplers += local_samplers;
+    if (out_tags != nullptr) {
+        if (local_tags.overflow) {
+            out_tags->overflow = true;
+        } else {
+            for (u8 i = 0; i < local_tags.count; ++i) {
+                out_tags->Add(local_tags.tags[i], local_tags.gens[i]);
+            }
+        }
+    }
+    if (host_indices != nullptr) {
+        if (local_host.has_pending) {
+            host_indices->has_pending = true;
+        }
+        StageResCache::Entry tmp{};
+        CaptureStageHostSlots(local_host, stage_image_base, tmp);
+        ApplyStageHostSlots(tmp, stage_image_base, *host_indices);
+    }
+
+    const bool host_ok = host_indices == nullptr || !local_host.has_pending;
+    if (srt_ok && host_ok && !local_tags.overflow) {
+        const u32 victim = (!set[0].valid || set[0].lru == 0) ? 0u : 1u;
+        auto& dst = set[victim];
+        dst.witness = &witness;
+        dst.ud_mask = ud_mask;
+        u32 m = ud_mask;
+        while (m != 0u) {
+            const u32 slot = u32(std::countr_zero(m));
+            m &= m - 1u;
+            dst.ud_vals[slot] = slot < ud.size() ? ud[slot] : 0u;
+        }
+        dst.spec_key_count = static_cast<u8>(expected_spec_keys.size());
+        for (u8 i = 0; i < dst.spec_key_count; ++i) {
+            dst.spec_keys[i] = expected_spec_keys[i];
+        }
+        dst.srt_count = srt_count;
+        dst.srt_va = srt_va;
+        dst.srt_size = srt_size;
+        dst.srt_stamp = srt_stamp;
+        dst.epoch = live_epoch;
+        dst.res_tags = local_tags;
+        if (host_indices != nullptr) {
+            CaptureStageHostSlots(local_host, stage_image_base, dst);
+            dst.has_host_indices = true;
+        } else {
+            dst.host_image_mask = 0;
+            dst.host_sampler_mask = 0;
+            dst.has_storage_image = false;
+            dst.ordinal_overflow = false;
+            dst.has_host_indices = false;
+        }
+        dst.required_seq = local_req_seq;
+        dst.images = local_images;
+        dst.samplers = local_samplers;
+        dst.lru = 1;
+        set[1u - victim].lru = 0;
+        dst.valid = true;
+    }
+    return WitnessCheck::Match;
+}
+} // namespace
+
 WitnessCheck CheckOneStageResources(const ProgramWitness& witness,
                                     std::span<const u32> expected_spec_keys,
                                     std::span<const u32> ud,
@@ -1522,6 +1788,12 @@ WitnessCheck RegisterDrawReadyResources(const PublishedPipeline& entry,
         if (witness == nullptr) {
             return WitnessCheck::Match;
         }
+        if (detail == nullptr) {
+            return RegisterStageWithReuse(*witness, expected_spec_keys, ud, stage_req_seq, images,
+                                          samplers, res_key_hash, res_cache, effective_tags,
+                                          stage_host_indices, stage_image_base, aux_slot,
+                                          stage_cacheable ? &live_epoch : nullptr);
+        }
         return RegisterOneStageResources(*witness, expected_spec_keys, ud, stage_req_seq, images,
                                          samplers, res_key_hash, res_cache, effective_tags,
                                          stage_host_indices, stage_image_base, aux_slot);
@@ -1947,3 +2219,24 @@ bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
 
 
 } // namespace Vulkan::GameVkDirect::Detail
+
+namespace Vulkan::GameVkDirect {
+
+void SetStageResReuseForTest(int override_mode) noexcept {
+    Detail::g_stage_res_reuse_override.store(override_mode, std::memory_order_relaxed);
+}
+
+int RegisterStageResReuseForTest(const ProgramWitness& witness,
+                                 std::span<const u32> expected_spec_keys,
+                                 std::span<const u32> ud, u32 stage_image_base,
+                                 ResCache& res_cache, u64& required_seq, u32& images,
+                                 u32& samplers, DrawResTags* out_tags,
+                                 HostRowIndices* host_indices) noexcept {
+    u64 res_key_hash = 0xcbf29ce484222325ull;
+    const Detail::WitnessCheck res = Detail::RegisterStageWithReuse(
+        witness, expected_spec_keys, ud, required_seq, images, samplers, res_key_hash, &res_cache,
+        out_tags, host_indices, stage_image_base, ~0u, nullptr);
+    return static_cast<int>(res);
+}
+
+} // namespace Vulkan::GameVkDirect

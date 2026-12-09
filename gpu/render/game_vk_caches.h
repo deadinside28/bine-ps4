@@ -35,6 +35,7 @@ struct LookupProfile {
 };
 
 struct DrawResCache;
+struct StageResCache;
 
 /// Per-GX-thread cache for Ready T# and S# registration (BB_GAME_VK_DIRECT_RES_CACHE).
 /// Keyed by sharp dwords + specialization key + usage/flags, validated against the table/
@@ -283,6 +284,7 @@ struct ResCache {
 
     LookupProfile res_lookup;
     std::unique_ptr<DrawResCache> draw_res_cache;
+    std::unique_ptr<StageResCache> stage_res_cache;
 };
 
 /// Per-GX-thread memo for pipeline directory lookups (BB_GAME_VK_DIRECT_PIPE_MEMO).
@@ -785,6 +787,73 @@ struct DrawResCache {
             m &= m - 1u;
             const u32 lv = slot < live.size() ? live[slot] : 0u;
             if (cached[slot] != lv) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+/// Per-GX-thread per-stage (VS/PS) Ready resource cache (BB_GAME_VK_STAGE_RES_REUSE).
+/// Heap-owned inside ResCache (0 bytes in PT_TLS). Reuses RegisterOneStageResources results
+/// for an unchanged stage (e.g. PS material changed while VS geometry/resources stayed the same).
+struct StageResCache {
+    static constexpr u32 kSets = 64;
+    static constexpr u32 kWays = 2;
+    static constexpr u32 kMaxSpecKeys = 16;
+
+    struct Entry {
+        const ProgramWitness* witness = nullptr;
+        u16 ud_mask = 0;
+        u8 spec_key_count = 0;
+        u8 srt_count = 0;
+        std::array<u32, 16> ud_vals{};
+        std::array<u32, kMaxSpecKeys> spec_keys{};
+        std::array<u64, 8> srt_va{};
+        std::array<u32, 8> srt_size{};
+        std::array<u64, 8> srt_stamp{};
+        ResCache::Epoch epoch{};
+        DrawResTags res_tags{};
+        std::array<u16, 16> host_images{};
+        std::array<u16, 16> host_samplers{};
+        u16 host_image_mask = 0;
+        u16 host_sampler_mask = 0;
+        u64 required_seq = 0;
+        u32 images = 0;
+        u32 samplers = 0;
+        bool has_host_indices = false;
+        bool has_storage_image = false;
+        bool ordinal_overflow = false;
+        bool valid = false;
+        u8 lru = 0;
+    };
+
+    // Index 0 = VS, index 1 = PS.
+    std::array<std::array<std::array<Entry, kWays>, kSets>, 2> stages{};
+
+    [[nodiscard]] static u32 SetIndex(const ProgramWitness* witness, u16 ud_mask,
+                                      std::span<const u32> ud,
+                                      std::span<const u32> spec_keys) noexcept {
+        u64 h = reinterpret_cast<uintptr_t>(witness);
+        u32 m = ud_mask;
+        while (m != 0u) {
+            const u32 slot = u32(std::countr_zero(m));
+            m &= m - 1u;
+            h = ResCache::Mix64(h, slot < ud.size() ? ud[slot] : 0u);
+        }
+        for (const u32 k : spec_keys) {
+            h = ResCache::Mix64(h, k);
+        }
+        return u32(h ^ (h >> 32)) & (kSets - 1u);
+    }
+
+    [[nodiscard]] static bool SpecKeysEqual(u8 count, const std::array<u32, kMaxSpecKeys>& cached,
+                                            std::span<const u32> live) noexcept {
+        if (count != live.size()) {
+            return false;
+        }
+        for (u8 i = 0; i < count; ++i) {
+            if (cached[i] != live[i]) {
                 return false;
             }
         }
