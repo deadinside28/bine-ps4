@@ -1,39 +1,60 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// BB_SUBMIT_ORDER: a timeline tick and the enqueue of the ordered task that will signal it must
-// happen under one lock. Scheduler::SubmitAsync takes the tick on the producer thread and posts
-// the submission later, from an ordered task; two producers (the command processor and the draw
-// recording thread) otherwise may take their ticks in one order and have their ordered tasks run
-// in the other. The queue then signals the timeline with a lower value after a higher one
-// (VUID-vkQueueSubmit2-semaphore-03258: a signal must be greater than every pending one), and
-// submitted_tick, WaitSubmitted and vkQueueBindSparse see an impossible order.
+// BB_SUBMIT_ORDER: thin C++ adapter over `bine-sdk/include/bine/gpu_render_abi.h` for
+// `SubmitOrderGate`, keeping timeline tick acquisition and ordered submission enqueue atomic.
 #pragma once
 
 #include <mutex>
 
+#include <bine/gpu_render_abi.h>
+
 #include "common/types.h"
+#include "render/render_abi_loader.h"
 
 namespace Vulkan {
 
 class SubmitOrderGate {
 public:
-    explicit SubmitOrderGate(bool bine_enabled) noexcept : enabled{bine_enabled} {}
+    explicit SubmitOrderGate(bool bine_enabled) noexcept
+        : enabled_{bine_enabled},
+          handle_{RenderAbi::RequireRenderApi()->submit_order_create(bine_enabled ? 1 : 0)} {}
+
+    ~SubmitOrderGate() {
+        if (handle_ != nullptr) {
+            RenderAbi::RequireRenderApi()->submit_order_destroy(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+    SubmitOrderGate(const SubmitOrderGate&) = delete;
+    SubmitOrderGate& operator=(const SubmitOrderGate&) = delete;
 
     /// BB_SUBMIT_ORDER.
     [[nodiscard]] bool Enabled() const noexcept {
-        return enabled;
+        return enabled_;
     }
 
-    /// A lock the caller holds from taking the tick to enqueueing the ordered task (and to
-    /// naming the next submission's batch). When the gate is off it owns nothing: the code runs
-    /// as before, on the single producer it assumed.
-    [[nodiscard]] std::unique_lock<std::mutex> Lock() {
-        return enabled ? std::unique_lock{mutex} : std::unique_lock<std::mutex>{};
+    void lock() noexcept {
+        if (handle_ != nullptr) {
+            RenderAbi::RequireRenderApi()->submit_order_lock(handle_);
+        }
+    }
+
+    void unlock() noexcept {
+        if (handle_ != nullptr) {
+            RenderAbi::RequireRenderApi()->submit_order_unlock(handle_);
+        }
+    }
+
+    /// Scoped lock held from taking the timeline tick to enqueueing the ordered submission task.
+    [[nodiscard]] std::unique_lock<SubmitOrderGate> Lock() {
+        return enabled_ ? std::unique_lock<SubmitOrderGate>{*this}
+                        : std::unique_lock<SubmitOrderGate>{};
     }
 
 private:
-    bool enabled;
-    std::mutex mutex;
+    bool enabled_{false};
+    BineGpuSubmitOrderHandle handle_{nullptr};
 };
 
 } // namespace Vulkan

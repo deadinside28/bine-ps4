@@ -12,6 +12,7 @@
  *   gpu_vulkan_abi.h      platform-neutral Vulkan core backend ABI (BineGpuVulkanApi)
  *   gpu_resources_abi.h   platform-neutral GPU buffers, textures, and memory ABI (BineGpuResourcesApi)
  *   gpu_upscale_abi.h     platform-neutral upscaling, frame-gen, post & capture ABI (BineGpuUpscaleApi)
+ *   gpu_render_abi.h      platform-neutral render submission, bindless, GPL & scheduler ABI (BineGpuRenderApi)
  *
  * See docs/DEV_SDK.md. */
 #ifndef BINE_SDK_H
@@ -26,5 +27,6 @@
 #include "gpu_vulkan_abi.h"
 #include "gpu_resources_abi.h"
 #include "gpu_upscale_abi.h"
+#include "gpu_render_abi.h"
 
 #endif /* BINE_SDK_H */

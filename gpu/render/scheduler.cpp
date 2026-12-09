@@ -8,6 +8,7 @@
 #include "render/pass_pool.h"
 #include "render/pass_trace.h"
 #include "render/scheduler.h"
+#include "render/render_abi_loader.h"
 #include "buffers/buffer.h"
 #include "render/v2_ready.h"
 #include "render/submit_coalescer.h"
@@ -44,7 +45,7 @@
 
 namespace Vulkan {
 
-SubmitMutex Scheduler::submit_mutex;
+SubmitMutex Scheduler::submit_mutex{BorrowSchedulerSubmitMutexHandle(), SubmitMutex::BorrowTag{}};
 
 u64 Scheduler::NowNs() noexcept {
     return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -209,10 +210,19 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
             std::printf("GPU: submissions go out from the recording threads (BB_ASYNC_SUBMIT)\n");
         }
     }
+    BineGpuSchedulerCoreConfig core_cfg{};
+    bine_gpu_scheduler_core_config_init(&core_cfg);
+    core_cfg.renders_frames = renders_frames ? 1u : 0u;
+    core_cfg.pending_poll_limit_enabled =
+        BbToggle::Disabled(BbToggle::PendingPollLimit) ? 0u : 1u;
+    core_cfg.tick_wait_watchdog_enabled = bb_env_on("BB_TICK_WAIT_WATCHDOG") ? 1u : 0u;
+    core_cfg.instance = instance.AbiHandle();
+    core_cfg.work_timeline = work_semaphore.AbiHandle();
+    core_handle_ = RenderAbi::RequireRenderApi()->scheduler_core_create(&core_cfg);
+
     if (!direct_submit_mode) {
         AllocateWorkerCommandBuffers();
     }
-    priority_ops_thread = std::jthread(std::bind_front(&Scheduler::PriorityOpsThread, this));
 }
 
 Scheduler::~Scheduler() {
@@ -228,6 +238,41 @@ Scheduler::~Scheduler() {
         }
     }
     VkGameSecondaries::ReleaseScheduler(*this);
+    if (core_handle_ != nullptr) {
+        RenderAbi::RequireRenderApi()->scheduler_core_destroy(core_handle_);
+        core_handle_ = nullptr;
+    }
+}
+
+void Scheduler::SetRendersFrames(bool bine_on) {
+    renders_frames = bine_on;
+    if (core_handle_ != nullptr) {
+        RenderAbi::RequireRenderApi()->scheduler_core_set_renders_frames(core_handle_,
+                                                                         bine_on ? 1 : 0);
+    }
+}
+
+bool Scheduler::HasUrgentSubmitWaiters() const noexcept {
+    if (active_submit_waiters.load(std::memory_order_acquire) != 0u ||
+        submitted_cv_waiters.load(std::memory_order_acquire) != 0u) {
+        return true;
+    }
+    return core_handle_ != nullptr &&
+           RenderAbi::RequireRenderApi()->scheduler_core_has_urgent_waiters(core_handle_) != 0;
+}
+
+void Scheduler::NoteSubmitted(u64 bine_tick) noexcept {
+    if (core_handle_ != nullptr) {
+        (void)RenderAbi::RequireRenderApi()->scheduler_core_note_submitted(core_handle_, bine_tick);
+    }
+    if (!AdvanceSubmittedWatermark(submitted_tick, bine_tick, std::memory_order_seq_cst)) {
+        return;
+    }
+    submitted_tick.notify_all();
+    if (submitted_cv_waiters.load(std::memory_order_seq_cst) != 0u) [[unlikely]] {
+        std::scoped_lock lk{submitted_cv_mutex};
+        submitted_cv.notify_all();
+    }
 }
 
 MultiDrawState& Scheduler::GetMultiDrawState() {
@@ -374,31 +419,12 @@ void Scheduler::BeginRendering(const RenderState& state) {
         S().pass_inline_contents = !secondary_contents;
     }
 
-    // Owned by the recorded closure (it may run later, on a recording thread).
-    // `ColorSlots` leaves the 512-byte color attachment array uninitialized until `[0 .. N)` are
-    // written below, avoiding full 8-MRT zero-initialization on every render pass begin.
-    struct Pass {
-        struct ColorSlots {
-            ColorSlots() noexcept {}
-            alignas(vk::RenderingAttachmentInfo)
-                std::array<std::byte, 8 * sizeof(vk::RenderingAttachmentInfo)> raw;
-            vk::RenderingAttachmentInfo& operator[](u32 i) noexcept {
-                return reinterpret_cast<vk::RenderingAttachmentInfo*>(raw.data())[i];
-            }
-            const vk::RenderingAttachmentInfo* data() const noexcept {
-                return reinterpret_cast<const vk::RenderingAttachmentInfo*>(raw.data());
-            }
-        } colors;
-        vk::RenderingAttachmentInfo depth;
-        vk::RenderingAttachmentInfo stencil;
-        vk::RenderingInfo info;
-        void Begin(vk::CommandBuffer cmdbuf) {
-            info.pColorAttachments = colors.data();
-            info.pDepthAttachment = info.pDepthAttachment ? &depth : nullptr;
-            info.pStencilAttachment = info.pStencilAttachment ? &stencil : nullptr;
-            cmdbuf.beginRendering(info);
-        }
-    } pass{};
+    BineGpuRenderingDesc rdesc{};
+    bine_gpu_rendering_desc_init(&rdesc);
+    rdesc.width = state.width;
+    rdesc.height = state.height;
+    rdesc.layer_count = state.num_layers;
+    rdesc.num_color_attachments = state.num_color_attachments;
     const bool ro_store_none = GameVkDirect::VkReadonlyStoreNoneEnabled();
     auto& contents_tracker = GameVkDirect::GlobalAttachmentContentsTracker();
     for (u32 i = 0; i < state.num_color_attachments; ++i) {
@@ -411,14 +437,14 @@ void Scheduler::BeginRendering(const RenderState& state) {
                 ? true
                 : contents_tracker.ConsumeViewDefinedContents(
                       color.image_view, writable || bool(color.is_clear));
-        pass.colors[i] = {
-            .imageView = color.image_view,
-            .imageLayout = color.image_layout,
-            .loadOp = GameVkDirect::SelectAttachmentLoadOp(
-                bool(color.is_clear), resume, has_defined, writable, ro_store_none),
-            .storeOp = vk::AttachmentStoreOp::eStore,
-            .clearValue = {.color = {.uint32 = color.clear_value}},
-        };
+        auto& dst = rdesc.colors[i];
+        dst.image_view =
+            reinterpret_cast<BineGpuVkImageView>(static_cast<VkImageView>(color.image_view));
+        dst.image_layout = static_cast<uint32_t>(color.image_layout);
+        dst.load_op = static_cast<uint32_t>(GameVkDirect::SelectAttachmentLoadOp(
+            bool(color.is_clear), resume, has_defined, writable, ro_store_none));
+        dst.store_op = static_cast<uint32_t>(vk::AttachmentStoreOp::eStore);
+        std::memcpy(dst.clear_value, color.clear_value.data(), sizeof(dst.clear_value));
     }
     const auto& ds = state.depth_stencil_attachment;
     const bool d_writable =
@@ -435,32 +461,27 @@ void Scheduler::BeginRendering(const RenderState& state) {
                   d_writable || s_writable || bool(ds.depth_clear) || bool(ds.stencil_clear));
     const auto ds_store_ops =
         GameVkDirect::SelectDepthStencilStoreOps(ds.image_layout, ro_store_none);
-    pass.depth = {
-        .imageView = ds.image_view,
-        .imageLayout = ds.image_layout,
-        .loadOp = GameVkDirect::SelectAttachmentLoadOp(
-            bool(ds.depth_clear), resume, ds_has_defined, d_writable, ro_store_none),
-        .storeOp = ds_store_ops.depth,
-        .clearValue = {.depthStencil = {.depth = std::bit_cast<float>(ds.clear_value[0])}},
-    };
-    pass.stencil = pass.depth;
-    pass.stencil.loadOp = GameVkDirect::SelectAttachmentLoadOp(
-        bool(ds.stencil_clear), resume, ds_has_defined, s_writable, ro_store_none);
-    pass.stencil.storeOp = ds_store_ops.stencil;
-    pass.stencil.clearValue = vk::ClearValue{.depthStencil = {.stencil = ds.clear_value[1]}};
-    pass.info = {
-        .flags = mixed_pass ? (vk::RenderingFlagBits::eContentsInlineKHR |
-                               vk::RenderingFlagBits::eContentsSecondaryCommandBuffers)
-                            : S().pass_secondary_contents
-                                  ? vk::RenderingFlags{
-                                        vk::RenderingFlagBits::eContentsSecondaryCommandBuffers}
-                                  : vk::RenderingFlags{},
-        .renderArea = {{0, 0}, {state.width, state.height}},
-        .layerCount = state.num_layers,
-        .colorAttachmentCount = state.num_color_attachments,
-        .pDepthAttachment = ds.has_depth ? &pass.depth : nullptr,
-        .pStencilAttachment = ds.has_stencil ? &pass.stencil : nullptr,
-    };
+    rdesc.has_depth = ds.has_depth ? 1u : 0u;
+    rdesc.has_stencil = ds.has_stencil ? 1u : 0u;
+    rdesc.depth.image_view =
+        reinterpret_cast<BineGpuVkImageView>(static_cast<VkImageView>(ds.image_view));
+    rdesc.depth.image_layout = static_cast<uint32_t>(ds.image_layout);
+    rdesc.depth.load_op = static_cast<uint32_t>(GameVkDirect::SelectAttachmentLoadOp(
+        bool(ds.depth_clear), resume, ds_has_defined, d_writable, ro_store_none));
+    rdesc.depth.store_op = static_cast<uint32_t>(ds_store_ops.depth);
+    rdesc.depth.clear_value[0] = ds.clear_value[0];
+    rdesc.depth.clear_value[1] = ds.clear_value[1];
+    rdesc.stencil = rdesc.depth;
+    rdesc.stencil.load_op = static_cast<uint32_t>(GameVkDirect::SelectAttachmentLoadOp(
+        bool(ds.stencil_clear), resume, ds_has_defined, s_writable, ro_store_none));
+    rdesc.stencil.store_op = static_cast<uint32_t>(ds_store_ops.stencil);
+    uint32_t rflags = BINE_GPU_RENDERING_NONE;
+    if (mixed_pass) {
+        rflags |= BINE_GPU_RENDERING_CONTENTS_INLINE | BINE_GPU_RENDERING_CONTENTS_SECONDARY;
+    } else if (S().pass_secondary_contents) {
+        rflags |= BINE_GPU_RENDERING_CONTENTS_SECONDARY;
+    }
+    rdesc.flags = rflags;
     const bool any_prelude_enabled = PassPreludeEnabled() || CopyShaderPreludeEnabled();
     if (direct_submit_mode) {
         direct_prelude_open = any_prelude_enabled && tls_stream == nullptr &&
@@ -505,9 +526,17 @@ void Scheduler::BeginRendering(const RenderState& state) {
         crumb_id = Breadcrumbs::Note(crumb_stream, crumb);
     }
     S().pass_crumb_id = crumb_id;
-    const u32 stream = crumb_stream;
-    const bool ready_host_barrier =
-        V2Ready::ShouldEmitPassHostBarrier(!instance.IsIntegrated());
+    rdesc.crumb_stream = crumb_stream;
+    rdesc.crumb_id = crumb_id;
+    if (V2Ready::ShouldEmitPassHostBarrier(!instance.IsIntegrated())) {
+        const vk::MemoryBarrier2 host_barrier = V2Ready::MakeReadyHostWriteBarrier();
+        rdesc.flags |= BINE_GPU_RENDERING_EMIT_PRE_HOST_BARRIER;
+        rdesc.pre_barrier_src_stage = static_cast<uint64_t>(host_barrier.srcStageMask);
+        rdesc.pre_barrier_src_access = static_cast<uint64_t>(host_barrier.srcAccessMask);
+        rdesc.pre_barrier_dst_stage = static_cast<uint64_t>(host_barrier.dstStageMask);
+        rdesc.pre_barrier_dst_access = static_cast<uint64_t>(host_barrier.dstAccessMask);
+    }
+    const BineGpuRenderApi* api = RenderAbi::RequireRenderApi();
     if (workers.empty()) {
         if (direct_submit_mode) {
             if (!current_cmdbuf) [[unlikely]] {
@@ -515,26 +544,14 @@ void Scheduler::BeginRendering(const RenderState& state) {
             }
             ++direct_records_in_batch;
         }
-        if (ready_host_barrier) {
-            const vk::MemoryBarrier2 host_barrier = V2Ready::MakeReadyHostWriteBarrier();
-            current_cmdbuf.pipelineBarrier2(
-                {.memoryBarrierCount = 1, .pMemoryBarriers = &host_barrier});
-        }
-        if (crumb_id) {
-            Breadcrumbs::Mark(current_cmdbuf, stream, crumb_id, false);
-        }
-        pass.Begin(current_cmdbuf);
+        api->scheduler_core_cmd_begin_rendering(
+            reinterpret_cast<BineGpuVkCommandBuffer>(static_cast<VkCommandBuffer>(current_cmdbuf)),
+            &rdesc);
     } else {
-        Record([pass, stream, crumb_id, ready_host_barrier](vk::CommandBuffer cmdbuf) mutable {
-            if (ready_host_barrier) {
-                const vk::MemoryBarrier2 host_barrier = V2Ready::MakeReadyHostWriteBarrier();
-                cmdbuf.pipelineBarrier2(
-                    {.memoryBarrierCount = 1, .pMemoryBarriers = &host_barrier});
-            }
-            if (crumb_id) {
-                Breadcrumbs::Mark(cmdbuf, stream, crumb_id, false);
-            }
-            pass.Begin(cmdbuf);
+        Record([api, rdesc](vk::CommandBuffer cmdbuf) {
+            api->scheduler_core_cmd_begin_rendering(
+                reinterpret_cast<BineGpuVkCommandBuffer>(static_cast<VkCommandBuffer>(cmdbuf)),
+                &rdesc);
         });
     }
     CarryResume(true);
@@ -750,11 +767,11 @@ void Scheduler::EndRendering() {
     const u32 crumb_id = S().pass_crumb_id;
     S().pass_crumb_id = 0;
     const u32 stream = crumb_stream;
-    Record([stream, crumb_id](vk::CommandBuffer cmdbuf) {
-        cmdbuf.endRendering();
-        if (crumb_id) {
-            Breadcrumbs::Mark(cmdbuf, stream, crumb_id, true);
-        }
+    const BineGpuRenderApi* api = RenderAbi::RequireRenderApi();
+    Record([api, stream, crumb_id](vk::CommandBuffer cmdbuf) {
+        api->scheduler_core_cmd_end_rendering(
+            reinterpret_cast<BineGpuVkCommandBuffer>(static_cast<VkCommandBuffer>(cmdbuf)), stream,
+            crumb_id);
     });
     CarryResume(false);
     InvalidatePassDedup();
@@ -838,74 +855,38 @@ std::unique_ptr<RecordChunk> Scheduler::AcquireChunk() {
     return chunk;
 }
 
-namespace {
-constexpr u32 HostCopyGranuleShift = 16;
-constexpr u64 HostCopyMaxGranules = 64; // larger notes and checks are treated as everywhere
-u32 HostCopySlotOf(u64 granule, u32 slots) {
-    return u32((granule * 0x9e3779b97f4a7c15ull) >> 40) % slots;
-}
-} // namespace
-
 void Scheduler::NoteHostCopySource(u64 address, u64 size) {
-    if (size == 0) {
+    if (size == 0 || core_handle_ == nullptr) {
         return;
     }
-    const u64 first = address >> HostCopyGranuleShift;
-    const u64 last = (address + size - 1) >> HostCopyGranuleShift;
-    std::scoped_lock lk{host_copy_sources_mutex};
-    const u64 seq = ++host_copy_source_seq;
-    if (last - first >= HostCopyMaxGranules) {
-        host_copy_big_seq = seq;
-        return;
-    }
-    for (u64 g = first; g <= last; ++g) {
-        auto& slot = host_copy_slots[HostCopySlotOf(g, HostCopySlots)];
-        if (slot.seq > host_copy_sources_done && slot.granule != g) {
-            slot.granule = HostCopyWildcard; // two pending granules share it
-        } else if (slot.granule != HostCopyWildcard || slot.seq <= host_copy_sources_done) {
-            slot.granule = g;
-        }
-        slot.seq = seq;
-    }
+    RenderAbi::RequireRenderApi()->scheduler_core_note_host_copy_source(core_handle_, address,
+                                                                        size, nullptr);
 }
 
 void Scheduler::WaitHostCopiesFor(u64 address, u64 size) {
-    {
-        std::scoped_lock lk{host_copy_sources_mutex};
-        bool overlap = host_copy_big_seq > host_copy_sources_done;
-        const u64 first = address >> HostCopyGranuleShift;
-        const u64 last = (address + std::max<u64>(size, 1) - 1) >> HostCopyGranuleShift;
-        if (last - first >= HostCopyMaxGranules) {
-            overlap = true;
-        }
-        for (u64 g = first; !overlap && g <= last; ++g) {
-            const auto& slot = host_copy_slots[HostCopySlotOf(g, HostCopySlots)];
-            overlap = slot.seq > host_copy_sources_done &&
-                      (slot.granule == g || slot.granule == HostCopyWildcard);
-        }
-        if (!overlap) {
-            BbStats::host_copy_waits_skipped.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
+    if (core_handle_ != nullptr &&
+        RenderAbi::RequireRenderApi()->scheduler_core_has_host_copy_overlap(core_handle_, address,
+                                                                            size) == 0) {
+        BbStats::host_copy_waits_skipped.fetch_add(1, std::memory_order_relaxed);
+        return;
     }
     WaitHostCopies();
 }
 
 void Scheduler::WaitHostCopies() {
-    u64 sources_seen;
-    {
-        std::scoped_lock lk{host_copy_sources_mutex};
-        sources_seen = host_copy_source_seq;
-    }
-    // Copies noted after this point may still run when the waits below return.
+    const BineGpuRenderApi* api = RenderAbi::RequireRenderApi();
+    const u64 sources_seen =
+        core_handle_ != nullptr ? api->scheduler_core_current_host_copy_seq(core_handle_) : 0ull;
     struct Forget {
-        Scheduler& s;
+        const BineGpuRenderApi* api;
+        BineGpuSchedulerCoreHandle handle;
         u64 seen;
         ~Forget() {
-            std::scoped_lock lk{s.host_copy_sources_mutex};
-            s.host_copy_sources_done = std::max(s.host_copy_sources_done, seen);
+            if (handle != nullptr) {
+                api->scheduler_core_mark_host_copies_done(handle, seen);
+            }
         }
-    } forget{*this, sources_seen};
+    } forget{api, core_handle_, sources_seen};
     const u64 copies = host_copies_issued.load(std::memory_order_acquire);
     if (host_copies_done.load(std::memory_order_acquire) < copies) {
         BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
@@ -920,45 +901,13 @@ void Scheduler::WaitHostCopies() {
 }
 
 void Scheduler::WaitSubmitted(u64 tick) {
-    u64 submitted = submitted_tick.load(std::memory_order_acquire);
-    if (submitted >= tick) {
+    if (submitted_tick.load(std::memory_order_acquire) >= tick) {
         return;
     }
-    static const bool watchdog = bb_env_on("BB_TICK_WAIT_WATCHDOG") != 0;
     ActiveSubmitWaitScope active_waiter{*this};
-    if (direct_submit_mode && direct_submit_pool) {
-        direct_submit_pool->WakeConsumer();
-    }
-    if (!watchdog) {
-        while (submitted < tick) {
-            submitted_tick.wait(submitted, std::memory_order_acquire);
-            submitted = submitted_tick.load(std::memory_order_acquire);
-        }
-        return;
-    }
-    // BB_TICK_WAIT_WATCHDOG: the wait has no timeout (a timeout would let the caller's work
-    // overtake the queued submission); print what the ticks are instead, so a wait that never
-    // ends (an inverted or a lost submission) names itself.
-    std::unique_lock lk{submitted_cv_mutex};
-    SubmittedCvWaitScope waiter{*this};
-    const auto start = std::chrono::steady_clock::now();
-    auto next_report = start + std::chrono::seconds(5);
-    while ((submitted = submitted_tick.load(std::memory_order_seq_cst)) < tick) {
-        submitted_cv.wait_for(lk, std::chrono::seconds(1));
-        const auto now = std::chrono::steady_clock::now();
-        if (now < next_report) {
-            continue;
-        }
-        next_report = now + std::chrono::seconds(5);
-        work_semaphore.Refresh();
-        std::printf("GPU tick wait: submission %llu not handed to the queue after %lld s "
-                    "(recording %llu, handed to the queue %llu, GPU finished %llu)\n",
-                    (unsigned long long)tick,
-                    (long long)std::chrono::duration_cast<std::chrono::seconds>(now - start).count(),
-                    (unsigned long long)CurrentTick(), (unsigned long long)submitted,
-                    (unsigned long long)work_semaphore.KnownGpuTick());
-        std::fflush(stdout);
-    }
+    const BineGpuDirectSubmitPoolHandle wake_pool =
+        (direct_submit_mode && direct_submit_pool) ? direct_submit_pool->AbiHandle() : nullptr;
+    RenderAbi::RequireRenderApi()->scheduler_core_wait_submitted(core_handle_, tick, wake_pool);
 }
 
 void Scheduler::KickRecording(bool force) {
@@ -1510,82 +1459,98 @@ void Scheduler::RecorderThread(std::stop_token stoken, u32 index) {
     }
 }
 
+namespace {
+
+struct UniqueVoidClosure {
+    Common::UniqueFunction<void> fn;
+};
+
+void RunUniqueVoidClosure(void* user_data) noexcept {
+    try {
+        auto* ctx = static_cast<UniqueVoidClosure*>(user_data);
+        if (ctx != nullptr && ctx->fn) {
+            ctx->fn();
+        }
+    } catch (...) {
+    }
+}
+
+void DestroyUniqueVoidClosure(void* user_data) noexcept {
+    delete static_cast<UniqueVoidClosure*>(user_data);
+}
+
+struct UniqueTickClosure {
+    Common::UniqueFunction<void, u64> fn;
+};
+
+void RunUniqueTickClosure(void* user_data, uint64_t tick) noexcept {
+    try {
+        auto* ctx = static_cast<UniqueTickClosure*>(user_data);
+        if (ctx != nullptr && ctx->fn) {
+            u64 t = tick;
+            ctx->fn(std::move(t));
+        }
+    } catch (...) {
+    }
+}
+
+void DestroyUniqueTickClosure(void* user_data) noexcept {
+    delete static_cast<UniqueTickClosure*>(user_data);
+}
+
+} // namespace
+
+void Scheduler::DeferOperation(Common::UniqueFunction<void>&& bine_func) {
+    if (!bine_func || core_handle_ == nullptr) {
+        return;
+    }
+    auto* ctx = new UniqueVoidClosure{std::move(bine_func)};
+    RenderAbi::RequireRenderApi()->scheduler_core_defer_operation(
+        core_handle_, CurrentTick(), &RunUniqueVoidClosure, ctx, &DestroyUniqueVoidClosure);
+}
+
+void Scheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& bine_func) {
+    if (!bine_func || core_handle_ == nullptr) {
+        return;
+    }
+    auto* ctx = new UniqueVoidClosure{std::move(bine_func)};
+    RenderAbi::RequireRenderApi()->scheduler_core_defer_priority_operation(
+        core_handle_, CurrentTick(), &RunUniqueVoidClosure, ctx, &DestroyUniqueVoidClosure);
+}
+
 void Scheduler::DeferToSubmission(Common::UniqueFunction<void, u64>&& bine_func) {
-    // The commands recorded before the caller's call belong to the current batch or an earlier
-    // one. Reading the batch after recording means the callback can only be run later than the
-    // commands' submission, never earlier (see the declaration).
+    if (!bine_func || core_handle_ == nullptr) {
+        return;
+    }
     const u64 seq = current_batch_seq.load(std::memory_order_acquire);
-    std::scoped_lock lk{submit_defer_mutex};
-    submit_deferred.push_back({seq, std::move(bine_func)});
-    num_submit_deferred.fetch_add(1u, std::memory_order_release);
+    auto* ctx = new UniqueTickClosure{std::move(bine_func)};
+    RenderAbi::RequireRenderApi()->scheduler_core_defer_to_submission(
+        core_handle_, seq, &RunUniqueTickClosure, ctx, &DestroyUniqueTickClosure);
 }
 
 void Scheduler::RunSubmissionDeferred(u64 bine_batch_seq, u64 bine_tick) {
-    if (num_submit_deferred.load(std::memory_order_acquire) == 0u) {
+    if (core_handle_ == nullptr) {
         return;
     }
-    std::vector<Common::UniqueFunction<void, u64>> ready;
-    {
-        std::scoped_lock lk{submit_defer_mutex};
-        std::size_t keep = 0;
-        for (std::size_t i = 0; i < submit_deferred.size(); ++i) {
-            DeferredSubmission& entry = submit_deferred[i];
-            if (entry.batch_seq > bine_batch_seq) {
-                submit_deferred[keep++] = std::move(entry);
-            } else {
-                ready.push_back(std::move(entry.func));
-            }
-        }
-        const u32 removed = static_cast<u32>(submit_deferred.size() - keep);
-        submit_deferred.resize(keep);
-        if (removed != 0u) {
-            num_submit_deferred.fetch_sub(removed, std::memory_order_release);
-        }
-    }
-    for (Common::UniqueFunction<void, u64>& func : ready) {
-        u64 tick = bine_tick;
-        func(std::move(tick));
-    }
+    const uint64_t seq = bine_batch_seq;
+    const uint64_t tick = bine_tick;
+    (void)RenderAbi::RequireRenderApi()->scheduler_core_run_submission_deferred(core_handle_, &seq,
+                                                                                &tick, 1u);
 }
 
 void Scheduler::RunSubmissionDeferredBatch(std::span<DirectSubmitBatch* const> bine_batches) {
-    if (bine_batches.empty() || num_submit_deferred.load(std::memory_order_acquire) == 0u) {
+    if (bine_batches.empty() || core_handle_ == nullptr) {
         return;
     }
-    const u64 max_batch_seq = bine_batches.back()->batch_seq;
-    struct ReadyCallback {
-        Common::UniqueFunction<void, u64> func;
-        u64 tick;
-    };
-    std::vector<ReadyCallback> ready;
-    {
-        std::scoped_lock lk{submit_defer_mutex};
-        std::size_t keep = 0;
-        for (std::size_t i = 0; i < submit_deferred.size(); ++i) {
-            DeferredSubmission& entry = submit_deferred[i];
-            if (entry.batch_seq > max_batch_seq) {
-                submit_deferred[keep++] = std::move(entry);
-            } else {
-                u64 assigned_tick = bine_batches.back()->timeline_tick;
-                for (DirectSubmitBatch* const b : bine_batches) {
-                    if (entry.batch_seq <= b->batch_seq) {
-                        assigned_tick = b->timeline_tick;
-                        break;
-                    }
-                }
-                ready.push_back({std::move(entry.func), assigned_tick});
-            }
-        }
-        const u32 removed = static_cast<u32>(submit_deferred.size() - keep);
-        submit_deferred.resize(keep);
-        if (removed != 0u) {
-            num_submit_deferred.fetch_sub(removed, std::memory_order_release);
-        }
+    const u32 count = static_cast<u32>(std::min<std::size_t>(bine_batches.size(), kBatchPoolSize));
+    std::array<uint64_t, kBatchPoolSize> seqs{};
+    std::array<uint64_t, kBatchPoolSize> ticks{};
+    for (u32 i = 0; i < count; ++i) {
+        seqs[i] = bine_batches[i]->batch_seq;
+        ticks[i] = bine_batches[i]->timeline_tick;
     }
-    for (ReadyCallback& item : ready) {
-        u64 tick = item.tick;
-        item.func(std::move(tick));
-    }
+    (void)RenderAbi::RequireRenderApi()->scheduler_core_run_submission_deferred(
+        core_handle_, seqs.data(), ticks.data(), count);
 }
 
 u32 Scheduler::NoteStreamEndId() {
@@ -1829,41 +1794,18 @@ u64 Scheduler::DirectPendingBatchCount() const noexcept {
 }
 
 void Scheduler::PopPendingOperations() {
-    // A pass pool worker records packets while another worker holds Image&/Buffer& from the
-    // caches: deferred operations (dead images, buffers) erase those entries, so they run on the
-    // sequencer (stage B), as before the pool, whatever path of the packet asks. The flag, not
-    // tls_stream: a submission from inside a pass seals the stream before it gets here.
-    if (tls_pass_worker) {
+    if (tls_pass_worker || core_handle_ == nullptr) {
         return;
     }
-    // Every draw comes here: answer the empty queue before the secondary check, or a capture
-    // with nothing deferred is refused on its first tail draw and the whole pass falls back
-    // inline.
-    if (num_pending_ops.load(std::memory_order_acquire) == 0) {
+    const BineGpuRenderApi* api = RenderAbi::RequireRenderApi();
+    if (api->scheduler_core_pending_operation_count(core_handle_) == 0u) {
         return;
     }
     if (S().secondary) [[unlikely]] {
-        // Deferred cleanup runs on the next draw outside the capture instead of aborting it.
         return;
     }
-    std::scoped_lock lk{pending_ops_mutex};
-    if (pending_ops.empty()) {
-        return;
-    }
-    // Asking the driver is an ioctl: when the oldest operation is not free yet, only every
-    // 32nd call asks (~0.3 ms apart at the draw rate).
-    if (!work_semaphore.IsFree(pending_ops.front().gpu_tick)) {
-        if ((++pending_polls & 31) != 0 && !BbToggle::Disabled(BbToggle::PendingPollLimit)) {
-            return;
-        }
-        work_semaphore.Refresh();
-    }
-    while (!pending_ops.empty() && work_semaphore.IsFree(pending_ops.front().gpu_tick)) {
-        auto op = std::move(pending_ops.front());
-        pending_ops.pop_front();
-        num_pending_ops.fetch_sub(1, std::memory_order_release);
-        op.callback();
-    }
+    const int32_t force_poll = BbToggle::Disabled(BbToggle::PendingPollLimit) ? 1 : 0;
+    (void)api->scheduler_core_pop_pending_operations(core_handle_, force_poll);
 }
 
 SubmissionBatch* Scheduler::AcquireBatch() {
@@ -1914,72 +1856,76 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 
 }
 
+namespace {
+
+void RunBeforeSubmitTrampoline(void* user_data) noexcept {
+    try {
+        auto* info = static_cast<SubmitInfo*>(user_data);
+        if (info == nullptr) {
+            return;
+        }
+        for (auto& op : info->before_submit) {
+            if (op) {
+                op();
+            }
+        }
+    } catch (...) {
+    }
+}
+
+} // namespace
+
 void Scheduler::QueueSubmit(std::span<const vk::CommandBuffer> cmdbufs, SubmitInfo& info) {
-    // A prepared frame is first read by the present blit (Transfer), and diagnostic
-    // dumps also read it before ColorAttachmentOutput. Waiting only at color output
-    // lets those reads race the encode that produces the frame. All submission waits
-    // cover their earliest consumers, regardless of their index in SubmitInfo.
-    // vkQueueSubmit2: Mesa's anti-lag layer (AMD Anti-Lag 2) adds its timeline semaphore to the
-    // signals; on vkQueueSubmit it shifts the submission's own signal values by one place (Mesa
-    // 26.2: our timeline signalled with 0, the device lost at the title screen), on
-    // vkQueueSubmit2 it is right.
-    std::array<vk::SemaphoreSubmitInfo, SubmitInfo::MaxSemaphores> waits;
+    BineGpuQueueSubmitDesc desc{};
+    bine_gpu_queue_submit_desc_init(&desc);
+    desc.submit_kind = static_cast<uint32_t>(info.submit_kind);
+    desc.num_waits = std::min<u32>(info.num_wait_semas, BINE_GPU_MAX_SUBMIT_SEMAPHORES);
+    desc.num_signals = std::min<u32>(info.num_signal_semas, BINE_GPU_MAX_SUBMIT_SEMAPHORES);
     const bool narrow_waits = GameVkDirect::VkNarrowBarriersEnabled();
-    for (u32 i = 0; i < info.num_wait_semas; ++i) {
-        waits[i] = {.semaphore = info.wait_semas[i],
-                    .value = info.wait_ticks[i],
-                    .stageMask = GameVkDirect::SelectSubmitWaitStageMask(
-                        info.submit_kind == SubmitKind::Present, i, info.wait_ticks[i],
-                        narrow_waits)};
+    for (u32 i = 0; i < desc.num_waits; ++i) {
+        desc.waits[i].semaphore =
+            reinterpret_cast<BineGpuVkSemaphore>(static_cast<VkSemaphore>(info.wait_semas[i]));
+        desc.waits[i].value = info.wait_ticks[i];
+        desc.waits[i].stage_mask = static_cast<uint64_t>(GameVkDirect::SelectSubmitWaitStageMask(
+            info.submit_kind == SubmitKind::Present, i, info.wait_ticks[i], narrow_waits));
     }
-    std::array<vk::SemaphoreSubmitInfo, SubmitInfo::MaxSemaphores> signals;
-    for (u32 i = 0; i < info.num_signal_semas; ++i) {
-        signals[i] = {.semaphore = info.signal_semas[i],
-                      .value = info.signal_ticks[i],
-                      .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+    for (u32 i = 0; i < desc.num_signals; ++i) {
+        desc.signals[i].semaphore =
+            reinterpret_cast<BineGpuVkSemaphore>(static_cast<VkSemaphore>(info.signal_semas[i]));
+        desc.signals[i].value = info.signal_ticks[i];
+        desc.signals[i].stage_mask =
+            static_cast<uint64_t>(vk::PipelineStageFlagBits2::eAllCommands);
     }
-    thread_local std::vector<vk::CommandBufferSubmitInfo> buffers;
-    buffers.clear();
-    for (const vk::CommandBuffer cmdbuf : cmdbufs) {
-        buffers.push_back({.commandBuffer = cmdbuf});
+
+    boost::container::small_vector<BineGpuVkCommandBuffer, 32> raw_cbs;
+    raw_cbs.reserve(cmdbufs.size());
+    for (const vk::CommandBuffer cb : cmdbufs) {
+        raw_cbs.push_back(
+            reinterpret_cast<BineGpuVkCommandBuffer>(static_cast<VkCommandBuffer>(cb)));
     }
-    // Low latency: the frame this submission belongs to (Reflex: for the driver; Anti-Lag 2
-    // times the submissions itself).
+    desc.num_cmdbufs = static_cast<uint32_t>(raw_cbs.size());
+    desc.cmdbufs = raw_cbs.empty() ? nullptr : raw_cbs.data();
+    desc.fence = reinterpret_cast<BineGpuVkFence>(static_cast<VkFence>(info.fence));
+
     auto& low_latency = LowLatency::Get();
     if (renders_frames && info.present_id == 0 && low_latency.Available()) {
         info.present_id = low_latency.RenderPresentId();
         low_latency.RenderSubmitStart();
     }
-    const vk::LatencySubmissionPresentIdNV latency_id{.presentID = info.present_id};
-    const vk::SubmitInfo2 submit{
-        .pNext = info.present_id != 0 && low_latency.GetBackend() == LowLatency::Backend::Reflex
-                     ? &latency_id
-                     : nullptr,
-        .waitSemaphoreInfoCount = info.num_wait_semas,
-        .pWaitSemaphoreInfos = waits.data(),
-        .commandBufferInfoCount = u32(buffers.size()),
-        .pCommandBufferInfos = buffers.data(),
-        .signalSemaphoreInfoCount = info.num_signal_semas,
-        .pSignalSemaphoreInfos = signals.data(),
-    };
-    vk::Result result;
+    desc.present_id = info.present_id;
+    if (!info.before_submit.empty()) {
+        desc.before_submit_fn = &RunBeforeSubmitTrampoline;
+        desc.before_submit_user_data = &info;
+    }
+
+    vk::Result result = vk::Result::eSuccess;
     {
         const GameVkDirect::DirectProfScope bine_queue_submit_prof{
             GameVkDirect::DirectProf::QueueSubmit};
-        SubmitLock queue_lock{QueueMutex(), "scheduler.queue-submit"};
-        for (auto& operation : info.before_submit) {
-            operation();
-        }
-        if (SubmitSync::Enabled()) {
-            SubmitSync::Record(instance.GetDevice(), instance.GetGraphicsQueue(), info.submit_kind,
-                               {waits.data(), info.num_wait_semas},
-                               {signals.data(), info.num_signal_semas});
-        }
         BbStats::VkMemTimer timer{BbStats::t_vk_submit, BbStats::n_vk_submit};
-        result = instance.GetGraphicsQueue().submit2(submit, info.fence);
-    }
-    if (result == vk::Result::eErrorDeviceLost) {
-        Breadcrumbs::ReportDeviceLost("submit");
+        const int32_t rc =
+            RenderAbi::RequireRenderApi()->scheduler_core_queue_submit(core_handle_, &desc);
+        result = static_cast<vk::Result>(rc);
     }
     Check<"submit commands">(result);
     recorded_segments.fetch_add(cmdbufs.size(), std::memory_order_relaxed);
@@ -2842,26 +2788,6 @@ void Scheduler::SubmitExternalPrimaryCommandBuffers(std::span<const vk::CommandB
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
     V2SetSkip::Invalidate();
-}
-
-void Scheduler::PriorityOpsThread(std::stop_token stop) {
-    Common::SetCurrentThreadName("bb:SchedOps");
-    while (true) {
-        PendingOp op;
-        {
-            std::unique_lock lk{priority_ops_mutex};
-            if (!priority_ops_cv.wait(lk, stop, [this] { return !priority_ops.empty(); })) {
-                return;
-            }
-            op = std::move(priority_ops.front());
-            priority_ops.pop_front();
-        }
-        work_semaphore.Wait(op.gpu_tick);
-        if (stop.stop_requested()) {
-            return;
-        }
-        op.callback();
-    }
 }
 
 } // namespace Vulkan

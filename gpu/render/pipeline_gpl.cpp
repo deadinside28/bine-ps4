@@ -1,23 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport render: VK_EXT_graphics_pipeline_library (GPL) manager implementation.
+// bbport render: thin C++ adapter for `GplManager` (`VK_EXT_graphics_pipeline_library`) over
+// `BineGpuRenderApi`.
+
 #include "render/pipeline_gpl.h"
 
-#include <chrono>
-#include <cstring>
+#include <atomic>
 #include <mutex>
 
-#ifndef _WIN32
-#include <sys/resource.h>
-#endif
-
-#include <boost/container/static_vector.hpp>
-#include <xxhash.h>
-
 #include "common/assert.h"
-#include "common/logging/log.h"
 #include "render/driver_pcache.h"
 #include "render/game_vk_state.h"
+#include "render/render_abi_loader.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
 #include "vulkan/instance.h"
@@ -26,26 +20,174 @@ namespace Vulkan {
 
 namespace {
 
-template <typename T>
-std::size_t HashPod(const T& value) noexcept {
-    return static_cast<std::size_t>(XXH3_64bits(&value, sizeof(T)));
-}
-
 void MixHash(std::size_t& seed, u64 value) noexcept {
     seed ^= static_cast<std::size_t>(value) + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
 }
 
-template <typename Array>
-void DestroyShardMap(vk::Device device, Array& shards) {
-    for (auto& shard : shards) {
-        std::unique_lock lock(shard.mutex);
-        for (const auto& [key, pipeline] : shard.map) {
-            if (pipeline) {
-                device.destroyPipeline(pipeline);
-            }
+void LockPipelineCacheTrampoline(void* /*user_data*/, int32_t exclusive) noexcept {
+    try {
+        if (exclusive != 0) {
+            DriverPcache::CacheMutex().lock();
+        } else {
+            DriverPcache::CacheMutex().lock_shared();
         }
-        shard.map.clear();
+    } catch (...) {
     }
+}
+
+void UnlockPipelineCacheTrampoline(void* /*user_data*/, int32_t exclusive) noexcept {
+    try {
+        if (exclusive != 0) {
+            DriverPcache::CacheMutex().unlock();
+        } else {
+            DriverPcache::CacheMutex().unlock_shared();
+        }
+    } catch (...) {
+    }
+}
+
+void OnGplStatTrampoline(void* /*user_data*/, uint32_t stat_kind, uint64_t delta) noexcept {
+    switch (static_cast<BineGpuGplStatKind>(stat_kind)) {
+    case BINE_GPU_GPL_STAT_LIB_HIT:
+        BbStats::gpl_lib_hits.fetch_add(delta, std::memory_order_relaxed);
+        break;
+    case BINE_GPU_GPL_STAT_LIB_MISS:
+        BbStats::gpl_lib_misses.fetch_add(delta, std::memory_order_relaxed);
+        break;
+    case BINE_GPU_GPL_STAT_PRE_RASTER_HIT:
+        BbStats::gpl_pre_raster_hits.fetch_add(delta, std::memory_order_relaxed);
+        break;
+    case BINE_GPU_GPL_STAT_PRE_RASTER_MISS:
+        BbStats::gpl_pre_raster_misses.fetch_add(delta, std::memory_order_relaxed);
+        break;
+    case BINE_GPU_GPL_STAT_FS_HIT:
+        BbStats::gpl_fs_hits.fetch_add(delta, std::memory_order_relaxed);
+        break;
+    case BINE_GPU_GPL_STAT_FS_MISS:
+        BbStats::gpl_fs_misses.fetch_add(delta, std::memory_order_relaxed);
+        break;
+    case BINE_GPU_GPL_STAT_FAST_LINK:
+        BbStats::gpl_fast_links.fetch_add(delta, std::memory_order_relaxed);
+        break;
+    case BINE_GPU_GPL_STAT_FAST_LINK_NS:
+        BbStats::gpl_fast_link_total_ns.fetch_add(delta, std::memory_order_relaxed);
+        break;
+    case BINE_GPU_GPL_STAT_OPT_LINK:
+        BbStats::gpl_optimized_links.fetch_add(delta, std::memory_order_relaxed);
+        break;
+    case BINE_GPU_GPL_STAT_OPT_LINK_NS:
+        BbStats::gpl_optimized_link_total_ns.fetch_add(delta, std::memory_order_relaxed);
+        break;
+    case BINE_GPU_GPL_STAT_OPT_HIT:
+        BbStats::gpl_optimized_hits.fetch_add(delta, std::memory_order_relaxed);
+        break;
+    }
+}
+
+struct LtoTaskClosure {
+    std::function<void()> fn;
+};
+
+void RunLtoTaskTrampoline(void* user_data) noexcept {
+    try {
+        auto* ctx = static_cast<LtoTaskClosure*>(user_data);
+        if (ctx != nullptr && ctx->fn) {
+            ctx->fn();
+        }
+    } catch (...) {
+    }
+}
+
+void DestroyLtoTaskTrampoline(void* user_data) noexcept {
+    delete static_cast<LtoTaskClosure*>(user_data);
+}
+
+BineGpuGplVertexInputKey ToAbiViKey(const GplVertexInputKey& k) noexcept {
+    BineGpuGplVertexInputKey out{};
+    bine_gpu_gpl_vertex_input_key_init(&out);
+    out.topology = static_cast<uint32_t>(k.topology);
+    out.primitive_restart_enable = k.primitive_restart_enable ? 1u : 0u;
+    out.vertex_input_dynamic_state = k.vertex_input_dynamic_state ? 1u : 0u;
+    out.dynamic_topology = k.dynamic_topology ? 1u : 0u;
+    return out;
+}
+
+BineGpuGplPreRasterKey ToAbiPrKey(const GplPreRasterKey& k) noexcept {
+    BineGpuGplPreRasterKey out{};
+    bine_gpu_gpl_pre_raster_key_init(&out);
+    out.vs_hash = k.vs_hash;
+    out.gs_hash = k.gs_hash;
+    out.tcs_hash = k.tcs_hash;
+    out.tes_hash = k.tes_hash;
+    out.layout = reinterpret_cast<BineGpuVkPipelineLayout>(static_cast<VkPipelineLayout>(k.layout));
+    out.polygon_mode = static_cast<uint32_t>(k.polygon_mode);
+    out.provoking_vertex = static_cast<uint32_t>(k.provoking_vertex);
+    out.patch_control_points = k.patch_control_points;
+    out.negative_one_to_one = k.negative_one_to_one ? 1u : 0u;
+    out.depth_clip_enable = k.depth_clip_enable ? 1u : 0u;
+    out.depth_clamp_enable = k.depth_clamp_enable ? 1u : 0u;
+    return out;
+}
+
+BineGpuGplFragmentShaderKey ToAbiFsKey(const GplFragmentShaderKey& k) noexcept {
+    BineGpuGplFragmentShaderKey out{};
+    bine_gpu_gpl_fragment_shader_key_init(&out);
+    out.fs_hash = k.fs_hash;
+    out.color_spec_hash = k.color_spec_hash;
+    out.layout = reinterpret_cast<BineGpuVkPipelineLayout>(static_cast<VkPipelineLayout>(k.layout));
+    out.rasterization_samples = static_cast<uint32_t>(k.rasterization_samples);
+    out.sample_shading_enable = k.sample_shading_enable ? 1u : 0u;
+    out.has_spec_constants = k.has_spec_constants ? 1u : 0u;
+    return out;
+}
+
+BineGpuGplFragmentOutputKey ToAbiFoKey(const GplFragmentOutputKey& k) noexcept {
+    BineGpuGplFragmentOutputKey out{};
+    bine_gpu_gpl_fragment_output_key_init(&out);
+    out.num_color_attachments = k.num_color_attachments;
+    for (u32 i = 0; i < ShaderV2::GplMaxColorAttachments; ++i) {
+        out.color_formats[i] = static_cast<uint32_t>(k.color_formats[i]);
+    }
+    out.depth_format = static_cast<uint32_t>(k.depth_format);
+    out.stencil_format = static_cast<uint32_t>(k.stencil_format);
+    out.rasterization_samples = static_cast<uint32_t>(k.rasterization_samples);
+    out.sample_shading_enable = k.sample_shading_enable ? 1u : 0u;
+    out.blend_hash = k.blend_hash;
+    return out;
+}
+
+BineGpuGplFragmentOutputDesc ToAbiFoDesc(const GplFragmentOutputDesc& d) noexcept {
+    BineGpuGplFragmentOutputDesc out{};
+    bine_gpu_gpl_fragment_output_desc_init(&out);
+    for (u32 i = 0; i < ShaderV2::GplMaxColorAttachments; ++i) {
+        const auto& b = d.blend_attachments[i];
+        out.blend_attachments[i] = BineGpuGplBlendAttachment{
+            .blend_enable = b.blendEnable ? 1u : 0u,
+            .src_color_blend_factor = static_cast<uint32_t>(b.srcColorBlendFactor),
+            .dst_color_blend_factor = static_cast<uint32_t>(b.dstColorBlendFactor),
+            .color_blend_op = static_cast<uint32_t>(b.colorBlendOp),
+            .src_alpha_blend_factor = static_cast<uint32_t>(b.srcAlphaBlendFactor),
+            .dst_alpha_blend_factor = static_cast<uint32_t>(b.dstAlphaBlendFactor),
+            .alpha_blend_op = static_cast<uint32_t>(b.alphaBlendOp),
+            .color_write_mask = static_cast<uint32_t>(b.colorWriteMask),
+        };
+        out.color_samples[i] = static_cast<uint32_t>(d.color_samples[i]);
+    }
+    out.depth_samples = static_cast<uint32_t>(d.depth_samples);
+    out.logic_op = static_cast<uint32_t>(d.logic_op);
+    out.logic_op_enable = d.logic_op_enable ? 1u : 0u;
+    out.mixed_depth_samples = d.mixed_depth_samples ? 1u : 0u;
+    return out;
+}
+
+BineGpuGplFullPipelineKey ToAbiFullKey(const GplFullPipelineKey& k) noexcept {
+    BineGpuGplFullPipelineKey out{};
+    bine_gpu_gpl_full_pipeline_key_init(&out);
+    out.vi = ToAbiViKey(k.vi);
+    out.pr = ToAbiPrKey(k.pr);
+    out.fs = ToAbiFsKey(k.fs);
+    out.fo = ToAbiFoKey(k.fo);
+    return out;
 }
 
 } // namespace
@@ -109,10 +251,25 @@ std::size_t GplFullPipelineKeyHash::operator()(const GplFullPipelineKey& key) co
 }
 
 GplManager::GplManager(const Instance& instance_arg)
-    : instance{instance_arg}, retain_lto{bb_env_off("BB_GPL_LTO") == 0} {}
+    : instance_{instance_arg}, retain_lto_{bb_env_off("BB_GPL_LTO") == 0} {
+    BineGpuGplConfig cfg{};
+    bine_gpu_gpl_config_init(&cfg);
+    cfg.retain_lto = retain_lto_ ? 1u : 0u;
+    cfg.statics_ext_enabled = GameVkDirect::StaticsExtEnabled() ? 1u : 0u;
+    cfg.lock_pipeline_cache_fn = &LockPipelineCacheTrampoline;
+    cfg.unlock_pipeline_cache_fn = &UnlockPipelineCacheTrampoline;
+    cfg.on_stat_fn = &OnGplStatTrampoline;
+    cfg.user_data = nullptr;
+
+    handle_ = RenderAbi::RequireRenderApi()->gpl_manager_create(instance_.AbiHandle(), &cfg);
+}
 
 GplManager::~GplManager() {
     Shutdown();
+    if (handle_ != nullptr) {
+        RenderAbi::RequireRenderApi()->gpl_manager_destroy(handle_);
+        handle_ = nullptr;
+    }
 }
 
 bool GplManager::IsEnabledByEnv() noexcept {
@@ -121,468 +278,160 @@ bool GplManager::IsEnabledByEnv() noexcept {
 }
 
 bool GplManager::IsSupported() const noexcept {
-    return instance.IsGraphicsPipelineLibrarySupported();
+    return handle_ != nullptr &&
+           RenderAbi::RequireRenderApi()->gpl_manager_is_supported(handle_) != 0;
 }
 
 u64 GplManager::HashColorSpecConstants(
     const std::array<u32, ShaderV2::GplMaxSpecConstants>& values) noexcept {
-    return XXH3_64bits(values.data(), values.size() * sizeof(u32));
+    return RenderAbi::RequireRenderApi()->gpl_hash_color_spec_constants(
+        values.data(), static_cast<uint32_t>(values.size()));
 }
 
 u64 GplManager::HashBlendState(const GplFragmentOutputDesc& desc,
                                u32 num_color_attachments) noexcept {
-    u64 h = 0;
-    const u32 count = std::min<u32>(num_color_attachments, ShaderV2::GplMaxColorAttachments);
-    for (u32 i = 0; i < count; ++i) {
-        const auto& b = desc.blend_attachments[i];
-        const u64 packed = (static_cast<u64>(b.blendEnable) << 0) |
-                           (static_cast<u64>(b.srcColorBlendFactor) << 1) |
-                           (static_cast<u64>(b.dstColorBlendFactor) << 7) |
-                           (static_cast<u64>(b.colorBlendOp) << 13) |
-                           (static_cast<u64>(b.srcAlphaBlendFactor) << 19) |
-                           (static_cast<u64>(b.dstAlphaBlendFactor) << 25) |
-                           (static_cast<u64>(b.alphaBlendOp) << 31) |
-                           (static_cast<u64>(static_cast<VkColorComponentFlags>(b.colorWriteMask))
-                            << 37);
-        h = XXH3_64bits_withSeed(&packed, sizeof(packed), h);
-    }
-    const u64 logic = (desc.logic_op_enable ? 1ULL : 0ULL) |
-                      (static_cast<u64>(desc.logic_op) << 1);
-    return XXH3_64bits_withSeed(&logic, sizeof(logic), h);
-}
-
-vk::PipelineCreateFlags GplManager::LibraryFlags() const noexcept {
-    vk::PipelineCreateFlags flags = vk::PipelineCreateFlagBits::eLibraryKHR;
-    if (retain_lto) {
-        flags |= vk::PipelineCreateFlagBits::eRetainLinkTimeOptimizationInfoEXT;
-    }
-    return flags;
-}
-
-template <typename Key, typename Hash, typename Builder>
-vk::Pipeline GplManager::GetOrCreateImpl(std::array<Shard<Key, Hash>, NumShards>& shards,
-                                         const Key& key, const Hash& hasher,
-                                         std::atomic<u64>& count_stat, std::atomic<u64>* hit_stat,
-                                         std::atomic<u64>* miss_stat,
-                                         std::atomic<u64>* bb_hit_stat,
-                                         std::atomic<u64>* bb_miss_stat, Builder&& builder,
-                                         bool* out_miss) {
-    const std::size_t shard_idx = hasher(key) % NumShards;
-    auto& shard = shards[shard_idx];
-    {
-        std::shared_lock lock(shard.mutex);
-        if (const auto it = shard.map.find(key); it != shard.map.end()) {
-            hits.fetch_add(1, std::memory_order_relaxed);
-            BbStats::gpl_lib_hits.fetch_add(1, std::memory_order_relaxed);
-            if (hit_stat != nullptr) {
-                hit_stat->fetch_add(1, std::memory_order_relaxed);
-            }
-            if (bb_hit_stat != nullptr) {
-                bb_hit_stat->fetch_add(1, std::memory_order_relaxed);
-            }
-            if (out_miss != nullptr) {
-                *out_miss = false;
-            }
-            return it->second;
-        }
-    }
-
-    if (out_miss != nullptr) {
-        *out_miss = true;
-    }
-    misses.fetch_add(1, std::memory_order_relaxed);
-    BbStats::gpl_lib_misses.fetch_add(1, std::memory_order_relaxed);
-    if (miss_stat != nullptr) {
-        miss_stat->fetch_add(1, std::memory_order_relaxed);
-    }
-    if (bb_miss_stat != nullptr) {
-        bb_miss_stat->fetch_add(1, std::memory_order_relaxed);
-    }
-    vk::Pipeline created = builder();
-    ASSERT_MSG(created, "GplManager: failed to build GPL library");
-
-    std::unique_lock lock(shard.mutex);
-    const auto [it, inserted] = shard.map.emplace(key, created);
-    if (!inserted) {
-        instance.GetDevice().destroyPipeline(created);
-        return it->second;
-    }
-    count_stat.fetch_add(1, std::memory_order_relaxed);
-    return created;
+    const BineGpuGplFragmentOutputDesc abi_desc = ToAbiFoDesc(desc);
+    return RenderAbi::RequireRenderApi()->gpl_hash_blend_state(&abi_desc, num_color_attachments);
 }
 
 vk::Pipeline GplManager::GetOrCreateVertexInput(const GplVertexInputKey& key,
                                                 vk::PipelineCache cache, bool* out_miss) {
-    return GetOrCreateImpl(vi_shards, key, GplVertexInputKeyHash{}, vi_count, nullptr, nullptr,
-                           nullptr, nullptr, [&] { return BuildVertexInput(key, cache); },
-                           out_miss);
+    const BineGpuGplVertexInputKey abi_key = ToAbiViKey(key);
+    int32_t miss = 0;
+    const BineGpuVkPipeline raw = RenderAbi::RequireRenderApi()->gpl_get_or_create_vertex_input(
+        handle_, &abi_key,
+        reinterpret_cast<BineGpuVkPipelineCache>(static_cast<VkPipelineCache>(cache)),
+        out_miss != nullptr ? &miss : nullptr);
+    if (out_miss != nullptr) {
+        *out_miss = (miss != 0);
+    }
+    return vk::Pipeline{reinterpret_cast<VkPipeline>(raw)};
 }
 
 vk::Pipeline GplManager::GetOrCreatePreRaster(const GplPreRasterKey& key,
-                                              const GplPreRasterDesc& desc,
-                                              vk::PipelineCache cache, bool* out_miss) {
-    return GetOrCreateImpl(pre_raster_shards, key, GplPreRasterKeyHash{}, pre_raster_count,
-                           &pre_raster_hits, &pre_raster_misses, &BbStats::gpl_pre_raster_hits,
-                           &BbStats::gpl_pre_raster_misses,
-                           [&] { return BuildPreRaster(key, desc, cache); }, out_miss);
+                                              const GplPreRasterDesc& desc, vk::PipelineCache cache,
+                                              bool* out_miss) {
+    const BineGpuGplPreRasterKey abi_key = ToAbiPrKey(key);
+    BineGpuGplPreRasterDesc abi_desc{};
+    bine_gpu_gpl_pre_raster_desc_init(&abi_desc);
+    abi_desc.vs_module =
+        reinterpret_cast<BineGpuVkShaderModule>(static_cast<VkShaderModule>(desc.vs_module));
+    abi_desc.gs_module =
+        reinterpret_cast<BineGpuVkShaderModule>(static_cast<VkShaderModule>(desc.gs_module));
+    abi_desc.tcs_module =
+        reinterpret_cast<BineGpuVkShaderModule>(static_cast<VkShaderModule>(desc.tcs_module));
+    abi_desc.tes_module =
+        reinterpret_cast<BineGpuVkShaderModule>(static_cast<VkShaderModule>(desc.tes_module));
+    abi_desc.vs_subgroup_size = desc.vs_subgroup_size.value_or(0u);
+    abi_desc.gs_subgroup_size = desc.gs_subgroup_size.value_or(0u);
+    abi_desc.tcs_subgroup_size = desc.tcs_subgroup_size.value_or(0u);
+    abi_desc.tes_subgroup_size = desc.tes_subgroup_size.value_or(0u);
+
+    int32_t miss = 0;
+    const BineGpuVkPipeline raw = RenderAbi::RequireRenderApi()->gpl_get_or_create_pre_raster(
+        handle_, &abi_key, &abi_desc,
+        reinterpret_cast<BineGpuVkPipelineCache>(static_cast<VkPipelineCache>(cache)),
+        out_miss != nullptr ? &miss : nullptr);
+    if (out_miss != nullptr) {
+        *out_miss = (miss != 0);
+    }
+    return vk::Pipeline{reinterpret_cast<VkPipeline>(raw)};
 }
 
 vk::Pipeline GplManager::GetOrCreateFragmentShader(const GplFragmentShaderKey& key,
                                                    const GplFragmentShaderDesc& desc,
                                                    vk::PipelineCache cache, bool* out_miss) {
-    return GetOrCreateImpl(fs_shards, key, GplFragmentShaderKeyHash{}, fs_count, &fs_hits,
-                           &fs_misses, &BbStats::gpl_fs_hits, &BbStats::gpl_fs_misses,
-                           [&] { return BuildFragmentShader(key, desc, cache); }, out_miss);
+    const BineGpuGplFragmentShaderKey abi_key = ToAbiFsKey(key);
+    BineGpuGplFragmentShaderDesc abi_desc{};
+    bine_gpu_gpl_fragment_shader_desc_init(&abi_desc);
+    abi_desc.fs_module =
+        reinterpret_cast<BineGpuVkShaderModule>(static_cast<VkShaderModule>(desc.fs_module));
+    abi_desc.fs_subgroup_size = desc.fs_subgroup_size.value_or(0u);
+    for (u32 i = 0; i < ShaderV2::GplMaxSpecConstants; ++i) {
+        abi_desc.spec_values[i] = desc.spec_values[i];
+    }
+
+    int32_t miss = 0;
+    const BineGpuVkPipeline raw = RenderAbi::RequireRenderApi()->gpl_get_or_create_fragment_shader(
+        handle_, &abi_key, &abi_desc,
+        reinterpret_cast<BineGpuVkPipelineCache>(static_cast<VkPipelineCache>(cache)),
+        out_miss != nullptr ? &miss : nullptr);
+    if (out_miss != nullptr) {
+        *out_miss = (miss != 0);
+    }
+    return vk::Pipeline{reinterpret_cast<VkPipeline>(raw)};
 }
 
 vk::Pipeline GplManager::GetOrCreateFragmentOutput(const GplFragmentOutputKey& key,
                                                    const GplFragmentOutputDesc& desc,
                                                    vk::PipelineCache cache, bool* out_miss) {
-    return GetOrCreateImpl(fo_shards, key, GplFragmentOutputKeyHash{}, fo_count, nullptr, nullptr,
-                           nullptr, nullptr, [&] { return BuildFragmentOutput(key, desc, cache); },
-                           out_miss);
-}
+    const BineGpuGplFragmentOutputKey abi_key = ToAbiFoKey(key);
+    const BineGpuGplFragmentOutputDesc abi_desc = ToAbiFoDesc(desc);
 
-vk::Pipeline GplManager::BuildVertexInput(const GplVertexInputKey& key,
-                                          vk::PipelineCache cache) const {
-    const vk::Device device = instance.GetDevice();
-    vk::GraphicsPipelineLibraryCreateInfoEXT gpl_info{};
-    gpl_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eVertexInputInterface;
-
-    vk::PipelineInputAssemblyStateCreateInfo ia_state{};
-    ia_state.topology = key.topology;
-    ia_state.primitiveRestartEnable = key.primitive_restart_enable;
-
-    const vk::PipelineVertexInputStateCreateInfo empty_vi{};
-    const bool dyn_vi = key.vertex_input_dynamic_state && instance.IsVertexInputDynamicState();
-    boost::container::static_vector<vk::DynamicState, 4> dyn_states;
-    dyn_states.push_back(vk::DynamicState::ePrimitiveRestartEnable);
-    if (key.dynamic_topology) {
-        dyn_states.push_back(vk::DynamicState::ePrimitiveTopology);
+    int32_t miss = 0;
+    const BineGpuVkPipeline raw = RenderAbi::RequireRenderApi()->gpl_get_or_create_fragment_output(
+        handle_, &abi_key, &abi_desc,
+        reinterpret_cast<BineGpuVkPipelineCache>(static_cast<VkPipelineCache>(cache)),
+        out_miss != nullptr ? &miss : nullptr);
+    if (out_miss != nullptr) {
+        *out_miss = (miss != 0);
     }
-    if (dyn_vi) {
-        dyn_states.push_back(vk::DynamicState::eVertexInputEXT);
-    }
-    vk::PipelineDynamicStateCreateInfo dyn_info{};
-    dyn_info.dynamicStateCount = u32(dyn_states.size());
-    dyn_info.pDynamicStates = dyn_states.data();
-
-    vk::GraphicsPipelineCreateInfo gp_info{};
-    gp_info.pNext = &gpl_info;
-    gp_info.flags = LibraryFlags();
-    gp_info.pVertexInputState = dyn_vi ? nullptr : &empty_vi;
-    gp_info.pInputAssemblyState = &ia_state;
-    gp_info.pDynamicState = &dyn_info;
-
-    DriverPcache::PipelineCreateLock cache_lock{instance.IsValidationEnabled()};
-    const auto [res, pipe] = device.createGraphicsPipeline(cache, gp_info);
-    ASSERT_MSG(res == vk::Result::eSuccess, "Failed to create VertexInput GPL library: {}",
-               vk::to_string(res));
-    return pipe;
-}
-
-vk::Pipeline GplManager::BuildPreRaster(const GplPreRasterKey& key, const GplPreRasterDesc& desc,
-                                        vk::PipelineCache cache) const {
-    const vk::Device device = instance.GetDevice();
-    vk::GraphicsPipelineLibraryCreateInfoEXT gpl_info{};
-    gpl_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::ePreRasterizationShaders;
-
-    boost::container::static_vector<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo, 4>
-        subgroup_infos;
-    boost::container::static_vector<vk::PipelineShaderStageCreateInfo, 4> stages;
-    const auto add_stage = [&](vk::ShaderStageFlagBits stage, vk::ShaderModule module,
-                               const std::optional<u32>& subgroup_size) {
-        if (!module) {
-            return;
-        }
-        const void* pnext = nullptr;
-        if (subgroup_size.has_value()) {
-            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo sg{};
-            sg.requiredSubgroupSize = *subgroup_size;
-            subgroup_infos.push_back(sg);
-            pnext = &subgroup_infos.back();
-        }
-        vk::PipelineShaderStageCreateInfo st{};
-        st.pNext = pnext;
-        st.stage = stage;
-        st.module = module;
-        st.pName = "main";
-        stages.push_back(st);
-    };
-    add_stage(vk::ShaderStageFlagBits::eVertex, desc.vs_module, desc.vs_subgroup_size);
-    add_stage(vk::ShaderStageFlagBits::eTessellationControl, desc.tcs_module,
-              desc.tcs_subgroup_size);
-    add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, desc.tes_module,
-              desc.tes_subgroup_size);
-    add_stage(vk::ShaderStageFlagBits::eGeometry, desc.gs_module, desc.gs_subgroup_size);
-
-    vk::PipelineViewportDepthClipControlCreateInfoEXT clip_ctrl{};
-    clip_ctrl.negativeOneToOne = key.negative_one_to_one;
-    vk::PipelineViewportStateCreateInfo vp_state{};
-    if (instance.IsDepthClipControlSupported()) {
-        vp_state.pNext = &clip_ctrl;
-    }
-
-    vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT provoking_info{};
-    provoking_info.provokingVertexMode = key.provoking_vertex;
-    vk::PipelineRasterizationDepthClipStateCreateInfoEXT depth_clip_info{};
-    depth_clip_info.depthClipEnable = key.depth_clip_enable;
-    void* raster_pnext = nullptr;
-    if (instance.IsProvokingVertexSupported()) {
-        provoking_info.pNext = raster_pnext;
-        raster_pnext = &provoking_info;
-    }
-    if (instance.IsDepthClipEnableSupported() &&
-        (!GameVkDirect::StaticsExtEnabled() || !instance.IsDynamicDepthClipEnableSupported())) {
-        depth_clip_info.pNext = raster_pnext;
-        raster_pnext = &depth_clip_info;
-    }
-
-    vk::PipelineRasterizationStateCreateInfo rs_state{};
-    rs_state.pNext = raster_pnext;
-    rs_state.depthClampEnable = key.depth_clamp_enable;
-    rs_state.polygonMode = key.polygon_mode;
-    rs_state.lineWidth = 1.0f;
-
-    const bool has_tess = desc.tcs_module || desc.tes_module;
-    vk::PipelineTessellationStateCreateInfo tess_state{};
-    tess_state.patchControlPoints = key.patch_control_points > 0 ? key.patch_control_points : 3u;
-
-    boost::container::static_vector<vk::DynamicState, 16> dyn_states = {
-        vk::DynamicState::eViewportWithCount,
-        vk::DynamicState::eScissorWithCount,
-        vk::DynamicState::eCullMode,
-        vk::DynamicState::eFrontFace,
-        vk::DynamicState::eDepthBiasEnable,
-        vk::DynamicState::eDepthBias,
-        vk::DynamicState::eRasterizerDiscardEnable,
-        vk::DynamicState::eLineWidth,
-    };
-    if (GameVkDirect::StaticsExtEnabled()) {
-        if (instance.IsDynamicDepthClipEnableSupported()) {
-            dyn_states.push_back(vk::DynamicState::eDepthClipEnableEXT);
-        }
-        if (instance.IsDynamicDepthClipNegativeOneToOneSupported()) {
-            dyn_states.push_back(vk::DynamicState::eDepthClipNegativeOneToOneEXT);
-        }
-        if (instance.IsDynamicDepthClampEnableSupported()) {
-            dyn_states.push_back(vk::DynamicState::eDepthClampEnableEXT);
-        }
-    }
-    vk::PipelineDynamicStateCreateInfo dyn_info{};
-    dyn_info.dynamicStateCount = u32(dyn_states.size());
-    dyn_info.pDynamicStates = dyn_states.data();
-
-    vk::GraphicsPipelineCreateInfo gp_info{};
-    gp_info.pNext = &gpl_info;
-    gp_info.flags = LibraryFlags();
-    gp_info.stageCount = u32(stages.size());
-    gp_info.pStages = stages.data();
-    gp_info.pTessellationState = has_tess ? &tess_state : nullptr;
-    gp_info.pViewportState = &vp_state;
-    gp_info.pRasterizationState = &rs_state;
-    gp_info.pDynamicState = &dyn_info;
-    gp_info.layout = key.layout;
-
-    DriverPcache::PipelineCreateLock cache_lock{instance.IsValidationEnabled()};
-    const auto [res, pipe] = device.createGraphicsPipeline(cache, gp_info);
-    ASSERT_MSG(res == vk::Result::eSuccess, "Failed to create PreRaster GPL library: {}",
-               vk::to_string(res));
-    return pipe;
-}
-
-vk::Pipeline GplManager::BuildFragmentShader(const GplFragmentShaderKey& key,
-                                             const GplFragmentShaderDesc& desc,
-                                             vk::PipelineCache cache) const {
-    const vk::Device device = instance.GetDevice();
-    vk::GraphicsPipelineLibraryCreateInfoEXT gpl_info{};
-    gpl_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader;
-
-    std::array<vk::SpecializationMapEntry, ShaderV2::GplMaxSpecConstants> spec_entries{};
-    vk::SpecializationInfo spec_info{};
-    if (key.has_spec_constants) {
-        for (u32 id = 0; id < ShaderV2::GplMaxSpecConstants; ++id) {
-            spec_entries[id] =
-                vk::SpecializationMapEntry{id, id * u32(sizeof(u32)), u32(sizeof(u32))};
-        }
-        spec_info.mapEntryCount = u32(spec_entries.size());
-        spec_info.pMapEntries = spec_entries.data();
-        spec_info.dataSize = ShaderV2::GplMaxSpecConstants * sizeof(u32);
-        spec_info.pData = desc.spec_values.data();
-    }
-
-    vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_info{};
-    const void* stage_pnext = nullptr;
-    if (desc.fs_subgroup_size.has_value()) {
-        subgroup_info.requiredSubgroupSize = *desc.fs_subgroup_size;
-        stage_pnext = &subgroup_info;
-    }
-
-    vk::PipelineShaderStageCreateInfo stage_info{};
-    stage_info.pNext = stage_pnext;
-    stage_info.stage = vk::ShaderStageFlagBits::eFragment;
-    stage_info.module = desc.fs_module;
-    stage_info.pName = "main";
-    stage_info.pSpecializationInfo = key.has_spec_constants ? &spec_info : nullptr;
-
-    vk::PipelineMultisampleStateCreateInfo ms_state{};
-    ms_state.rasterizationSamples = key.rasterization_samples;
-    ms_state.sampleShadingEnable = key.sample_shading_enable;
-    const vk::PipelineDepthStencilStateCreateInfo ds_state{};
-
-    boost::container::static_vector<vk::DynamicState, 12> dyn_states = {
-        vk::DynamicState::eDepthTestEnable,
-        vk::DynamicState::eDepthWriteEnable,
-        vk::DynamicState::eDepthCompareOp,
-        vk::DynamicState::eStencilTestEnable,
-        vk::DynamicState::eStencilReference,
-        vk::DynamicState::eStencilWriteMask,
-        vk::DynamicState::eStencilCompareMask,
-        vk::DynamicState::eStencilOp,
-    };
-    if (instance.IsDepthBoundsSupported()) {
-        dyn_states.push_back(vk::DynamicState::eDepthBounds);
-        dyn_states.push_back(vk::DynamicState::eDepthBoundsTestEnable);
-    }
-    vk::PipelineDynamicStateCreateInfo dyn_info{};
-    dyn_info.dynamicStateCount = u32(dyn_states.size());
-    dyn_info.pDynamicStates = dyn_states.data();
-
-    vk::GraphicsPipelineCreateInfo gp_info{};
-    gp_info.pNext = &gpl_info;
-    gp_info.flags = LibraryFlags();
-    gp_info.stageCount = 1;
-    gp_info.pStages = &stage_info;
-    gp_info.pMultisampleState = &ms_state;
-    gp_info.pDepthStencilState = &ds_state;
-    gp_info.pDynamicState = &dyn_info;
-    gp_info.layout = key.layout;
-
-    DriverPcache::PipelineCreateLock cache_lock{instance.IsValidationEnabled()};
-    const auto [res, pipe] = device.createGraphicsPipeline(cache, gp_info);
-    ASSERT_MSG(res == vk::Result::eSuccess, "Failed to create FragmentShader GPL library: {}",
-               vk::to_string(res));
-    return pipe;
-}
-
-vk::Pipeline GplManager::BuildFragmentOutput(const GplFragmentOutputKey& key,
-                                             const GplFragmentOutputDesc& desc,
-                                             vk::PipelineCache cache) const {
-    const vk::Device device = instance.GetDevice();
-    vk::AttachmentSampleCountInfoAMD sample_counts{
-        .colorAttachmentCount = key.num_color_attachments,
-        .pColorAttachmentSamples = desc.color_samples.data(),
-        .depthStencilAttachmentSamples = desc.depth_samples,
-    };
-    const vk::PipelineRenderingCreateInfo rendering_info{
-        .pNext = desc.mixed_depth_samples ? &sample_counts : nullptr,
-        .colorAttachmentCount = key.num_color_attachments,
-        .pColorAttachmentFormats = key.color_formats.data(),
-        .depthAttachmentFormat = key.depth_format,
-        .stencilAttachmentFormat = key.stencil_format,
-    };
-    const vk::GraphicsPipelineLibraryCreateInfoEXT gpl_info{
-        .pNext = &rendering_info,
-        .flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentOutputInterface,
-    };
-
-    vk::PipelineMultisampleStateCreateInfo ms_state{};
-    ms_state.rasterizationSamples = key.rasterization_samples;
-    ms_state.sampleShadingEnable = key.sample_shading_enable;
-    vk::PipelineColorBlendStateCreateInfo cb_state{};
-    cb_state.logicOpEnable = desc.logic_op_enable;
-    cb_state.logicOp = desc.logic_op;
-    cb_state.attachmentCount = key.num_color_attachments;
-    cb_state.pAttachments = desc.blend_attachments.data();
-    cb_state.blendConstants = std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
-
-    boost::container::static_vector<vk::DynamicState, 4> dyn_states = {
-        vk::DynamicState::eBlendConstants,
-    };
-    if (instance.IsDynamicColorWriteMaskSupported()) {
-        dyn_states.push_back(vk::DynamicState::eColorWriteMaskEXT);
-    }
-    vk::PipelineDynamicStateCreateInfo dyn_info{};
-    dyn_info.dynamicStateCount = u32(dyn_states.size());
-    dyn_info.pDynamicStates = dyn_states.data();
-
-    vk::GraphicsPipelineCreateInfo gp_info{};
-    gp_info.pNext = &gpl_info;
-    gp_info.flags = LibraryFlags();
-    gp_info.pMultisampleState = &ms_state;
-    gp_info.pColorBlendState = &cb_state;
-    gp_info.pDynamicState = &dyn_info;
-
-    DriverPcache::PipelineCreateLock cache_lock{instance.IsValidationEnabled()};
-    const auto [res, pipe] = device.createGraphicsPipeline(cache, gp_info);
-    ASSERT_MSG(res == vk::Result::eSuccess, "Failed to create FragmentOutput GPL library: {}",
-               vk::to_string(res));
-    return pipe;
+    return vk::Pipeline{reinterpret_cast<VkPipeline>(raw)};
 }
 
 vk::UniquePipeline GplManager::LinkFast(vk::Pipeline vi, vk::Pipeline pre_raster,
                                         vk::Pipeline frag_shader, vk::Pipeline frag_out,
                                         vk::PipelineLayout layout, vk::PipelineCache cache) {
-    return LinkInternal(vi, pre_raster, frag_shader, frag_out, layout, cache, false);
+    const BineGpuVkPipeline raw = RenderAbi::RequireRenderApi()->gpl_link_pipeline(
+        handle_, reinterpret_cast<BineGpuVkPipeline>(static_cast<VkPipeline>(vi)),
+        reinterpret_cast<BineGpuVkPipeline>(static_cast<VkPipeline>(pre_raster)),
+        reinterpret_cast<BineGpuVkPipeline>(static_cast<VkPipeline>(frag_shader)),
+        reinterpret_cast<BineGpuVkPipeline>(static_cast<VkPipeline>(frag_out)),
+        reinterpret_cast<BineGpuVkPipelineLayout>(static_cast<VkPipelineLayout>(layout)),
+        reinterpret_cast<BineGpuVkPipelineCache>(static_cast<VkPipelineCache>(cache)),
+        /*optimized=*/0);
+    if (raw == nullptr) {
+        return vk::UniquePipeline{};
+    }
+    return vk::UniquePipeline{vk::Pipeline{reinterpret_cast<VkPipeline>(raw)},
+                              instance_.GetDevice()};
 }
 
 vk::UniquePipeline GplManager::LinkOptimized(vk::Pipeline vi, vk::Pipeline pre_raster,
                                              vk::Pipeline frag_shader, vk::Pipeline frag_out,
                                              vk::PipelineLayout layout, vk::PipelineCache cache) {
-    return LinkInternal(vi, pre_raster, frag_shader, frag_out, layout, cache, true);
-}
-
-vk::UniquePipeline GplManager::LinkInternal(vk::Pipeline vi, vk::Pipeline pre_raster,
-                                            vk::Pipeline frag_shader, vk::Pipeline frag_out,
-                                            vk::PipelineLayout layout, vk::PipelineCache cache,
-                                            bool optimized) {
-    const std::array<vk::Pipeline, 4> libs{vi, pre_raster, frag_shader, frag_out};
-    const vk::PipelineLibraryCreateInfoKHR lib_info{
-        .libraryCount = static_cast<u32>(libs.size()),
-        .pLibraries = libs.data(),
-    };
-    const vk::GraphicsPipelineCreateInfo link_ci{
-        .pNext = &lib_info,
-        .flags = optimized ? vk::PipelineCreateFlagBits::eLinkTimeOptimizationEXT
-                           : vk::PipelineCreateFlags{},
-        .layout = layout,
-    };
-
-    const auto start = std::chrono::steady_clock::now();
-    DriverPcache::PipelineCreateLock cache_lock{instance.IsValidationEnabled()};
-    auto [res, pipe] = instance.GetDevice().createGraphicsPipelineUnique(cache, link_ci);
-    const auto elapsed_ns = static_cast<u64>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - start)
-            .count());
-
-    ASSERT_MSG(res == vk::Result::eSuccess, "Failed to link GPL pipeline ({}): {}",
-               optimized ? "LTO" : "FAST_LINK", vk::to_string(res));
-
-    if (optimized) {
-        optimized_links.fetch_add(1, std::memory_order_relaxed);
-        optimized_link_total_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
-        BbStats::gpl_optimized_links.fetch_add(1, std::memory_order_relaxed);
-        BbStats::gpl_optimized_link_total_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
-    } else {
-        fast_links.fetch_add(1, std::memory_order_relaxed);
-        fast_link_total_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
-        BbStats::gpl_fast_links.fetch_add(1, std::memory_order_relaxed);
-        BbStats::gpl_fast_link_total_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
+    const BineGpuVkPipeline raw = RenderAbi::RequireRenderApi()->gpl_link_pipeline(
+        handle_, reinterpret_cast<BineGpuVkPipeline>(static_cast<VkPipeline>(vi)),
+        reinterpret_cast<BineGpuVkPipeline>(static_cast<VkPipeline>(pre_raster)),
+        reinterpret_cast<BineGpuVkPipeline>(static_cast<VkPipeline>(frag_shader)),
+        reinterpret_cast<BineGpuVkPipeline>(static_cast<VkPipeline>(frag_out)),
+        reinterpret_cast<BineGpuVkPipelineLayout>(static_cast<VkPipelineLayout>(layout)),
+        reinterpret_cast<BineGpuVkPipelineCache>(static_cast<VkPipelineCache>(cache)),
+        /*optimized=*/1);
+    if (raw == nullptr) {
+        return vk::UniquePipeline{};
     }
-    return std::move(pipe);
+    return vk::UniquePipeline{vk::Pipeline{reinterpret_cast<VkPipeline>(raw)},
+                              instance_.GetDevice()};
 }
 
 std::shared_ptr<vk::UniquePipeline> GplManager::FindOptimized(const GplFullPipelineKey& key) const {
     const std::size_t shard_idx = GplFullPipelineKeyHash{}(key) % NumShards;
-    const auto& shard = opt_shards[shard_idx];
-    std::shared_lock lock(shard.mutex);
-    if (const auto it = shard.map.find(key); it != shard.map.end()) {
-        optimized_hits.fetch_add(1, std::memory_order_relaxed);
-        BbStats::gpl_optimized_hits.fetch_add(1, std::memory_order_relaxed);
-        return it->second;
+    const auto& shard = opt_shards_[shard_idx];
+    std::shared_ptr<vk::UniquePipeline> found;
+    {
+        std::shared_lock lock(shard.mutex);
+        const auto it = shard.map.find(key);
+        if (it == shard.map.end()) {
+            return nullptr;
+        }
+        found = it->second;
     }
-    return {};
+    if (found && handle_ != nullptr) {
+        const BineGpuGplFullPipelineKey abi_key = ToAbiFullKey(key);
+        (void)RenderAbi::RequireRenderApi()->gpl_find_optimized(handle_, &abi_key);
+    }
+    return found;
 }
 
 void GplManager::StoreOptimized(const GplFullPipelineKey& key,
@@ -590,126 +439,83 @@ void GplManager::StoreOptimized(const GplFullPipelineKey& key,
     if (!pipe || !*pipe) {
         return;
     }
-    const std::size_t shard_idx = GplFullPipelineKeyHash{}(key) % NumShards;
-    auto& shard = opt_shards[shard_idx];
-    std::unique_lock lock(shard.mutex);
-    shard.map.try_emplace(key, std::move(pipe));
+    const vk::Pipeline raw_handle = **pipe;
+    bool inserted = false;
+    {
+        const std::size_t shard_idx = GplFullPipelineKeyHash{}(key) % NumShards;
+        auto& shard = opt_shards_[shard_idx];
+        std::unique_lock lock(shard.mutex);
+        inserted = shard.map.try_emplace(key, std::move(pipe)).second;
+    }
+    if (inserted && handle_ != nullptr) {
+        const BineGpuGplFullPipelineKey abi_key = ToAbiFullKey(key);
+        RenderAbi::RequireRenderApi()->gpl_store_optimized(
+            handle_, &abi_key,
+            reinterpret_cast<BineGpuVkPipeline>(static_cast<VkPipeline>(raw_handle)),
+            /*take_ownership=*/0);
+    }
 }
 
 void GplManager::EnqueueLtoTask(std::function<void()> task) {
-    std::scoped_lock lock{lto_mutex};
-    if (lto_stopping) {
+    if (!task || handle_ == nullptr) {
         return;
     }
-    if (lto_workers.empty()) {
-        const u32 num_workers = 2;
-        lto_workers.reserve(num_workers);
-        for (u32 i = 0; i < num_workers; ++i) {
-            lto_workers.emplace_back([this] {
-#ifndef _WIN32
-                setpriority(PRIO_PROCESS, 0, 10);
-#endif
-                for (;;) {
-                    std::function<void()> next;
-                    {
-                        std::unique_lock lk{lto_mutex};
-                        lto_cv.wait(lk, [&] { return lto_stopping || !lto_queue.empty(); });
-                        if (lto_stopping && lto_queue.empty()) {
-                            return;
-                        }
-                        next = std::move(lto_queue.front());
-                        lto_queue.pop_front();
-                    }
-                    if (next) {
-                        next();
-                    }
-                }
-            });
-        }
-    }
-    lto_queue.push_back(std::move(task));
-    lto_cv.notify_one();
+    auto* ctx = new LtoTaskClosure{std::move(task)};
+    RenderAbi::RequireRenderApi()->gpl_enqueue_lto_task(handle_, &RunLtoTaskTrampoline, ctx,
+                                                        &DestroyLtoTaskTrampoline);
 }
 
 void GplManager::RetirePipeline(vk::UniquePipeline pipe, u64 retire_frame) {
     if (!pipe) {
         return;
     }
-    std::scoped_lock lock{retired_mutex};
-    retired_pipelines.emplace_back(retire_frame, std::move(pipe));
+    const vk::Pipeline raw = pipe.release();
+    RenderAbi::RequireRenderApi()->gpl_retire_pipeline(
+        handle_, reinterpret_cast<BineGpuVkPipeline>(static_cast<VkPipeline>(raw)), retire_frame);
 }
 
 void GplManager::DrainRetired(u64 current_frame) {
-    std::vector<vk::UniquePipeline> to_destroy;
-    {
-        std::scoped_lock lock{retired_mutex};
-        if (retired_pipelines.empty()) {
-            return;
-        }
-        size_t keep = 0;
-        for (size_t i = 0; i < retired_pipelines.size(); ++i) {
-            if (retired_pipelines[i].first <= current_frame) {
-                to_destroy.push_back(std::move(retired_pipelines[i].second));
-            } else {
-                if (keep != i) {
-                    retired_pipelines[keep] = std::move(retired_pipelines[i]);
-                }
-                ++keep;
-            }
-        }
-        retired_pipelines.resize(keep);
+    if (handle_ != nullptr) {
+        RenderAbi::RequireRenderApi()->gpl_drain_retired(handle_, current_frame);
     }
-    to_destroy.clear();
 }
 
 void GplManager::Shutdown() {
-    {
-        std::scoped_lock lock{lto_mutex};
-        lto_stopping = true;
+    if (handle_ != nullptr) {
+        RenderAbi::RequireRenderApi()->gpl_manager_shutdown(handle_);
     }
-    lto_cv.notify_all();
-    for (auto& w : lto_workers) {
-        if (w.joinable()) {
-            w.join();
-        }
-    }
-    lto_workers.clear();
-    {
-        std::scoped_lock lock{retired_mutex};
-        retired_pipelines.clear();
-    }
-    for (auto& shard : opt_shards) {
+    for (auto& shard : opt_shards_) {
         std::unique_lock lock(shard.mutex);
         shard.map.clear();
     }
-    const vk::Device device = instance.GetDevice();
-    if (!device) {
-        return;
-    }
-    DestroyShardMap(device, vi_shards);
-    DestroyShardMap(device, pre_raster_shards);
-    DestroyShardMap(device, fs_shards);
-    DestroyShardMap(device, fo_shards);
 }
 
 GplStats GplManager::GetStats() const noexcept {
-    return {
-        .vertex_input_count = vi_count.load(std::memory_order_relaxed),
-        .pre_raster_count = pre_raster_count.load(std::memory_order_relaxed),
-        .fragment_shader_count = fs_count.load(std::memory_order_relaxed),
-        .fragment_output_count = fo_count.load(std::memory_order_relaxed),
-        .hits = hits.load(std::memory_order_relaxed),
-        .misses = misses.load(std::memory_order_relaxed),
-        .pre_raster_hits = pre_raster_hits.load(std::memory_order_relaxed),
-        .pre_raster_misses = pre_raster_misses.load(std::memory_order_relaxed),
-        .fs_hits = fs_hits.load(std::memory_order_relaxed),
-        .fs_misses = fs_misses.load(std::memory_order_relaxed),
-        .fast_links = fast_links.load(std::memory_order_relaxed),
-        .optimized_links = optimized_links.load(std::memory_order_relaxed),
-        .optimized_hits = optimized_hits.load(std::memory_order_relaxed),
-        .fast_link_total_ns = fast_link_total_ns.load(std::memory_order_relaxed),
-        .optimized_link_total_ns = optimized_link_total_ns.load(std::memory_order_relaxed),
-    };
+    GplStats out{};
+    if (handle_ == nullptr) {
+        return out;
+    }
+    BineGpuGplStats abi{};
+    bine_gpu_gpl_stats_init(&abi);
+    if (RenderAbi::RequireRenderApi()->gpl_get_stats(handle_, &abi) == 0) {
+        return out;
+    }
+    out.vertex_input_count = abi.vertex_input_count;
+    out.pre_raster_count = abi.pre_raster_count;
+    out.fragment_shader_count = abi.fragment_shader_count;
+    out.fragment_output_count = abi.fragment_output_count;
+    out.hits = abi.hits;
+    out.misses = abi.misses;
+    out.pre_raster_hits = abi.pre_raster_hits;
+    out.pre_raster_misses = abi.pre_raster_misses;
+    out.fs_hits = abi.fs_hits;
+    out.fs_misses = abi.fs_misses;
+    out.fast_links = abi.fast_links;
+    out.optimized_links = abi.optimized_links;
+    out.optimized_hits = abi.optimized_hits;
+    out.fast_link_total_ns = abi.fast_link_total_ns;
+    out.optimized_link_total_ns = abi.optimized_link_total_ns;
+    return out;
 }
 
 } // namespace Vulkan

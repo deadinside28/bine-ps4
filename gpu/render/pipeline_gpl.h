@@ -1,25 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport render: VK_EXT_graphics_pipeline_library (GPL) manager.
-// Splits graphics pipelines into 4 independently cached library parts (VertexInput,
-// PreRasterization, FragmentShader, FragmentOutput) and links them via FAST_LINK or
-// optional LINK_TIME_OPTIMIZATION_BIT_EXT.
+// bbport render: thin C++ adapter over `bine-sdk/include/bine/gpu_render_abi.h` for
+// `VK_EXT_graphics_pipeline_library` (`GplManager`).
 #pragma once
 
 #include <array>
-#include <atomic>
-#include <condition_variable>
 #include <cstddef>
-#include <deque>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <shared_mutex>
-#include <thread>
-#include <utility>
-#include <vector>
 
+#include <bine/gpu_render_abi.h>
 #include <tsl/robin_map.h>
 
 #include "common/types.h"
@@ -30,7 +22,6 @@ namespace Vulkan {
 
 class Instance;
 
-/// Key for the Vertex Input Interface GPL library (Part 1).
 struct GplVertexInputKey {
     vk::PrimitiveTopology topology = vk::PrimitiveTopology::eTriangleList;
     bool primitive_restart_enable = false;
@@ -44,7 +35,6 @@ struct GplVertexInputKeyHash {
     std::size_t operator()(const GplVertexInputKey& key) const noexcept;
 };
 
-/// Key for the Pre-Rasterization Shaders GPL library (Part 2).
 struct GplPreRasterKey {
     u64 vs_hash = 0;
     u64 gs_hash = 0;
@@ -65,7 +55,6 @@ struct GplPreRasterKeyHash {
     std::size_t operator()(const GplPreRasterKey& key) const noexcept;
 };
 
-/// Non-key shader handles and optional subgroup sizes used on cache miss when building Part 2.
 struct GplPreRasterDesc {
     vk::ShaderModule vs_module{};
     vk::ShaderModule gs_module{};
@@ -77,7 +66,6 @@ struct GplPreRasterDesc {
     std::optional<u32> tes_subgroup_size = std::nullopt;
 };
 
-/// Key for the Fragment Shader GPL library (Part 3).
 struct GplFragmentShaderKey {
     u64 fs_hash = 0;
     u64 color_spec_hash = 0;
@@ -93,14 +81,12 @@ struct GplFragmentShaderKeyHash {
     std::size_t operator()(const GplFragmentShaderKey& key) const noexcept;
 };
 
-/// Non-key shader handle and optional specialization constants used on cache miss.
 struct GplFragmentShaderDesc {
     vk::ShaderModule fs_module{};
     std::optional<u32> fs_subgroup_size = std::nullopt;
     std::array<u32, ShaderV2::GplMaxSpecConstants> spec_values{};
 };
 
-/// Key for the Fragment Output Interface GPL library (Part 4).
 struct GplFragmentOutputKey {
     u32 num_color_attachments = 0;
     std::array<vk::Format, ShaderV2::GplMaxColorAttachments> color_formats{};
@@ -117,7 +103,6 @@ struct GplFragmentOutputKeyHash {
     std::size_t operator()(const GplFragmentOutputKey& key) const noexcept;
 };
 
-/// Composite key for a full LTO-linked GPL graphics pipeline.
 struct GplFullPipelineKey {
     GplVertexInputKey vi{};
     GplPreRasterKey pr{};
@@ -131,7 +116,6 @@ struct GplFullPipelineKeyHash {
     std::size_t operator()(const GplFullPipelineKey& key) const noexcept;
 };
 
-/// Non-key blend/sample details used on cache miss when building Part 4.
 struct GplFragmentOutputDesc {
     std::array<vk::PipelineColorBlendAttachmentState, ShaderV2::GplMaxColorAttachments>
         blend_attachments{};
@@ -142,7 +126,6 @@ struct GplFragmentOutputDesc {
     bool mixed_depth_samples = false;
 };
 
-/// Snapshot of GplManager telemetry counters.
 struct GplStats {
     u64 vertex_input_count = 0;
     u64 pre_raster_count = 0;
@@ -171,7 +154,6 @@ struct GplStats {
     }
 };
 
-/// Thread-safe sharded manager for VK_EXT_graphics_pipeline_library parts and fast linking.
 class GplManager {
 public:
     explicit GplManager(const Instance& instance);
@@ -180,120 +162,60 @@ public:
     GplManager(const GplManager&) = delete;
     GplManager& operator=(const GplManager&) = delete;
 
-    /// True when BB_SHADER_PRECOMPILE_GPL is enabled (default 1 with BB_GAME_VK_DIRECT, 0
-    /// otherwise; =0 disables).
     [[nodiscard]] static bool IsEnabledByEnv() noexcept;
-
-    /// True when the underlying Vulkan device has VK_EXT_graphics_pipeline_library enabled.
     [[nodiscard]] bool IsSupported() const noexcept;
+    [[nodiscard]] bool RetainsLtoInfo() const noexcept { return retain_lto_; }
 
-    /// True when GPL libraries retain LTO info (BB_GPL_LTO=1).
-    [[nodiscard]] bool RetainsLtoInfo() const noexcept {
-        return retain_lto;
-    }
-
-    /// Computes a deterministic hash for color specialization constants.
     [[nodiscard]] static u64 HashColorSpecConstants(
         const std::array<u32, ShaderV2::GplMaxSpecConstants>& values) noexcept;
 
-    /// Computes a deterministic hash for FragmentOutput blend attachments and logic op.
     [[nodiscard]] static u64 HashBlendState(const GplFragmentOutputDesc& desc,
                                             u32 num_color_attachments) noexcept;
 
-    /// Lazy-create or return cached VertexInput GPL library.
     [[nodiscard]] vk::Pipeline GetOrCreateVertexInput(const GplVertexInputKey& key,
                                                       vk::PipelineCache cache = {},
                                                       bool* out_miss = nullptr);
 
-    /// Lazy-create or return cached PreRasterization GPL library.
     [[nodiscard]] vk::Pipeline GetOrCreatePreRaster(const GplPreRasterKey& key,
                                                     const GplPreRasterDesc& desc,
                                                     vk::PipelineCache cache = {},
                                                     bool* out_miss = nullptr);
 
-    /// Lazy-create or return cached FragmentShader GPL library.
     [[nodiscard]] vk::Pipeline GetOrCreateFragmentShader(const GplFragmentShaderKey& key,
                                                          const GplFragmentShaderDesc& desc,
                                                          vk::PipelineCache cache = {},
                                                          bool* out_miss = nullptr);
 
-    /// Lazy-create or return cached FragmentOutput GPL library.
     [[nodiscard]] vk::Pipeline GetOrCreateFragmentOutput(const GplFragmentOutputKey& key,
                                                          const GplFragmentOutputDesc& desc,
                                                          vk::PipelineCache cache = {},
                                                          bool* out_miss = nullptr);
 
-    /// Fast-links the 4 GPL libraries into an executable graphics pipeline (no LTO).
     [[nodiscard]] vk::UniquePipeline LinkFast(vk::Pipeline vi, vk::Pipeline pre_raster,
                                               vk::Pipeline frag_shader, vk::Pipeline frag_out,
                                               vk::PipelineLayout layout,
                                               vk::PipelineCache cache = {});
 
-    /// Links the 4 GPL libraries with VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT.
     [[nodiscard]] vk::UniquePipeline LinkOptimized(vk::Pipeline vi, vk::Pipeline pre_raster,
                                                    vk::Pipeline frag_shader, vk::Pipeline frag_out,
                                                    vk::PipelineLayout layout,
                                                    vk::PipelineCache cache = {});
 
-    /// Looks up a precompiled or previously LTO-linked pipeline by full key.
     [[nodiscard]] std::shared_ptr<vk::UniquePipeline> FindOptimized(
         const GplFullPipelineKey& key) const;
 
-    /// Stores an LTO-linked pipeline under `key` for future O(1) runtime lookup.
     void StoreOptimized(const GplFullPipelineKey& key, std::shared_ptr<vk::UniquePipeline> pipe);
 
-    /// Enqueues a background LTO task on GplManager's worker threads (used when RetainsLtoInfo()).
     void EnqueueLtoTask(std::function<void()> task);
 
-    /// Defers destruction of a replaced fast-linked VkPipeline until `retire_frame` is reached.
     void RetirePipeline(vk::UniquePipeline pipe, u64 retire_frame);
-
-    /// Destroys retired pipelines whose `retire_frame <= current_frame`.
     void DrainRetired(u64 current_frame);
-
-    /// Destroys all cached GPL library VkPipelines. Safe to call multiple times.
     void Shutdown();
 
-    /// Returns a snapshot of library counts, cache hits/misses, and link timings.
     [[nodiscard]] GplStats GetStats() const noexcept;
 
 private:
     static constexpr std::size_t NumShards = 16;
-
-    template <typename Key, typename Hash>
-    struct Shard {
-        mutable std::shared_mutex mutex;
-        tsl::robin_map<Key, vk::Pipeline, Hash> map;
-    };
-
-    template <typename Key, typename Hash, typename Builder>
-    vk::Pipeline GetOrCreateImpl(std::array<Shard<Key, Hash>, NumShards>& shards, const Key& key,
-                                 const Hash& hasher, std::atomic<u64>& count_stat,
-                                 std::atomic<u64>* hit_stat, std::atomic<u64>* miss_stat,
-                                 std::atomic<u64>* bb_hit_stat, std::atomic<u64>* bb_miss_stat,
-                                 Builder&& builder, bool* out_miss = nullptr);
-
-    [[nodiscard]] vk::PipelineCreateFlags LibraryFlags() const noexcept;
-
-    [[nodiscard]] vk::Pipeline BuildVertexInput(const GplVertexInputKey& key,
-                                                vk::PipelineCache cache) const;
-    [[nodiscard]] vk::Pipeline BuildPreRaster(const GplPreRasterKey& key,
-                                              const GplPreRasterDesc& desc,
-                                              vk::PipelineCache cache) const;
-    [[nodiscard]] vk::Pipeline BuildFragmentShader(const GplFragmentShaderKey& key,
-                                                   const GplFragmentShaderDesc& desc,
-                                                   vk::PipelineCache cache) const;
-    [[nodiscard]] vk::Pipeline BuildFragmentOutput(const GplFragmentOutputKey& key,
-                                                   const GplFragmentOutputDesc& desc,
-                                                   vk::PipelineCache cache) const;
-
-    [[nodiscard]] vk::UniquePipeline LinkInternal(vk::Pipeline vi, vk::Pipeline pre_raster,
-                                                  vk::Pipeline frag_shader, vk::Pipeline frag_out,
-                                                  vk::PipelineLayout layout,
-                                                  vk::PipelineCache cache, bool optimized);
-
-    const Instance& instance;
-    bool retain_lto = false;
 
     template <typename Key, typename Hash, typename Value>
     struct ValueShard {
@@ -301,39 +223,13 @@ private:
         tsl::robin_map<Key, Value, Hash> map;
     };
 
-    std::array<Shard<GplVertexInputKey, GplVertexInputKeyHash>, NumShards> vi_shards;
-    std::array<Shard<GplPreRasterKey, GplPreRasterKeyHash>, NumShards> pre_raster_shards;
-    std::array<Shard<GplFragmentShaderKey, GplFragmentShaderKeyHash>, NumShards> fs_shards;
-    std::array<Shard<GplFragmentOutputKey, GplFragmentOutputKeyHash>, NumShards> fo_shards;
+    const Instance& instance_;
+    bool retain_lto_ = false;
+    BineGpuGplManagerHandle handle_{nullptr};
     std::array<ValueShard<GplFullPipelineKey, GplFullPipelineKeyHash,
                           std::shared_ptr<vk::UniquePipeline>>,
                NumShards>
-        opt_shards;
-
-    std::atomic<u64> vi_count{0};
-    std::atomic<u64> pre_raster_count{0};
-    std::atomic<u64> fs_count{0};
-    std::atomic<u64> fo_count{0};
-    std::atomic<u64> hits{0};
-    std::atomic<u64> misses{0};
-    std::atomic<u64> pre_raster_hits{0};
-    std::atomic<u64> pre_raster_misses{0};
-    std::atomic<u64> fs_hits{0};
-    std::atomic<u64> fs_misses{0};
-    std::atomic<u64> fast_links{0};
-    std::atomic<u64> optimized_links{0};
-    mutable std::atomic<u64> optimized_hits{0};
-    std::atomic<u64> fast_link_total_ns{0};
-    std::atomic<u64> optimized_link_total_ns{0};
-
-    std::mutex lto_mutex;
-    std::condition_variable lto_cv;
-    std::deque<std::function<void()>> lto_queue;
-    bool lto_stopping = false;
-    std::vector<std::thread> lto_workers;
-
-    std::mutex retired_mutex;
-    std::vector<std::pair<u64, vk::UniquePipeline>> retired_pipelines;
+        opt_shards_;
 };
 
 } // namespace Vulkan

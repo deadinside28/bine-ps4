@@ -28,6 +28,8 @@
 #include "bbport_toggles.h"
 #include "common/assert.h"
 #include "common/unique_function.h"
+#include <bine/gpu_render_abi.h>
+
 #include "render/direct_submit_batch.h"
 #include "render/dynamic_state.h"
 #include "render/record_chunk.h"
@@ -183,9 +185,7 @@ public:
 
     /// Low latency: this scheduler's submissions draw the game's frames (the presenter's draw
     /// scheduler): they carry the frame's ID and mark the frame's first submission.
-    void SetRendersFrames(bool bine_on) {
-        renders_frames = bine_on;
-    }
+    void SetRendersFrames(bool bine_on);
 
     /// Submits what was recorded (it signals the current tick, with `info`'s waits and
     /// signals); the next commands belong to the next tick. Returns the tick the submission
@@ -937,21 +937,11 @@ public:
     }
 
     /// Runs `func` once the GPU has finished the current tick: at a later submission or
-    /// PopPendingOperations, on the recording side.
-    void DeferOperation(Common::UniqueFunction<void>&& bine_func) {
-        std::scoped_lock bine_lk{pending_ops_mutex};
-        pending_ops.push_back({std::move(bine_func), CurrentTick()});
-        num_pending_ops.fetch_add(1, std::memory_order_release);
-    }
+    /// PopPendingOperations, on the recording side (delegated to `BineCore::Render::SchedulerCore`).
+    void DeferOperation(Common::UniqueFunction<void>&& bine_func);
 
-    /// Runs `func` as soon as the GPU has finished the current tick, on a thread of its own.
-    void DeferPriorityOperation(Common::UniqueFunction<void>&& bine_func) {
-        {
-            std::scoped_lock bine_lk{priority_ops_mutex};
-            priority_ops.push_back({std::move(bine_func), CurrentTick()});
-        }
-        priority_ops_cv.notify_one();
-    }
+    /// Runs `func` as soon as the GPU has finished the current tick, on `BineCore`'s `bb:SchedOps`.
+    void DeferPriorityOperation(Common::UniqueFunction<void>&& bine_func);
 
     /// Runs `func(submit_tick)` once the submission that carries the commands recorded before this
     /// call is handed to the queue. `submit_tick` is the timeline value that submission signals, so
@@ -1150,7 +1140,6 @@ private:
     u64 SubmitExecution(SubmitInfo& bine_info);
     u64 SubmitExecutionLocked(SubmitInfo& bine_info);
 
-    void PriorityOpsThread(std::stop_token bine_stop);
     /// Submits `cmdbufs` with `info`'s waits and signals (submit_mutex held).
     void QueueSubmit(std::span<const vk::CommandBuffer> bine_cmdbufs, SubmitInfo& bine_info);
 
@@ -1164,19 +1153,7 @@ private:
     SubmitFunc on_submit{};
     bool renders_frames = false;
     vk::CommandBuffer current_cmdbuf;
-    struct PendingOp {
-        Common::UniqueFunction<void> callback;
-        u64 gpu_tick;
-    };
-    /// Operations may defer more operations while they run: a recursive mutex.
-    std::deque<PendingOp> pending_ops;
-    std::recursive_mutex pending_ops_mutex;
-    u32 pending_polls = 0;
-    std::atomic<u32> num_pending_ops{0}; ///< pending_ops.size(), checked without the lock
-    std::deque<PendingOp> priority_ops;
-    std::mutex priority_ops_mutex;
-    std::condition_variable_any priority_ops_cv;
-    std::jthread priority_ops_thread;
+    BineGpuSchedulerCoreHandle core_handle_{nullptr};
     /// BB_V2_PASS_IMAGE_FAST: bumps when a pass opens or closes (RenderPassSerial).
     std::atomic<u64> render_pass_serial{0};
     // Threaded recording. Commands go into chunks of the current segment; segments are
@@ -1195,13 +1172,6 @@ private:
     /// DeferToSubmission after the commands: a callback then runs at that submission's tick or a
     /// later one, never earlier.
     std::atomic<u64> current_batch_seq{0};
-    struct DeferredSubmission {
-        u64 batch_seq = 0;
-        Common::UniqueFunction<void, u64> func;
-    };
-    std::mutex submit_defer_mutex;
-    std::vector<DeferredSubmission> submit_deferred;
-    std::atomic<u32> num_submit_deferred{0};
     bool frame_end_submission = false;
     u32 submission_in_frame = 0; ///< BB_GPU_PROFILE: submissions since the frame's last one
     bool async_submit = false; ///< BB_ASYNC_SUBMIT (default on)
@@ -1241,21 +1211,8 @@ private:
         ActiveSubmitWaitScope& operator=(const ActiveSubmitWaitScope&) = delete;
     };
 
-    [[nodiscard]] bool HasUrgentSubmitWaiters() const noexcept {
-        return active_submit_waiters.load(std::memory_order_acquire) != 0u ||
-               submitted_cv_waiters.load(std::memory_order_acquire) != 0u;
-    }
-
-    void NoteSubmitted(u64 bine_tick) noexcept {
-        if (!AdvanceSubmittedWatermark(submitted_tick, bine_tick, std::memory_order_seq_cst)) {
-            return;
-        }
-        submitted_tick.notify_all();
-        if (submitted_cv_waiters.load(std::memory_order_seq_cst) != 0u) [[unlikely]] {
-            std::scoped_lock lk{submitted_cv_mutex};
-            submitted_cv.notify_all();
-        }
-    }
+    [[nodiscard]] bool HasUrgentSubmitWaiters() const noexcept;
+    void NoteSubmitted(u64 bine_tick) noexcept;
     std::atomic<u64> submitted_tick{0};       ///< the last tick handed to the queue (WaitSubmitted)
     std::atomic<u32> active_submit_waiters{0}; ///< fast-path WaitSubmitted waiters (Present / signals)
     std::atomic<u32> submitted_cv_waiters{0}; ///< slow-path CV waiters (watchdog / trap)
@@ -1295,20 +1252,6 @@ private:
     std::unique_ptr<CommandPool> direct_pool; ///< used by the producer thread only
     std::atomic<u64> host_copies_issued{0}; ///< incremented by every recording thread
     std::atomic<u64> host_copies_done{0};   ///< completed copies (not their sequence: streams finish out of order)
-    /// Host copy sources by 64 KiB granule in a direct-mapped table: a slot is pending while its
-    /// note is newer than the last completed WaitHostCopies; a slot two granules share is a
-    /// wildcard (any granule mapping there counts as pending).
-    struct HostCopySlot {
-        u64 granule = 0;
-        u64 seq = 0;
-    };
-    static constexpr u32 HostCopySlots = 4096;
-    static constexpr u64 HostCopyWildcard = ~u64(0);
-    std::mutex host_copy_sources_mutex;
-    std::array<HostCopySlot, HostCopySlots> host_copy_slots{};
-    u64 host_copy_source_seq = 0;
-    u64 host_copy_sources_done = 0;  ///< notes up to this one are copied
-    u64 host_copy_big_seq = 0;       ///< last note too large for the table (counts as everywhere)
     std::atomic<u32> producer_tid{0};                 ///< ProducerScope: the thread inside
     std::atomic<const char*> producer_where{nullptr}; ///< and where
     std::atomic<u64> chunk_epoch{1};
