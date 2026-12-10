@@ -389,13 +389,13 @@ void Scheduler::BeginRendering(const RenderState& state) {
     if (PassPool::CensusEnabled()) {
         PassPool::NoteVulkanPass();
     }
-    S().resume_rendering = false;
     // A new render state starts from the caller's request only: the previous state's contents
     // bit must not leak into it. A cut's resume of the same state keeps the bit (its
     // executeCommands may land in the resumed segment, and such a pass may hold nothing else).
     const bool secondary_contents =
         S().next_pass_secondary || (resume && S().pass_secondary_contents);
     EndRendering();
+    S().resume_rendering = false;
     // BB_PASS_MT: the previous pass closed; it is handed over whole and the new one starts in a
     // fresh segment (MaybeSplit deferred its cut here). Draws cut earlier, before their dynamic
     // state (CutPendingSegmentBeforePass); this covers the other BeginRendering callers. Before
@@ -405,6 +405,7 @@ void Scheduler::BeginRendering(const RenderState& state) {
     CarrySuspend(false);
     S().is_rendering = true;
     S().render_state = norm;
+    S().kept_open_secondaries = false;
     // The bit is part of the pass: a cut that closes and re-opens it (resume) must keep it, or
     // the secondary's executeCommands would sit in a pass begun without it.
     S().pass_secondary_contents = secondary_contents;
@@ -629,36 +630,8 @@ void Scheduler::ExecutePreRecordedSecondaries(const RenderState& state,
         return;
     }
     ASSERT(!S().is_rendering && !S().secondary);
-    if (resume_pass) {
-        S().render_state = OpenState(state);
-        S().resume_rendering = true;
-    } else {
-        S().resume_rendering = false;
-    }
-    SetNextPassSecondaryContents(true);
-    BeginRendering(state);
-    if (secondaries.size() == 1) {
-        const vk::CommandBuffer single = secondaries[0];
-        Record([single](vk::CommandBuffer cmdbuf) { cmdbuf.executeCommands(single); });
-    } else if (!IsRecordingDeferred()) {
-        Record([secondaries](vk::CommandBuffer cmdbuf) {
-            cmdbuf.executeCommands(
-                vk::ArrayProxy<const vk::CommandBuffer>{static_cast<u32>(secondaries.size()),
-                                                        secondaries.data()});
-        });
-    } else {
-        std::vector<vk::CommandBuffer> vec(secondaries.begin(), secondaries.end());
-        Record([vec = std::move(vec)](vk::CommandBuffer cmdbuf) {
-            cmdbuf.executeCommands(vec);
-        });
-    }
+    ExecutePreRecordedSecondariesKeepOpen(state, secondaries, resume_pass);
     EndRendering();
-    // The secondaries left their own dynamic state on the command buffer: the next inline draw
-    // must re-emit it (and the descriptor sets a skipped write would otherwise leave stale).
-    S().dynamic_state.Invalidate();
-    InvalidateCommandDedup();
-    V2SetSkip::Invalidate();
-    S().resume_rendering = true;
 }
 
 void Scheduler::ExecutePreRecordedInOpenPass(std::span<const vk::CommandBuffer> secondaries) {
@@ -693,9 +666,9 @@ void Scheduler::ExecutePreRecordedSecondariesKeepOpen(const RenderState& state,
     if (secondaries.empty()) {
         return;
     }
-    if (S().is_rendering && SameOpenState(S().render_state, state) &&
-        S().pass_secondary_contents && !S().secondary) {
+    if (CanAppendPreRecordedSecondaries(state)) {
         ExecutePreRecordedInOpenPass(secondaries);
+        S().kept_open_secondaries = true;
         return;
     }
     ASSERT(!S().is_rendering && !S().secondary);
@@ -707,26 +680,8 @@ void Scheduler::ExecutePreRecordedSecondariesKeepOpen(const RenderState& state,
     }
     SetNextPassSecondaryContents(true);
     BeginRendering(state);
-    if (secondaries.size() == 1) {
-        const vk::CommandBuffer single = secondaries[0];
-        Record([single](vk::CommandBuffer cmdbuf) { cmdbuf.executeCommands(single); });
-    } else if (!IsRecordingDeferred()) {
-        Record([secondaries](vk::CommandBuffer cmdbuf) {
-            cmdbuf.executeCommands(
-                vk::ArrayProxy<const vk::CommandBuffer>{static_cast<u32>(secondaries.size()),
-                                                        secondaries.data()});
-        });
-    } else {
-        std::vector<vk::CommandBuffer> vec(secondaries.begin(), secondaries.end());
-        Record([vec = std::move(vec)](vk::CommandBuffer cmdbuf) {
-            cmdbuf.executeCommands(vec);
-        });
-    }
-    // Leave the pass open: the next pre-dispatched span of this state appends its commands
-    // here until an inline draw or a transfer needs the instance.
-    S().dynamic_state.Invalidate();
-    InvalidateCommandDedup();
-    V2SetSkip::Invalidate();
+    ExecutePreRecordedInOpenPass(secondaries);
+    S().kept_open_secondaries = true;
 }
 
 void Scheduler::EndRendering() {
@@ -761,6 +716,9 @@ void Scheduler::EndRendering() {
     }
     CarrySuspend(true);
     S().is_rendering = false;
+    if (std::exchange(S().kept_open_secondaries, false)) {
+        S().resume_rendering = true;
+    }
     if (pass_end_observer != nullptr) {
         pass_end_observer(__builtin_return_address(0));
     }

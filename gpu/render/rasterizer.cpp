@@ -725,7 +725,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             saved_targets.emplace_back(id, u32{binding_state.is_target});
             binding_state.is_target = 1u;
         }
-        (void)V2Ready::PreparePass(*this);
+        (void)V2Ready::PreparePass(*this, GameVkDirect::PreDispatchEnabled());
         for (auto it = saved_targets.rbegin(); it != saved_targets.rend(); ++it) {
             texture_cache.GetImage(it->first).BindingState().is_target = it->second;
         }
@@ -917,9 +917,6 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             if (batch_exec_cmds || slice.size() == 1) {
                 if (!keep_open) {
                     scheduler.ExecutePreRecordedSecondaries(batch.state, slice, io_resume);
-                } else if (scheduler.IsRenderingWith(batch.state) &&
-                           scheduler.PassIsSecondaryContents()) {
-                    scheduler.ExecutePreRecordedInOpenPass(slice);
                 } else {
                     scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, slice, io_resume);
                 }
@@ -930,9 +927,6 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                 const std::span<const vk::CommandBuffer> one(&cb, 1);
                 if (!keep_open) {
                     scheduler.ExecutePreRecordedSecondaries(batch.state, one, io_resume);
-                } else if (scheduler.IsRenderingWith(batch.state) &&
-                           scheduler.PassIsSecondaryContents()) {
-                    scheduler.ExecutePreRecordedInOpenPass(one);
                 } else {
                     scheduler.ExecutePreRecordedSecondariesKeepOpen(batch.state, one, io_resume);
                 }
@@ -988,8 +982,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
                                                    batch.set2));
         if (!batch_is_primary && batch.in_open_pass && !pending_db_host &&
             batch.invalidation_epoch == live_inv_epoch && ready_clean &&
-            jitter_open_matches && scheduler.IsRenderingWith(batch.state) &&
-            scheduler.PassIsSecondaryContents()) {
+            jitter_open_matches && scheduler.CanAppendPreRecordedSecondaries(batch.state)) {
             // The prep rows were dispatched before the pass opened and no table work or
             // invalidation landed since: just append the secondaries.
             if (jitter_on) {
@@ -1652,14 +1645,10 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     }
     // A pass that begins by clearing an attachment cannot share its instance with the spans
     // before it: the run holds one span per clear.
-    bool has_clear = state.depth_stencil_attachment.depth_clear != 0 ||
-                     state.depth_stencil_attachment.stencil_clear != 0;
-    for (u32 i = 0; i < state.num_color_attachments; ++i) {
-        if (state.color_attachments[i].image_view && state.color_attachments[i].is_clear != 0) {
-            has_clear = true;
-            break;
-        }
-    }
+    const bool color_clear = HasColorAttachmentClear(state);
+    const bool has_clear = color_clear ||
+                           state.depth_stencil_attachment.depth_clear != 0 ||
+                           state.depth_stencil_attachment.stencil_clear != 0;
     std::array<float, 2> pass_pixel_jitter{};
     std::array<float, 2> pass_jitter_ndc{};
     if (GameVkDirect::UpscalerEnabled() && v2_jitter_shader && V2JitterShader::Enabled()) {
@@ -1800,8 +1789,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             !span.has_ib_barrier && !span.has_vb_barrier && !span.has_indirect_barrier &&
             !ctx.needs_barrier &&
             !SpanPendingBarriers(runtime) &&
-            scheduler.IsRenderingWith(state) && scheduler.PassIsSecondaryContents() && set1_ok &&
-            ready_ok) {
+            scheduler.CanAppendPreRecordedSecondaries(state) && set1_ok && ready_ok) {
             // The secondary executes inside the pass this inline stream keeps open: an active
             // occlusion scope of the primary may only be inherited, never entered by a secondary
             // that was recorded without inheritedQueries.
@@ -1818,12 +1806,12 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         // counted while pre-dispatch is on (the branch that could have taken the span).
         if (!scheduler.IsRendering()) {
             GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::NotRendering);
-        } else if (!scheduler.IsRenderingWith(state)) {
-            GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::DiffState);
         } else if (!scheduler.PassIsSecondaryContents()) {
             GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::NotSecondary);
         } else if (has_clear) {
             GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::HasClear);
+        } else if (!scheduler.CanAppendPreRecordedSecondaries(state)) {
+            GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::DiffState);
         } else if (ctx.needs_barrier) {
             GameVkDirect::NoteInPassMiss(GameVkDirect::InPassMiss::CtxBarrier);
         } else if (SpanPendingBarriers(runtime)) {
@@ -1838,9 +1826,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     }
     // The prep rows the secondary's draws read are built by its own dispatch and a barrier,
     // neither of which a render pass instance may hold. Remember whether the primary already had
-    // this exact pass open: the reopened instance must then load, not clear.
+    // this exact pass open. A newly consumed color clear still needs a fresh begin.
     const bool was_rendering_same_pass =
-        scheduler.IsRenderingWith(state) || scheduler.IsResumingWith(state);
+        !color_clear && (scheduler.IsRenderingWith(state) || scheduler.IsResumingWith(state));
     scheduler.EndRendering();
     // The written targets are still marked (`is_target`) here: the image table entries the
     // secondary's draws read have to be republished before its commands, and a pass instance
@@ -1856,7 +1844,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         // not whether the tables are ready; a republished written target that needed no layout
         // transition returns false while the span may still run. The epoch re-check below is the
         // actual precondition.
-        (void)V2Ready::PreparePass(*this);
+        (void)V2Ready::PreparePass(*this, GameVkDirect::PreDispatchEnabled());
     }
     // PreparePass may have published a grown table and bumped the invalidation epoch; the batch
     // recorded below must carry the epoch its prep rows are actually dispatched under.

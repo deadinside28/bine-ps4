@@ -249,6 +249,7 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipe) {
         }
         const auto sharp = buf_desc.GetSharp(cs_info);
         if (texture_cache.ClearMeta(sharp.base_address)) {
+            scheduler.EndRenderingForMetadataClear();
             if (FrameCapture::Active()) {
                 char msg[128];
                 std::snprintf(msg, sizeof(msg), "\n  compute meta clear %#llx size %u",

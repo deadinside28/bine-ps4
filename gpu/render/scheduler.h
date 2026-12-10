@@ -135,6 +135,36 @@ inline void NormalizeOpenRenderState(RenderState& bine_state) noexcept {
     bine_state.depth_stencil_attachment.clear_value = {};
 }
 
+/// Color clear bits come from CMASK and are consumed while resolving the target. A new
+/// color clear must reach BeginRendering even if the attachments match a previous pass.
+[[nodiscard]] inline bool HasColorAttachmentClear(const RenderState& state) noexcept {
+    for (u32 i = 0; i < state.num_color_attachments; ++i) {
+        const auto& color = state.color_attachments[i];
+        if (color.image_view && color.is_clear != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] inline bool CanAppendPreRecordedSecondaries(const RenderState& open,
+                                                          const RenderState& next,
+                                                          bool normalize_clears) noexcept {
+    if (HasColorAttachmentClear(next) || next.depth_stencil_attachment.depth_clear ||
+        next.depth_stencil_attachment.stencil_clear) {
+        return false;
+    }
+    if (open == next) {
+        return true;
+    }
+    if (!normalize_clears) {
+        return false;
+    }
+    RenderState normalized = next;
+    NormalizeOpenRenderState(normalized);
+    return open == normalized;
+}
+
 /// What a submission waits for and signals besides the scheduler's own timeline tick.
 struct SubmitInfo {
     static constexpr u32 MaxSemaphores = 4;
@@ -737,6 +767,19 @@ public:
         return S().is_rendering && S().pass_inline_contents;
     }
 
+    [[nodiscard]] bool CanAppendPreRecordedSecondaries(const RenderState& state) const noexcept {
+        return PassIsSecondaryContents() && !S().secondary &&
+               Vulkan::CanAppendPreRecordedSecondaries(S().render_state, state,
+                                                       ClearNormEnabled());
+    }
+
+    /// A guest metadata clear is a new attachment operation, even when the next draw uses
+    /// the same views. Close the instance before a memo hit can bypass the pending clear.
+    void EndRenderingForMetadataClear() {
+        EndRendering();
+        S().resume_rendering = false;
+    }
+
     /// Whether the passes this scheduler opens carry both CONTENTS bits (VK_KHR_maintenance7
     /// mixed passes): a secondary recorded for them must inherit CONTENTS_INLINE, since the
     /// flags of its VkCommandBufferInheritanceRenderingInfo must equal the primary's without
@@ -1276,6 +1319,7 @@ public:
         bool is_rendering = false;
         bool pass_split_pending = false;   ///< BB_PASS_MT: a cut waits for the current pass to end
         bool resume_rendering = false;     ///< a cut closed the render pass with render_state
+        bool kept_open_secondaries = false; ///< close with the same resume state as a D1 batch
         void* pass_end_caller = nullptr;   ///< BB_PASS_BREAK_TRACE: who ended the last render pass
         CarriedScope* carried_scope = nullptr;
         u64 command_buffer_epoch = 1;

@@ -157,6 +157,51 @@ void TestResolveValidMirrorOrMissRange() {
     mem.RemoveMirror(0x400000ull);
 }
 
+#ifndef BINE_DGPU_STANDALONE_TEST
+void TestKeepOpenSecondaryAttachments() {
+    using Vulkan::CanAppendPreRecordedSecondaries;
+    using Vulkan::IsCompatibleUnusedColorDepthState;
+    using Vulkan::RenderState;
+
+    RenderState open{};
+    open.width = 640;
+    open.height = 360;
+    open.num_layers = 1;
+    open.num_color_attachments = 1;
+    open.color_attachments[0].image_view =
+        vk::ImageView{reinterpret_cast<VkImageView>(uintptr_t{1})};
+    open.color_attachments[0].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
+    open.depth_stencil_attachment.image_view =
+        vk::ImageView{reinterpret_cast<VkImageView>(uintptr_t{2})};
+    open.depth_stencil_attachment.image_layout = vk::ImageLayout::eDepthAttachmentOptimal;
+    open.depth_stencil_attachment.has_depth = 1;
+    assert(CanAppendPreRecordedSecondaries(open, open, true));
+
+    RenderState next = open;
+    next.num_color_attachments = 0;
+    next.color_attachments[0] = {};
+    assert(IsCompatibleUnusedColorDepthState(open, next, false));
+    assert(!CanAppendPreRecordedSecondaries(open, next, true));
+
+    next = open;
+    next.color_attachments[0].is_clear = 1;
+    assert(!CanAppendPreRecordedSecondaries(open, next, true));
+    next = open;
+    next.depth_stencil_attachment.depth_clear = 1;
+    assert(!CanAppendPreRecordedSecondaries(open, next, true));
+
+    next = open;
+    next.width = 320;
+    assert(!CanAppendPreRecordedSecondaries(open, next, true));
+    next = open;
+    next.num_layers = 2;
+    assert(!CanAppendPreRecordedSecondaries(open, next, true));
+    next = open;
+    next.color_attachments[0].image_layout = vk::ImageLayout::eGeneral;
+    assert(!CanAppendPreRecordedSecondaries(open, next, true));
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -172,6 +217,7 @@ int main() {
     unsetenv("BB_IMAGE_DCC_RT");
 
 #ifndef BINE_DGPU_STANDALONE_TEST
+    TestKeepOpenSecondaryAttachments();
     using Vulkan::GameVkDirect::ReadOnlyDepthAttachmentLayout;
     using Layout = vk::ImageLayout;
     assert(ReadOnlyDepthAttachmentLayout(false, true) == Layout::eDepthStencilReadOnlyOptimal);

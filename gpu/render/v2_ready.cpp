@@ -2596,7 +2596,7 @@ bool IsImageRegistered(VideoCore::ImageId image_id) noexcept {
     return s.image_refs.contains(image_id.index);
 }
 
-bool PreparePass(Rasterizer& rasterizer) {
+bool PreparePass(Rasterizer& rasterizer, bool republish_active_targets) {
     if (!Available()) {
         return false;
     }
@@ -2626,7 +2626,8 @@ bool PreparePass(Rasterizer& rasterizer) {
     }
     const u64 t1 = counters ? CpuNow() : 0;
     const bool publish_work = !step_gate || HasPublishWork();
-    const u32 slots = publish_work ? rasterizer.PublishReadyResources() : 0;
+    const u32 slots =
+        publish_work ? rasterizer.PublishReadyResources(republish_active_targets) : 0;
     const u64 t2 = counters ? CpuNow() : 0;
     const bool flush_work = !step_gate || HasTableFlushWork();
     // BB_V2_GPU_FLAT_PREP: the flush publishes its own deletion snapshot (under s.mutex).
