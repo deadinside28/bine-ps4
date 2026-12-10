@@ -2,9 +2,18 @@
 
 > **English version:** [README.md](README.md)
 
+## Указатель документации
+
+- **[Системная архитектура (`docs/ARCHITECTURE.ru.md`)](docs/ARCHITECTURE.ru.md)** — Изоляция трёх репозиториев по C99 ABI, загрузчик Orbis ELF/SELF, lock-free ловушки записи `memfd`, `42/42` HLE `libGnm`, прямой конвейер Vulkan D1 / R2 / Zero-CP и бенчмарки декабря 2026.
+- **[Транслятор шейдеров V2 (`docs/SHADER_TRANSLATOR_V2.ru.md`)](docs/SHADER_TRANSLATOR_V2.ru.md)** — Разделение компилятора `GCN → V2 IR → SPIR-V`, модель ресурсов `V2Ready` (Set 1 / Set 2 / BDA), 4-файловая предкомпиляция `VK_EXT_graphics_pipeline_library` (GPL) и открытые задачи для контрибьюторов (`PA_CL_UCP_0`, `plan_dynamic`, `sampler:vgpr`).
+- **[Статус inFAMOUS: Second Son (`docs/GAMES_INFAMOUS.ru.md`)](docs/GAMES_INFAMOUS.ru.md)** — Аудит подсистем, замеры туннеля и моста, приоритетные цели оптимизации.
+- **[План архитектуры Zero-CP (`docs/ZERO_CP_PLAN.md`)](docs/ZERO_CP_PLAN.md)** — Инженерный план и инварианты прямой сборки сабмитов Vulkan из хуков `libGnm`.
+
+---
+
 ## 1. Назначение и область ответственности
 
-`bine-ps4` (лицензия `GPL-3.0-or-later`) объединяет всю PS4-специфичную часть мета-движка `bine`. Модуль исполняет гостевые x86-64 бинарники PS4 (`eboot.bin` / Orbis ELF/SELF) нативно на CPU хоста и транслирует системные вызовы PS4, команды графической библиотеки `libGnm` и шейдеры GCN в платформенно-нейтральные вызовы ядра `bine` через C ABI из `bine-sdk`.
+`bine-ps4` (лицензия `GPL-3.0-or-later`) объединяет всю PS4-специфичную часть прослойки трансляции `bine`. Модуль исполняет гостевые x86-64 бинарники PS4 (`eboot.bin` / Orbis ELF/SELF) нативно на CPU хоста и транслирует системные вызовы PS4, команды графической библиотеки `libGnm` и шейдеры GCN в платформенно-нейтральные вызовы Vulkan ядра `bine` через чистый C99 ABI из `bine-sdk`.
 
 ---
 
@@ -13,86 +22,77 @@
 | Компонент | Расположение (монорепо → `bine-ps4`) | Назначение |
 |---|---|---|
 | **Загрузчик Orbis ELF/SELF и рантайм** | `src/` (`probe.c`, `runtime*.c`, `import_names*.inc`) + `third_party/LibAtrac9/` (`MIT`) | Загрузка `boot.bin` / модулей Orbis, разрешение NID, управление виртуальной памятью гостя, потоками, мьютексами, семафорами, VFS (`/app0`), сохранениями, геймпадом, трофеями и аудио (ATRAC9) |
-| **HLE системных библиотек PS4** | `gpu/platform/` (`kernel/`, `videoout/`, `avplayer/`, `gnm/`, `interrupts.*`, `f16c_emulation.*`, `sse4a_emulation.*`) | Высокоуровневая эмуляция подсистем `libSce*`, очередей вывода изображения, видеоплеера и инструкций `f16c`/`sse4a` |
+| **HLE системных библиотек PS4** | `gpu/platform/` (`kernel/`, `videoout/`, `avplayer/`, `gnm/`, `interrupts.*`, `f16c_emulation.*`, `sse4a_emulation.*`) | Высокоуровневая реализация (HLE) и трансляция подсистем `libSce*`, очередей вывода изображения, видеоплеера и инструкций `f16c`/`sse4a` |
 | **Собственная `libGnm` (42/42)** | `gpu/gnm_lib/` | Таблица сигнатур (`bbport_gnm_signatures.inc`, `bbport_gnm_variants.inc`) для 42 функций draw-пути `libGnm`, реестр объектов/дескрипторов (`T#`/`V#`/`S#`), трекеры тени/Ready |
-| **Командный процессор PM4** | `gpu/cp/` | Декодер командных буферов AMD PM4 Type-3 (DCB/CCB), отслеживание `Gcn::Regs`, обработка `IndirectBuffer`, `CondExec`, `EventWrite`, `DmaData` и передача в растеризатор `bine` |
-| **GCN-фронтенд транслятора** | `gpu/platforms/ps4/shader/v2/{decode,mem,plan}/`, `gpu/platforms/ps4/shader/abi_v2/`, `gpu/gcn/` | Табличный декодер GCN ISA, понижение памяти/экспортов, трассировщик SRT (`1`/`2` уровня) и `V#`/`T#`/`S#`, построитель плоских таблиц `Ready` для ядра IR `bine` |
+| **Командный процессор PM4 и Zero-CP** | `gpu/cp/` | Декодер командных буферов AMD PM4 Type-3 (DCB/CCB), отслеживание `Gcn::Regs` и прямое исполнение планов `ZeroCp` (`zero_cp_records.*`, `zero_cp_assembler.*`) с автоматическим откатом на PM4 |
+| **GCN-фронтенд транслятора (V2)** | `gpu/platforms/ps4/shader/v2/` (`decode/`, `ir/`, `mem/`, `plan/`, `spirv/`), `gpu/platforms/ps4/shader/abi_v2/`, `gpu/gcn/` | Табличный декодер GCN ISA, понижение памяти/экспортов, трассировщик SRT (`1`/`2` уровня) и `V#`/`T#`/`S#`, генератор плоских таблиц `V2Ready` и стартовый сканер GPL для ядра `bine_shader_core` |
 | **Профили и патчи игр PS4** | `gpu/games/`, `games/`, `profiles/`, `patches/` | Игровые хуки памяти, фиксы частоты кадров и эффектов, XML/TOML-патчи (Bloodborne, inFAMOUS Second Son) |
 
 ---
 
-## 3. Жизненный цикл кадра: Stage A/B → D1 / Ready / HostPrep v2
+## 3. Жизненный цикл кадра: прямой конвейер Vulkan D1 / R2 / Zero-CP
 
-Игры PS4 записывают GPU-команды в **Draw Command Buffers (DCB)** через статически слинкованные функции `libGnm` (или инлайновую запись PM4). `bine-ps4` и `bine` обрабатывают кадр через двухпутевой конвейер:
+Игры PS4 записывают GPU-команды в **Draw Command Buffers (DCB)** через статически слинкованные функции `libGnm` (или инлайновую запись PM4). `bine-ps4` и `bine` исполняют кадр через прямой конвейер записи на потоках игры с автоматическим запасным путём PM4:
 
 ```mermaid
 flowchart TB
-    G["Гостевой поток PS4 (GXWorker / JobWorker)"] -->|"1. Хуки libGnm / запись PM4"| DCB["Гостевая память DCB"]
-    DCB -->|"2. Рекордер D1 (WalkTo / Direct)"| SP["Запись спанов\n(Secondary VkCommandBuffer + дельта)"]
-    G -->|"3. SubmitGfx (диапазон DCB)"| CP["Командный процессор PM4 (bb:GpuComm)"]
+    G["Гостевой поток PS4 (GXWorker / JobWorker)"] -->|"1. Хуки libGnm (4,4 нс)\nТеневые регистры R2 (GnmHleDirectState)"| REC["Рекордер спанов D1 + записи Zero-CP\n(Secondary VkCommandBuffer + 32 Б DcbNonDrawRecord)"]
+    REC -->|"2. SubmitGfx"| ASM["Сборщик Zero-CP (AssembleSubmissionPlan)\n+ O(delta) MirrorSummary"]
 
-    SP -->|"4a. Быстрый путь D1 (BB: ~96-97%, inFAMOUS: ~91%)"| EXEC["TryExecuteSpan + плоские таблицы Ready\n(HostPrep v2 / ready_flat_prep.comp)"]
-    CP -->|"4b. Fallback (<4% BB, ~9% inFAMOUS)"| STAB["Stage A / Stage B Inline-путь\n(декод PM4 -> запись Vulkan)"]
+    ASM -->|"3a. Covered() == true"| ZCP["CommandProcessor::RunZeroCpPlan\nPREDISPATCH + V2Ready::PreparePass + keep_open"]
+    ASM -->|"3b. UncoveredReason != None\nили откат R2 по гэпам"| PM4["Автоматический откат на PM4\nЛенивый SubmittedCopy -> CommandProcessor::RunGraphicsImpl"]
 
-    EXEC --> Q["Primary-очередь Vulkan и Present\n(Апскейлер / FG / Оверлей)"]
-    STAB --> Q
+    ZCP --> Q["Primary-очередь Vulkan и Present\n(FSR 3 / FSR 4 / FG / Оверлей)"]
+    PM4 --> Q
 ```
 
 ### Ключевые механизмы конвейера
 
-1. **Прямой исполнитель D1 (`BB_GAME_VK_DIRECT=1`):**
-   - Записывает спаны `SecondaryCommandBuffer` на рабочих потоках игры (`GXWorker:#`) заранее до `SubmitGfx`, используя template seeding (`PublishedPipeline::snapshot`) для восстановления меж-DCB состояния рендера.
-   - Оптимизации Zero-A/B (`STATICS_EXT`, `WITNESS_EXT`, `DEPTH_ONLY_FMT`, склейка проходов `g04-62`, `C04` `DYN_DIFF`, `C01bc` `DrawCacheOpt`) поднимают долю D1 (`no_ab`) в Bloodborne с `~95,7 %` до **`96,9 %+`** (цель **`≥99 %`** для вывода горячего Stage A/B).
-2. **Плоские таблицы `Ready` и `HostPrep v2`:**
-   - Вместо перепривязки descriptor sets на каждый draw шейдеры читают дескрипторы `V#`/`T#`/`S#` и плоские user-data из 1024-байтной строки `ReadyGpuDrawRow` (`ready_gpu_prep.h`) по Buffer Device Address (BDA).
-   - `HostPrep` заполняет строки прямо на CPU, когда все дескрипторы опубликованы; `HostPrep v2` (`BB_GAME_VK_DIRECT_HOST_PREP_V2=1`) изолирует 16-слотовые чанки на границах снэпшотов/эпох и обрабатывает `ordinal >= 8` на хосте, сокращая время GPU-шейдера `ready_flat_prep.comp` на **52 %–83 %**.
-3. **Когерентность и память гостя:**
-   - `bine-ps4` отслеживает записи в гостевую память `Onion`/`Garlic` через ловушки записи и эпохи чанков (`BineGuestMemoryOps`), сохраняя когерентность буферов и текстур при реинтерпретации рендер-таргетов или обновлении колец констант/вершин.
+1. **Прямой исполнитель D1 (`BB_GAME_VK_DIRECT=1`) и прямые хуки R2 (`BB_GAME_VK_DIRECT_HOOK_DIRECT=1`):**
+   - Записывает спаны вторичных буферов `VkCommandBuffer` на рабочих потоках игры (`GXWorker:#`) заранее до `SubmitGfx`, опираясь на `PublishedPipeline`, `PipeMemo`, `ResCache`, `DrawCache` и `MultiDraw` (`gpu/render/multi_draw.cpp`).
+   - **R2** (`gpu/render/game_vk_hook_direct.cpp`, `BbGnmHle::GnmHleDirectState`) ведёт состояние `Gcn::Regs` и пользовательских SGPR напрямую из аргументов хуков `libGnm` без повторного обхода PM4 (`walk_to`), с автоматическим откатом через `HookDirectAutoFallbackEnabled` / `TriggerHookDirectAutoFallback` при битом заголовке пакета или доле PM4-гэпов свыше 50 %.
+2. **Сборка сабмитов Zero-CP (`BB_ZERO_CP_ASSEMBLER=1` / `BB_ZERO_CP=1`):**
+   - Не-draw вызовы `libGnm` формируют 32-байтные POD-записи `DcbNonDrawRecord` и `CcbHookRecord` (`gpu/cp/zero_cp_records.h`). В `SubmitGfx` сборщик `AssembleSubmissionPlan` (`gpu/cp/zero_cp_assembler.cpp`) объединяет спаны D1 и записи с отслеживанием меток `ZeroCpInFlightTracker`, пропускает копирование `SubmittedCopy` (`memcpy`) и полные сканы DCB на Stage A через O(delta) `MirrorSummary` и передаёт план напрямую в `CommandProcessor::RunZeroCpPlan`.
+   - Любой сабмит с `!pending_plan->Covered()` (`UncoveredReason`: `RolloverHazard`, `RepairedBuffer`, `CondExec`, `PredicationActive`, `IndirectBuffer`, `InvalidPm4`, `QueueFull` и др.) лениво материализует `SubmittedCopy` и автоматически уходит в `CommandProcessor::RunGraphicsImpl` (`=dry_run` сверяет оба пути побитово).
+3. **`PREDISPATCH`, `keep_open` и плоские таблицы `V2Ready`:**
+   - Шейдеры читают дескрипторы `V#`/`T#`/`S#` и плоские user-data из 1024-байтной строки `ReadyGpuDrawRow` (`gpu/platforms/ps4/shader/abi_v2/ready_gpu_prep.h`) по 64-битному Buffer Device Address (BDA) с подготовкой `HostPrep v2` (`BB_GAME_VK_DIRECT_HOST_PREP_V2=1`).
+   - `BB_GAME_VK_DIRECT_PREDISPATCH=1` (`BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT=1`) запускает compute-волны подготовки до открытия render pass; `V2Ready::PreparePass` (`gpu/render/v2_ready.cpp`) синхронизирует активные таргеты, таблицу страниц BDA в Set 2, GPU хэш-таблицы `T#`/`S#` и барьеры layout/DCC; `keep_open` (`CanAppendPreRecordedSecondaries` в `gpu/render/scheduler.h`) удерживает динамический проход рендеринга открытым между соседними пачками спанов.
+4. **Когерентность и память гостя:**
+   - `bine-ps4` отслеживает записи в гостевую память `Onion`/`Garlic` через таблицу `trap_reasons` (1 байт на 4 КиБ), lock-free эпохи чанков `BineGpuChunkEpochSharedState` и пакетное снятие защиты `bb_gpu_pre_write_range` (`BB_LIBC_PREWRITE_TRAP=1`) в гостевых `memcpy`/`memset`/`memmove`.
 
 ---
 
-## Состояние (2026-11-29) и дальнейшие шаги
+## Состояние (декабрь 2026) и дальнейшие шаги
 
-**Путь кадра сейчас (Bloodborne, по умолчанию `BB_V2_READY=full BB_GAME_VK_DIRECT=1`, «D1»):**
-наш хук записывает draw из вызова libGnm сразу во вторичный буфер Vulkan («спан») на потоке
-самой игры (libGnm по-прежнему пишет свой PM4). Поток командного процессора `bb:GpuComm` (бывшая
-стадия A) всё ещё проходит весь PM4: исполняет спаны в основной буфер и всё остальное делает сам —
-dispatch, CE, события, метки, ожидания, DMA, draw мимо спанов, сабмиты. На потоках игры пишется
-~95 % draw; стадии B больше нет.
+На базовой связке `bine-ps4` (`2b544cb`) + `bine` (`0ded8b0`) + `bine-sdk` (`ccb63cf`) полностью работают трёхрепозиторная изоляция по C99 ABI, 4-файловая предкомпиляция `VK_EXT_graphics_pipeline_library` (GPL, `BB_SHADER_PRECOMPILE_GPL=1`) и конвейер D1 + R2 + Zero-CP с автоматическим откатом на PM4 на уровне отдельных сабмитов:
 
-**Замеренный бюджет CPU, Steam Deck, эталонная сцена Bloodborne, D1 (~36,5 FPS, GPU ~1005 МГц):**
+| Платформа и конфигурация | Игра и сцена | Подтверждённая скорость | Холодный → тёплый старт GPL | Ключевые показатели |
+|---|---|---|---|---|
+| **Настольный ПК**<br>`Ryzen 7 5700X3D + RX 7800 XT`<br>Нативное `2560×1080`, **LTO** | ***Bloodborne*** | **86,4–87,9 FPS**<br>(`1% low`: **65,9 FPS**) | **+86 с → +50 с** | **93,1 % D1**; **0** компиляций шейдеров и пайплайнов в установившемся режиме |
+| **Настольный ПК**<br>`Ryzen 7 5700X3D + RX 7800 XT`<br>Нативное `2560×1080`, **LTO** | ***inFAMOUS: Second Son***<br>(Мост, **12,3k draw**) | Чистый запуск и рендеринг | **+73 с → +26 с** | Текущее узкое место: шторм компиляций из-за плоскостей отсечения `PA_CL_UCP_0` |
+| **Steam Deck**<br>`1280×800`, **FSR 3**, **LTO → LTO+PGO** | ***Bloodborne*** | **40,7 FPS** (LTO) → **42,8 FPS**<br>(пик **43,0 FPS**, LTO+PGO) | Тёплый старт из кэша GPL | **91,7 мкс/draw** (**−37,4 % CPU/draw** со сборкой LTO+PGO) |
+| **Steam Deck**<br>`1280×800`, **FSR 3** | ***inFAMOUS: Second Son***<br>(Мост, **12,3k draw**) | **5,2 FPS** | Тёплый старт из кэша GPL | Чистая картинка и полный HUD; **0** ошибок или сбросов GPU |
 
-| Потоки | мс CPU на кадр | ядер |
-|---|---:|---:|
-| GXWorker ×5 (наши хуки и запись draw) | 50,9 | 1,7 |
-| bb:GpuComm (командный процессор) | 24,6 | 0,83 |
-| главный поток игры | 21,0 | 0,7 |
-| GXRenderThread | 9,2 | 0,3 |
-| bb:VkRecorder (сабмит) | 5,8 | 0,2 |
-| остальная игра | ~12 | 0,4 |
-| **всего** | **126,5** | **4,2 из 4 ядер / 8 потоков** |
-
-Deck упирается в CPU при ~15 Вт, поэтому GPU держится на ~1000 МГц. Запись draw стоит ~24 мкс
-(36,6 мс/кадр), повторный проход по PM4 вокруг неё — ~13 мс/кадр.
-
-**Дальше: убрать поток командного процессора** — хуки libGnm сразу ведут Vulkan, PM4 только как
-автоматический запасной путь и verify; суммарный CPU должен падать (перенос работы на потоки
-игры на загруженном Deck ничего не даёт). Шаги: (1) довести `BB_GAME_VK_DIRECT_HOOK_DIRECT`
-(покрытие хуками ≥ 99,9 %, без ухода draw со спанов); (2) записи не-draw на потоках игры со
-сверкой; (3) сборщик в хуке submit вхолостую; (4) CP пропускает полностью покрытые сабмиты;
-(5) удешевить запись draw и склеивать спаны; (6) PGO, замер на Deck, перенос в bbport. Каждый шаг —
-за флагом `BB_*`, verify 0, просмотр кадров, A/B парами, общий для всех игр код; до релиза bine
-проверяем только на Bloodborne. Подробно (англ.): [docs/ZERO_CP_PLAN.md](docs/ZERO_CP_PLAN.md).
+**Приоритетные задачи для разработки** (подробнее в [docs/ARCHITECTURE.ru.md](docs/ARCHITECTURE.ru.md) и [docs/SHADER_TRANSLATOR_V2.ru.md](docs/SHADER_TRANSLATOR_V2.ru.md)):
+1. Вынести коэффициенты плоскостей отсечения `PA_CL_UCP_0`..`PA_CL_UCP_5` из `gpu/platforms/ps4/render/stage_state_hash.h` в динамические push/flat-данные, устранив шторм компиляций на мосту в *inFAMOUS: Second Son*.
+2. Расширить прямое исполнение D1 / Zero-CP на массовые compute-диспатчи и `DrawIndexIndirect`, а также синхронизировать обход гэпов R2 при смешанной записи PM4.
+3. Снизить число отказов `plan_dynamic` и поддержать дивергентную индексацию сэмплеров `sampler:vgpr` в вершинных шейдерах через bindless-массивы Set 1 / Set 2.
 
 ---
 
 ## 4. Стыковка с `bine` через `bine-sdk`
 
-`bine-ps4` собирается как динамическая библиотека (`libbine_ps4.so` / `bine_ps4.dll`), которая включает **только** C99-заголовки из `bine-sdk`:
+`bine-ps4` собирается как динамическая библиотека (`libbine_ps4.so` / `bine_ps4.dll`), которая включает **только** 14 чистых C99-заголовков из `bine-sdk` (`ccb63cf`, `0BSD`), с жёстким ограничением экспортируемых символов linker-скриптами с обеих сторон:
 
-- **Точка входа (`include/bine/frontend.h`):** экспортирует `BineFrontendGetModule`, возвращая таблицу `BineFrontendModule` (операции с памятью гостя, загрузка ELF/SELF, `install_guest_code_hook`, колбэки кадров и команд).
-- **Сервисы ядра (`BineCoreApi`):** `bine` передаёт в `bine-ps4` логгер, чтение переменных окружения (`bb_env`), уведомления о трофеях, игровые подсказки (`BineGameHints`) и приёмники команд растеризатора (`ICoreCommandSink`).
-- **Ноль внутренних зависимостей:** `bine-ps4` никогда не включает внутренние C++-заголовки `bine` (`LGPL-3.0-or-later`), сохраняя чистую границу `GPL-3.0-or-later` / `LGPL-3.0-or-later` через C ABI из `bine-sdk` (`0BSD`).
+- **`libbine_ps4.so` (`cmake/bine_ps4.map`, строго 4 экспортируемых C-символа, ноль `_Z*` символов):**
+  - `BineFrontendGetModule` (`include/bine/frontend.h`, `gpu/platform/ps4_frontend_module.cpp`) — возвращает таблицу `BineFrontendModule` (память гостя, загрузка ELF/SELF, хуки кода, колбэки кадра).
+  - `bine_dev_register_module`, `bine_dev_register_export`, `bine_dev_log_stub` (`include/bine/dev_module.h`, `src/runtime_dev_module.c`) — регистрация внешних HLE dev-модулей (`BB_DEV_MODULES`).
+- **`libbine_core.so` (`cmake/bine_core.map` в `bine`, строго 15 экспортируемых C-символов, ноль `_Z*` символов):**
+  - **4 таблицы GPU C99 ABI:** `bine_gpu_vulkan_get_api` (`include/bine/gpu_vulkan_abi.h`), `bine_gpu_resources_get_api` (`include/bine/gpu_resources_abi.h`), `bine_gpu_upscale_get_api` (`include/bine/gpu_upscale_abi.h`) и `bine_gpu_render_get_api` (`include/bine/gpu_render_abi.h`).
+  - **C99 ABI ядра транслятора шейдеров:** `bine_shader_core_get_api` (`include/bine/shader_frontend_abi.h`, в паре с `BineShaderFrontendGetVtable` и `gpu/platforms/ps4/shader/v2/ps4_core_proxy.h`).
+  - **Регистрация сервисов хоста:** `bine_core_host_register_guest_memory`, `bine_core_host_register_mod_host`, `bine_core_host_register_game_hints`, `bine_core_host_register_runtime_services`, `bine_core_host_ensure_standalone_core_api` (связаны с `BineGetGpuHostApi` в `gpu/shim/bine_core_api_populate.cpp`).
+  - **5 функций C API VMA:** `vmaCreateBuffer`, `vmaCreateImage`, `vmaDestroyBuffer`, `vmaDestroyImage`, `vmaInvalidateAllocation` поверх `BineGpuVmaAllocator`.
+- **Ноль внутренних зависимостей:** `bine-ps4` никогда не включает внутренние C++-заголовки `bine` (`LGPL-3.0-or-later`) и соблюдает бюджет `PT_TLS < 0x19000` (100 КиБ), сохраняя чистую лицензионную и бинарную границу `GPL-3.0-or-later` / `LGPL-3.0-or-later` через C99 ABI `bine-sdk` (`0BSD`).
 
 ---
 
