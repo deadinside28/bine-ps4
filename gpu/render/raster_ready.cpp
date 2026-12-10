@@ -1209,7 +1209,10 @@ u32 Rasterizer::PublishReadyResources() {
                         cur_layout == vk::ImageLayout::eGeneral ||
                         cur_layout == vk::ImageLayout::eReadOnlyOptimal ||
                         cur_layout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT;
-                    if (cur_layout != vk::ImageLayout::eDepthStencilReadOnlyOptimal) {
+                    if (GameVkDirect::ReadyStableSampledLayoutEnabled() ||
+                        cur_layout != vk::ImageLayout::eDepthStencilReadOnlyOptimal) {
+                        // Keep the attachment queued until the pass ends. Even with the sampled
+                        // layout already in place, STORE can write the attachment at pass end.
                         requeue_written_target = true;
                     }
                     return {resolved_vk_view,

@@ -482,10 +482,27 @@ bool BuildFormatsFromRegsImpl(const InstanceLike& instance, const Gcn::Regs& reg
 [[nodiscard]] bool SameRenderingFormats(const PipelineRenderingFormats& a,
                                         const PipelineRenderingFormats& b) noexcept;
 
+void SetDepthMaskOverrideForTest(int mode) noexcept;
+[[nodiscard]] int DepthMaskOverrideForTest() noexcept;
+
+/// Whether secondary inheritance keeps the pipeline key's depth/stencil formats instead of
+/// masking inactive targets to VK_FORMAT_UNDEFINED (BB_GAME_VK_DIRECT_SAFE_DEPTH_INHERITANCE;
+/// default: on, =0 rolls back).
+[[nodiscard]] inline bool SafeDepthInheritanceEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_SAFE_DEPTH_INHERITANCE");
+    return enabled;
+}
+
 /// Whether inactive depth/stencil formats are masked out of a secondary's inheritance
-/// (BB_GAME_VK_DIRECT_DEPTH_MASK; on unless set to 0).
+/// (BB_GAME_VK_DIRECT_DEPTH_MASK; off by default when SafeDepthInheritanceEnabled() is on).
 [[nodiscard]] inline bool DepthMaskEnabled() noexcept {
-    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_DEPTH_MASK");
+    const int ovr = DepthMaskOverrideForTest();
+    if (ovr >= 0) {
+        return ovr != 0;
+    }
+    static const bool enabled =
+        (!SafeDepthInheritanceEnabled() && !bb_env_off("BB_GAME_VK_DIRECT_DEPTH_MASK")) ||
+        bb_env_on("BB_GAME_VK_DIRECT_DEPTH_MASK");
     return enabled;
 }
 

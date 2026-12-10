@@ -624,6 +624,11 @@ bool VkNarrowBarriersEnabled() noexcept {
     return DgpuRenderPassOptDefault();
 }
 
+bool ReadyStableSampledLayoutEnabled() noexcept {
+    static const bool enabled = !bb_env_off("BB_V2_READY_STABLE_SAMPLED_LAYOUT");
+    return enabled;
+}
+
 bool VkPreserveDccEnabled() noexcept {
     return ReadEpochCachedBool(g_cached_vk_preserve_dcc, ReadVkPreserveDccEnvUncached);
 }

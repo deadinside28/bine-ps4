@@ -25,6 +25,7 @@ namespace {
 constexpr u64 kMix = 0x9E3779B97F4A7C15ull;
 std::atomic<bool> g_tmask_in_pass_supported{false};
 std::atomic<int> g_dynamic_topology_override{-1};
+std::atomic<int> g_depth_mask_override{-1};
 
 [[nodiscard]] u32 BoundColorTargetCountForMotion(const Gcn::Regs& regs) noexcept {
     if (regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable) {
@@ -933,6 +934,14 @@ void SetDynamicTopologyOverrideForTest(int mode) noexcept {
 
 int DynamicTopologyOverrideForTest() noexcept {
     return g_dynamic_topology_override.load(std::memory_order_relaxed);
+}
+
+void SetDepthMaskOverrideForTest(int mode) noexcept {
+    g_depth_mask_override.store(mode, std::memory_order_relaxed);
+}
+
+int DepthMaskOverrideForTest() noexcept {
+    return g_depth_mask_override.load(std::memory_order_relaxed);
 }
 
 void SetTmaskInPassSupported(bool supported) noexcept {

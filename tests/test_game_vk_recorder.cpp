@@ -2841,9 +2841,16 @@ void TestDepthMaskFormats() {
 
     Check(!GVK::RegsBindDepthAttachment(regs),
           "disabling depth and stencil leaves the attachment unbound");
+    Check(GVK::SafeDepthInheritanceEnabled() && !GVK::DepthMaskEnabled(),
+          "safe depth inheritance keeps depth masking off by default");
+    GVK::MaskGameVkDepthFormats(regs, formats);
+    Check(formats.depth_format == vk::Format::eD32Sfloat,
+          "default safe depth inheritance preserves the pipeline key depth format");
+
+    GVK::SetDepthMaskOverrideForTest(1);
     GVK::MaskGameVkDepthFormats(regs, formats);
     Check(formats.depth_format == vk::Format::eUndefined,
-          "an inactive depth format is masked out of the inheritance");
+          "an inactive depth format is masked out of the inheritance when enabled");
     Check(formats.num_color_attachments == 1 &&
               formats.color_formats[0] == vk::Format::eR8G8B8A8Unorm,
           "the colour attachments stay");
@@ -2876,6 +2883,7 @@ void TestDepthMaskFormats() {
     Check(formats.depth_format == vk::Format::eD32Sfloat &&
               formats.stencil_format == vk::Format::eD32SfloatS8Uint,
           "depth bounds testing keeps both formats");
+    GVK::SetDepthMaskOverrideForTest(-1);
 }
 
 void TestDepthOnlyFmtAllowAllMasked() {
@@ -2896,7 +2904,9 @@ void TestDepthOnlyFmtAllowAllMasked() {
     formats.stencil_format = vk::Format::eD32SfloatS8Uint;
 
     const vk::SampleCountFlagBits pre_mask_samples = formats.rasterization_samples;
+    GVK::SetDepthMaskOverrideForTest(1);
     GVK::MaskGameVkDepthFormats(regs, formats);
+    GVK::SetDepthMaskOverrideForTest(-1);
     Check(formats.depth_format == vk::Format::eUndefined &&
               formats.stencil_format == vk::Format::eUndefined,
           "zero-color inactive depth/stencil is masked to undefined");

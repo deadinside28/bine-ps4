@@ -172,6 +172,13 @@ int main() {
     unsetenv("BB_IMAGE_DCC_RT");
 
 #ifndef BINE_DGPU_STANDALONE_TEST
+    using Vulkan::GameVkDirect::ReadOnlyDepthAttachmentLayout;
+    using Layout = vk::ImageLayout;
+    assert(ReadOnlyDepthAttachmentLayout(false, true) == Layout::eDepthStencilReadOnlyOptimal);
+    assert(ReadOnlyDepthAttachmentLayout(true, true) == Layout::eDepthStencilReadOnlyOptimal);
+    assert(ReadOnlyDepthAttachmentLayout(false, false) == Layout::eDepthReadOnlyOptimal);
+    assert(ReadOnlyDepthAttachmentLayout(true, false) == Layout::eDepthStencilReadOnlyOptimal);
+
     (void)Vulkan::V2Ready::ShouldEmitPassHostBarrier(true);
     assert(!Vulkan::V2Ready::ShouldEmitPassHostBarrier(true));
     Vulkan::V2Ready::NoteHostWrite();
@@ -202,14 +209,15 @@ int main() {
     const std::uint64_t g6_before = BbResources::ReadyValues::ImageWriteGen(img6.index + 1u);
     const std::uint64_t rebind0 = Vulkan::V2Ready::ImageRebindGeneration();
 
-    Vulkan::V2Ready::RegisterImage(tsharp, 0u, 17u, img5, false, false, 1001ull);
+    constexpr u64 view = 1234;
+    Vulkan::V2Ready::RegisterImage(tsharp, 0u, 17u, img5, false, false, 1001ull, false, view);
     auto r1 = Vulkan::V2Ready::PreRegisterImageSlot(tsharp, 0u);
     assert(r1.table_slot == 17u);
     assert(r1.image_tag == img5.index + 1u);
     const std::uint64_t g5_after_coarse = r1.image_gen;
 
-    // Identical re-registration must NOT bump ImageRebindGeneration or ImageWriteGen.
-    Vulkan::V2Ready::RegisterImage(tsharp, 0u, 17u, img5, false, false, 1001ull);
+    // Starting to use the same slot as an attachment must keep existing rows valid.
+    Vulkan::V2Ready::RegisterImage(tsharp, 0u, 17u, img5, true, false, 1001ull, false, view);
     assert(Vulkan::V2Ready::ImageRebindGeneration() == rebind0);
     assert(BbResources::ReadyValues::ImageWriteGen(img5.index + 1u) == g5_after_coarse);
 
@@ -220,8 +228,8 @@ int main() {
     assert(g5_after_mod > g5_after_coarse);
     assert(BbResources::ReadyValues::ImageWriteGen(img6.index + 1u) == g6_before);
 
-    // In-place bindless slot upgrade (17 -> 42) updates slot, bumps ImageWriteGen & RebindGen.
-    Vulkan::V2Ready::RegisterImage(tsharp, 0u, 42u, img5, false, false, 1001ull);
+    // A real slot change on the same live image/view must invalidate the baked index.
+    Vulkan::V2Ready::RegisterImage(tsharp, 0u, 42u, img5, false, false, 1001ull, false, view);
     auto r2 = Vulkan::V2Ready::PreRegisterImageSlot(tsharp, 0u);
     assert(r2.table_slot == 42u);
     assert(r2.image_gen > g5_after_mod);
