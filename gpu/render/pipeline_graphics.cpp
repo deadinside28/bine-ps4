@@ -860,7 +860,18 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
     }
     if (trace) {
-        std::printf("Pipe trace: gpl_link %#llx\n", static_cast<unsigned long long>(trace_hash));
+        std::printf("Pipe trace: gpl_link %#llx vi_miss=%d pr_miss=%d fs_miss=%d "
+                    "fo_miss=%d vs=%016llx:%016llx fs=%016llx:%016llx color_spec=%016llx "
+                    "poly=%u provoking=%u depth=%u%u%u samples=%u mrt=%u blend=%016llx\n",
+                    static_cast<unsigned long long>(trace_hash), vi_miss, pr_miss, fs_miss, fo_miss,
+                    static_cast<unsigned long long>(stages[kVs]->pgm_hash),
+                    static_cast<unsigned long long>(vs_stage_state),
+                    static_cast<unsigned long long>(stages[kFs]->pgm_hash),
+                    static_cast<unsigned long long>(fs_stage_state),
+                    static_cast<unsigned long long>(fs_key.color_spec_hash),
+                    u32(pr_key.polygon_mode), u32(pr_key.provoking_vertex), pr_key.negative_one_to_one,
+                    pr_key.depth_clip_enable, pr_key.depth_clamp_enable, u32(num_samples),
+                    fo_key.num_color_attachments, static_cast<unsigned long long>(fo_key.blend_hash));
     }
     active_handle.store(static_cast<VkPipeline>(*pipeline), std::memory_order_release);
 

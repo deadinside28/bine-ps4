@@ -36,7 +36,7 @@ namespace Vulkan::V2DirectBindless {
 inline constexpr u32 kNoArenaSlot = 0xFFFFFFFFu;
 inline constexpr u32 kMaxRowBytes =
     u32(sizeof(Shader::AbiV2::ReadyGpuDrawRow) + sizeof(Shader::AbiV2::ReadyFlatExtArgs));
-static_assert(kMaxRowBytes == 1408u);
+static_assert(kMaxRowBytes == 1536u);
 
 /// Returns true when BB_V2_DIRECT_BINDLESS_FAST=1 is active (default =0; instant rollback =0).
 [[nodiscard]] bool FastEnabled() noexcept;

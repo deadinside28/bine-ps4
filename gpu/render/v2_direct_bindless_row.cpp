@@ -313,7 +313,8 @@ void WriteCachedRowToDestination(const CachedDirectRow& entry, u32 arena_slot,
 
     bool prev_init = false;
     u16 prev_flat_end = 512u;
-    u16 prev_core_end = 1024u;
+    constexpr u16 core_bytes = sizeof(Shader::AbiV2::ReadyGpuDrawRow);
+    u16 prev_core_end = core_bytes;
     u16 prev_ext_end = entry.nested_srt ? 384u : 0u;
 
     ArenaSlotMeta* meta = nullptr;
@@ -324,7 +325,7 @@ void WriteCachedRowToDestination(const CachedDirectRow& entry, u32 arena_slot,
                                      prev_init, prev_flat_end, prev_core_end, prev_ext_end);
         if (!prev_init) {
             prev_flat_end = 512u;
-            prev_core_end = 1024u;
+            prev_core_end = core_bytes;
             prev_ext_end = entry.nested_srt ? 384u : 0u;
         }
     }
@@ -356,14 +357,14 @@ void WriteCachedRowToDestination(const CachedDirectRow& entry, u32 arena_slot,
     dst_ready_row->ps_image_index_ext = entry.ps_image_index_ext;
     dst_ready_row->ps_sampler_index_ext = entry.ps_sampler_index_ext;
 
-    // 3. Copy optional active ReadyFlatExtArgs [1024 .. 1024 + ext_active_bytes).
-    if (entry.nested_srt && row_bytes > 1024u) {
+    // 3. Copy the active prefix of ReadyFlatExtArgs after the aligned core row.
+    if (entry.nested_srt && row_bytes > core_bytes) {
         if (entry.ext_active_bytes != 0u) {
-            std::memcpy(dst + 1024u, entry.data.data() + 1024u, entry.ext_active_bytes);
+            std::memcpy(dst + core_bytes, entry.data.data() + core_bytes, entry.ext_active_bytes);
         }
         const u16 max_ext = prev_init ? std::min<u16>(prev_ext_end, 384u) : 384u;
         if (max_ext > entry.ext_active_bytes) {
-            std::memset(dst + 1024u + entry.ext_active_bytes, 0,
+            std::memset(dst + core_bytes + entry.ext_active_bytes, 0,
                         max_ext - entry.ext_active_bytes);
         }
     }
@@ -929,7 +930,7 @@ void NoteArenaSlotFallback(u32 slot) noexcept {
     }
     ArenaSlotTable& tbl = GetArenaSlotTable();
     tbl.slot_meta[slot].packed_bounds.store(
-        ArenaSlotTable::PackBounds(true, 512u, 1024u, 384u), std::memory_order_release);
+        ArenaSlotTable::PackBounds(true, 512u, sizeof(Shader::AbiV2::ReadyGpuDrawRow), 384u), std::memory_order_release);
 }
 
 void ResetArenaSlotTrackingForTest() noexcept {

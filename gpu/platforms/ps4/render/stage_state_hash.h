@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Pure PS4 stage-state hashes shared withbine ShaderV2 module naming without including gpu/render.
+// Pure PS4 stage-state hashes for scanner and runtime V2 module keys.
 #pragma once
 
 #include "platform/ps4_core_api.h"
 #include "shader/v2/spirv/spirv.h"
 
 namespace BinePs4::StageHashUtil {
+
+[[nodiscard]] inline bool CanonicalStateWanted() {
+    static const bool enabled = !bb_env_off("BB_SHADER_PRECOMPILE_CANONICAL_STATE");
+    return enabled;
+}
 
 [[nodiscard]] inline u64 StageHash(u64 pgm_hash, u32 sw_stage, u64 stage_state = 0) noexcept {
     return HashCombine(HashCombine(pgm_hash, 0x5632000000000000ull | u64(sw_stage)), stage_state);
@@ -57,7 +62,9 @@ namespace BinePs4::StageHashUtil {
                                          (u64(sampler.force_degamma) << 33));
         }
     }
-    if (info.user_clip_plane_mask != 0) {
+    if (info.dynamic_user_clip_planes) {
+        hash = HashCombine(hash, 0x5543500000000000ull | info.user_clip_plane_mask);
+    } else if (info.user_clip_plane_mask != 0) {
         hash = HashCombine(hash, u64(info.user_clip_plane_mask));
         for (u32 plane = 0; plane < info.user_clip_planes.size(); ++plane) {
             if ((info.user_clip_plane_mask & (1u << plane)) == 0) {

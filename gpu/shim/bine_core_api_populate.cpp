@@ -971,11 +971,10 @@ int32_t RdySpirvCacheSave(const char* path, uint32_t ver, uint64_t thash, uint64
 uint64_t RdyStageStateHash(uint64_t base_stage_hash, uint64_t pgm_hash, uint32_t sw_stage,
                            uint32_t subgroup_size, uint32_t page_shift, int32_t allow_images,
                            int32_t verify, int32_t scene_mip_bias, int32_t multistage,
-                           int32_t flat_only, int32_t needs_buffer_offsets) {
+                           int32_t flat_only, int32_t stage_flags) {
     u64 state = base_stage_hash;
-    state ^= needs_buffer_offsets ? (1ull << 63) : 0ull;
-    const GcnV2::Spirv::FloatModes default_modes{};
-    state = HashCombine(state, Vulkan::ShaderV2::FloatModesHash(default_modes));
+    state ^= (stage_flags & 1) != 0 ? (1ull << 63) : 0ull;
+    state = HashCombine(state, u64(u32(stage_flags) >> 1));
     // Canonical stages have no formatted V# or constant-table format specialization (0, 0).
     state = HashCombine(state, 0ull);
     state = HashCombine(state, 0ull);

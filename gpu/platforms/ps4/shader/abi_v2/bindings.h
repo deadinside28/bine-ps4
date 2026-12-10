@@ -61,6 +61,8 @@ inline constexpr u32 ConstantTableBindingStride = 32;
 /// (BufferCache::GetBdaPageTableBuffer). Above every per-resource slot and below the constant
 /// tables: a compute module declares it only when a plan buffer is paged.
 inline constexpr u32 BdaPageTableBinding = 16000;
+inline constexpr u32 UserClipPlanesBinding = 16001;
+inline constexpr u32 SceneJitterBinding = 16002;
 static_assert(BdaPageTableBinding >= 512,
               "the page table must not alias the resource bindings");
 static_assert(BdaPageTableBinding < ConstantTableBindingBase,

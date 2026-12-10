@@ -77,6 +77,8 @@ inline constexpr u32 ReadyInlineCompactPassBdaOffset = 0;
 inline constexpr u32 ReadyInlineCompactDrawIdOffset = 8;
 inline constexpr u32 ReadyInlineCompactPushBytes = 12;
 
+using UserClipPlanes = std::array<std::array<u32, 4>, 6>;
+
 inline constexpr u32 ReadyPsExtIndexCount = 8u; ///< PS extended ordinals 8..15
 inline constexpr u32 ReadyPsExtIndexWords = ReadyPsExtIndexCount / 2u; ///< 4 u32 = 8 u16
 
@@ -95,9 +97,10 @@ struct alignas(64) ReadyGpuDrawRow {
     u32 motion_param = 0;
     std::array<u32, 3> pad_ps_ext_align{};
     /// BB_V2_READY_PS_EXT_INDICES: packed u16 fragment image/sampler indices for ordinals 8..15
-    /// (fits inside the existing 60-byte alignment tail; sizeof stays 1024).
+    /// (packed as two indices per word).
     std::array<u32, ReadyPsExtIndexWords> ps_image_index_ext{};
     std::array<u32, ReadyPsExtIndexWords> ps_sampler_index_ext{};
+    UserClipPlanes clip_planes{};
 };
 static_assert(offsetof(ReadyGpuDrawRow, vs_ud) == sizeof(ReadyFlatArgs));
 static_assert(offsetof(ReadyGpuDrawRow, ps_ud) == sizeof(ReadyFlatArgs) + 64);
@@ -107,7 +110,8 @@ static_assert(offsetof(ReadyGpuDrawRow, pull) == 704);
 static_assert(offsetof(ReadyGpuDrawRow, motion_param) == 960);
 static_assert(offsetof(ReadyGpuDrawRow, ps_image_index_ext) == 976);
 static_assert(offsetof(ReadyGpuDrawRow, ps_sampler_index_ext) == 992);
-static_assert(sizeof(ReadyGpuDrawRow) == 1024);
+static_assert(offsetof(ReadyGpuDrawRow, clip_planes) == 1008);
+static_assert(sizeof(ReadyGpuDrawRow) == 1152);
 static_assert((sizeof(ReadyGpuDrawRow) % 64) == 0);
 inline constexpr u32 ReadyFlatPullAttrRowOffsetSingle = offsetof(ReadyGpuDrawRow, pull);
 
@@ -128,6 +132,7 @@ struct alignas(64) ReadyGpuMultiDrawRow {
     std::array<u32, 3> pad_ps_ext_align{};
     std::array<u32, ReadyPsExtIndexWords> ps_image_index_ext{};
     std::array<u32, ReadyPsExtIndexWords> ps_sampler_index_ext{};
+    UserClipPlanes clip_planes{};
 };
 static_assert(offsetof(ReadyGpuMultiDrawRow, vs_ud) == sizeof(ReadyMultiStageFlatArgs));
 static_assert(offsetof(ReadyGpuMultiDrawRow, image_index) == sizeof(ReadyMultiStageFlatArgs) + 128);
@@ -135,7 +140,8 @@ static_assert(offsetof(ReadyGpuMultiDrawRow, pull) == 1856);
 static_assert(offsetof(ReadyGpuMultiDrawRow, motion_param) == 2112);
 static_assert(offsetof(ReadyGpuMultiDrawRow, ps_image_index_ext) == 2128);
 static_assert(offsetof(ReadyGpuMultiDrawRow, ps_sampler_index_ext) == 2144);
-static_assert(sizeof(ReadyGpuMultiDrawRow) == 2176);
+static_assert(offsetof(ReadyGpuMultiDrawRow, clip_planes) == 2160);
+static_assert(sizeof(ReadyGpuMultiDrawRow) == 2304);
 static_assert((sizeof(ReadyGpuMultiDrawRow) % 64) == 0);
 inline constexpr u32 ReadyFlatPullAttrRowOffsetMulti = offsetof(ReadyGpuMultiDrawRow, pull);
 
@@ -165,6 +171,11 @@ inline constexpr u32 ReadyFlatPullAttrRowOffsetMulti = offsetof(ReadyGpuMultiDra
     return multistage ? u32(offsetof(ReadyGpuMultiDrawRow, sampler_index))
                       : u32(offsetof(ReadyGpuDrawRow, sampler_index));
 }
+[[nodiscard]] constexpr u32 ReadyGpuRowClipPlanesOffset(bool multistage) noexcept {
+    return multistage ? u32(offsetof(ReadyGpuMultiDrawRow, clip_planes))
+                      : u32(offsetof(ReadyGpuDrawRow, clip_planes));
+}
+
 [[nodiscard]] constexpr u32 ReadyGpuRowMotionParamOffset(bool multistage) noexcept {
     return multistage ? u32(offsetof(ReadyGpuMultiDrawRow, motion_param))
                       : u32(offsetof(ReadyGpuDrawRow, motion_param));
@@ -344,6 +355,7 @@ static_assert(ReadyGpuPrepPullOffset % sizeof(u32) == 0);
 /// One draw's compute input, written to a host-visible ring. The row id is the index into the
 /// pass's row buffer; the plan id is the pipeline's immutable plan.
 inline constexpr u32 ReadyGpuPrepInputVerify = 1u << 0;
+inline constexpr u32 ReadyGpuPrepInputClipPlanes = 1u << 1;
 struct alignas(64) ReadyGpuPrepInput {
     u32 plan_id = 0;
     u32 flags = 0;
@@ -362,11 +374,13 @@ struct alignas(64) ReadyGpuPrepInput {
     /// BB_V2_READY_CE_RING: BDA of ReadyGpuPrepCeOverrides (0 when no CE root is redirected).
     u32 ce_override_bda_lo = 0;
     u32 ce_override_bda_hi = 0;
+    UserClipPlanes clip_planes{};
 };
 static_assert(offsetof(ReadyGpuPrepInput, motion_param) == 28);
 static_assert(offsetof(ReadyGpuPrepInput, ce_override_bda_lo) == 90 * sizeof(u32));
 static_assert(offsetof(ReadyGpuPrepInput, ce_override_bda_hi) == 91 * sizeof(u32));
-static_assert(sizeof(ReadyGpuPrepInput) == 384);
+static_assert(offsetof(ReadyGpuPrepInput, clip_planes) == 92 * sizeof(u32));
+static_assert(sizeof(ReadyGpuPrepInput) == 512);
 static_assert((sizeof(ReadyGpuPrepInput) % 64) == 0);
 
 /// BB_V2_READY_CE_RING: per-draw list of constant-only roots redirected to CE snapshot BDAs.

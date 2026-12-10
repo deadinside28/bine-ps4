@@ -59,6 +59,7 @@ struct CanonicalStageCompileResult {
     std::optional<GcnV2::Spirv::FragmentStageInfo> fragment_info;
     std::optional<GcnV2::Spirv::ComputeInfo> compute_info;
     GcnV2::Spirv::ReadyInfo ready_info{};
+    GcnV2::Spirv::FloatModes float_modes{};
     std::optional<GcnV2::Translation> translation;
 };
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "memory/chunk_epoch.h"
 #include "render/game_vk_recorder_internal.h"
+#include "render/clip_planes.h"
 #include "render/v2_direct_bindless_row.h"
 #ifndef _WIN32
 #include <sys/syscall.h>
@@ -2686,8 +2687,25 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     }
 
     const Pipeline* const pre_draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
+    const bool dynamic_clip_planes = HasDynamicClipPlanes(*effective);
+    if (dynamic_clip_planes && !stream.clear_state_seen) {
+        // A pipeline snapshot may predate an animation update in a different DCB. The
+        // coefficient registers have to come from this stream or the normal draw path.
+        const u32 mask = effective->clipper_control.user_clip_plane_enable;
+        for (u32 plane = 0; plane < Gcn::NUM_CLIP_PLANES; ++plane) {
+            if ((mask & (1u << plane)) == 0) {
+                continue;
+            }
+            const u32 base = 0xA16Fu + plane * 4u;
+            if (!(stream.known.Has(base) && stream.known.Has(base + 1) &&
+                  stream.known.Has(base + 2) && stream.known.Has(base + 3))) {
+                CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
+                return reject_fate(ZeroAbInlineReason::RecOther);
+            }
+        }
+    }
     bool reuse_direct_row = false;
-    if (!sess_multi_draw && fp_dec.same_ud && fp.has_last_direct_row && ctx.build.open &&
+    if (!dynamic_clip_planes && !sess_multi_draw && fp_dec.same_ud && fp.has_last_direct_row && ctx.build.open &&
         ctx.build.cmdbuf &&
         sess_direct_bindless && sess_host_prep && sess_host_prep_v2 && !pub->multistage &&
         !sess_verify && !ShaderV2::ReadyGpuFlatPrepVerify() && sess_pre_dispatch &&
@@ -3062,7 +3080,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         sess_motion_dyn && effective_motion_class == MotionClass::Dynamic &&
         pub->pipeline != nullptr;
     const bool direct_bindless_eligible =
-        direct_bindless_on && sess_host_prep && sess_host_prep_v2 && !pub->multistage &&
+        direct_bindless_on && !dynamic_clip_planes && sess_host_prep && sess_host_prep_v2 &&
+        !pub->multistage &&
         !verify_prep && !sess_verify && sess_pre_dispatch && host_eligible &&
         !need_dyn_motion_input && !draw_touches_ce;
     const bool want_skip_input =
@@ -3242,6 +3261,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     *effective, use_pulled_twin ? pub->twin_plan_id : pub->plan_id, row,
                     env.table_epoch, env.table_masks, env.page_shift, !sess_prep_no_zero, *input);
             }
+            FillPrepClipPlanes(*input, *effective);
             return true;
         };
         if (direct_bindless_on && !direct_bindless_emitted) [[unlikely]] {
@@ -3296,6 +3316,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                             u32(active_host_indices->ps_samplers_ext[i * 2]) |
                             (u32(active_host_indices->ps_samplers_ext[i * 2 + 1]) << 16);
                     }
+                }
+                if (dynamic_clip_planes) {
+                    dst.clip_planes = ReadClipPlanes(*effective);
+                } else if (verify_prep) {
+                    dst.clip_planes = {};
                 }
                 if (verify_prep) {
                     const u64 ref_bda = verify_base_bda + u64(verify_index) * row_bytes;

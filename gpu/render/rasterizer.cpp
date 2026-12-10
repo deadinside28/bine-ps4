@@ -144,6 +144,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     if (V2Table::Requested()) {
         (void)V2Table::Initialize(instance, buffer_cache, scheduler);
     }
+    v2_jitter_shader = std::make_unique<V2JitterShader>(instance);
     V2Ready::Initialize(instance, scheduler, runtime, buffer_cache);
     V2ReadyCeRing::Initialize(instance, scheduler, UseDrawPipe());
     GameVkDirect::RecorderInitialize(instance, scheduler, &BbLayer::GpuMemory::Get(), &buffer_cache);
@@ -172,9 +173,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         Finish();
     });
     scene_targets = std::make_unique<SceneTargets>(instance, scheduler, runtime, texture_cache);
-    // V2 jitter shader & object motion first: both fix replayable buffer addresses baked into
-    // cached/generated shader variants.
-    v2_jitter_shader = std::make_unique<V2JitterShader>(instance);
+    // Allocate the motion buffers before compiling any shader that accesses them.
     object_motion = std::make_unique<ObjectMotion>(instance, scheduler);
     pipeline_cache.Preload();
     camera_motion = std::make_unique<CameraMotion>(instance, scheduler, texture_cache, runtime);

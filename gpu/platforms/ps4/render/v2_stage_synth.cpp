@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "render/v2_stage_synth.h"
+#include "render/stage_state_hash.h"
 
 #include <algorithm>
 #include <bit>
@@ -427,6 +428,7 @@ GcnV2::Spirv::FragmentStageInfo SynthesizeCanonicalFragmentStageInfo(
     if (has_front_face) {
         out.front_face = true;
         out.en_front_face = true;
+        out.front_face_all_bits = BinePs4::StageHashUtil::CanonicalStateWanted();
     }
 
     out.num_inputs = interp_attrs == 0u ? 0u : std::min<u32>(32u, u32(std::bit_width(interp_attrs)));
@@ -448,7 +450,15 @@ GcnV2::Spirv::VertexStageInfo SynthesizeCanonicalVertexStageInfo(const GcnV2::Fr
     GcnV2::Spirv::VertexStageInfo out{};
     out.max_viewport_width = profile.max_viewport_width;
     out.max_viewport_height = profile.max_viewport_height;
-    out.exports = GcnV2::Spirv::DefaultVertexExportMap();
+    bool misc_export = !BinePs4::StageHashUtil::CanonicalStateWanted();
+    for (u32 id = 0; !misc_export && id < front.ir.MemCount(); ++id) {
+        const auto mem = front.ir.Mem(id);
+        misc_export = mem.kind == GcnV2::Ps4Abi::MemKind::Export &&
+                      mem.exp_target >= 13u && mem.exp_target <= 15u;
+    }
+    if (misc_export) {
+        out.exports = GcnV2::Spirv::DefaultVertexExportMap();
+    }
     out.clip_distance_emulation = profile.needs_clip_distance_emulation;
 
     const auto vgpr_uses = AnalyzeEntryVgprUses(front.ir);
@@ -609,6 +619,15 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
         }
     }
     options.user_data_mask = ud_mask;
+    if (stage != GcnV2::Spirv::Stage::Compute &&
+        BinePs4::StageHashUtil::CanonicalStateWanted()) {
+        // Canonical FP32 state: GCN FP_DENORM_MODE32=0 (flush in/out) and rounding to
+        // nearest. The host-supported signed-zero/Inf/NaN mode is independent of the
+        // register. Programs with other modes still select a separate runtime module.
+        res.float_modes.denorm_flush32 = profile.support_fp32_denorm_flush;
+        res.float_modes.signed_zero_inf_nan32 = profile.support_fp32_signed_zero_inf_nan_preserve;
+        options.float_modes = &res.float_modes;
+    }
 
     if (stage == GcnV2::Spirv::Stage::Fragment) {
         res.fragment_info = SynthesizeCanonicalFragmentStageInfo(front, profile);
@@ -616,6 +635,7 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
         options.bindless = false;
     } else if (GcnV2::Spirv::IsVertexClass(stage)) {
         res.vertex_info = SynthesizeCanonicalVertexStageInfo(front, profile, false);
+        res.vertex_info->scene_jitter = res.ready_info.dynamic_scene_jitter;
         options.vertex = &*res.vertex_info;
         options.exports = &res.vertex_info->exports;
     } else if (stage == GcnV2::Spirv::Stage::Compute) {

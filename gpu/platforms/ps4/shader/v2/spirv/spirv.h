@@ -339,6 +339,7 @@ struct ReadyInfo {
     bool nested_srt = false;
     /// BB_V2_READY_DYNAMIC_BDA: allow untraced read-only Constant/Buffer loads via BDA page table.
     bool dynamic_bda = false;
+    bool dynamic_scene_jitter = false;
     /// True while the module's reads return real guest data (cost 0 or the hash-only 3).
     [[nodiscard]] bool ReadsRealData() const { return cost == 0 || cost == 3; }
     /// BB_PASS_PARAMS_BDA: true when this ReadyInfo emits the 12-byte inline push block + 64B BDA pass params.
@@ -1081,7 +1082,7 @@ struct VertexStageInfo {
     u64 scene_jitter_address = 0;
     /// PA_CL_CLIP_CNTL.UCP_ENA: the user clip planes the draw enables (bits 0..5). The module
     /// writes dot(position, plane) into gl_ClipDistance[p], as the old frontend's
-    /// LowerUserClipPlanes does (the plane's four raw float dwords are module content).
+    /// LowerUserClipPlanes does. The rollback path stores literal coefficients here.
     u8 user_clip_plane_mask = 0;
     /// The vertex stage writes clip distances as a varying at Location 0 instead of the built-in
     /// (the old backend's needs_clip_distance_emulation): every other output moves one location
@@ -1089,6 +1090,7 @@ struct VertexStageInfo {
     /// stage discards by its zero-initialised components). Module content.
     bool clip_distance_emulation = false;
     std::array<std::array<u32, 4>, 6> user_clip_planes{};
+    bool dynamic_user_clip_planes = false;
     /// See FragmentStageInfo::images.
     std::vector<ImageSpecialization> images;
     /// See FragmentStageInfo::samplers.

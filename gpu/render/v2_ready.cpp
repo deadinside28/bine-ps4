@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport translator v2: GPU-side "ready" draw state manager (BB_V2_READY).
 #include "render/v2_ready.h"
+#include "render/v2_jitter_shader.h"
 #include "render/v2_ready_gpu_prep.h"
 #include "render/v2_ready_ce.h"
 
@@ -727,7 +728,7 @@ bool InsertSamplerLocked(State& s, const std::array<u32, 4>& ssharp, u32 spec_ke
 vk::DescriptorPool CreateReadyPoolLocked(State& s, vk::Device device) {
     const vk::DescriptorPoolSize pool_size{
         .type = vk::DescriptorType::eStorageBuffer,
-        .descriptorCount = 64u * 4u,
+        .descriptorCount = 64u * (Shader::AbiV2::ReadySceneJitterBinding + 1),
     };
     auto [res, pool] = device.createDescriptorPoolUnique({
         .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
@@ -769,12 +770,13 @@ vk::DescriptorSet AllocateReadySetLocked(State& s, vk::Device device, vk::Descri
     return sets[0];
 }
 
-void UpdateSet4Bindings(vk::Device device, vk::DescriptorSet dst_set,
+void UpdateSetBindings(vk::Device device, vk::DescriptorSet dst_set,
                         const VideoCore::Buffer* pt_buf, const VideoCore::Buffer* img_buf,
                         const VideoCore::Buffer* smp_buf, const VideoCore::Buffer* ctrl_buf,
                         u64 img_bytes, u64 smp_bytes,
                         const VideoCore::Buffer* gpu_prep_ctrl = nullptr) {
-    const std::array<vk::DescriptorBufferInfo, 5> buf_infos{{
+    const vk::Buffer jitter = V2JitterShader::Buffer();
+    const std::array<vk::DescriptorBufferInfo, 6> buf_infos{{
         {.buffer = pt_buf->Handle(), .offset = 0, .range = pt_buf->SizeBytes() / 2},
         {.buffer = img_buf->Handle(), .offset = 0, .range = img_bytes},
         {.buffer = smp_buf->Handle(), .offset = 0, .range = smp_bytes},
@@ -782,9 +784,10 @@ void UpdateSet4Bindings(vk::Device device, vk::DescriptorSet dst_set,
         {.buffer = gpu_prep_ctrl != nullptr ? gpu_prep_ctrl->Handle() : ctrl_buf->Handle(),
          .offset = 0,
          .range = sizeof(ReadyGpuPrepControl)},
+        {.buffer = jitter ? jitter : ctrl_buf->Handle(), .offset = 0, .range = 2 * sizeof(float)},
     }};
-    std::array<vk::WriteDescriptorSet, 5> writes{};
-    for (u32 i = 0; i < 5; ++i) {
+    std::array<vk::WriteDescriptorSet, buf_infos.size()> writes{};
+    for (u32 i = 0; i < writes.size(); ++i) {
         writes[i] = vk::WriteDescriptorSet{
             .dstSet = dst_set,
             .dstBinding = i,
@@ -1035,7 +1038,7 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
              : (vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment)) |
         (ShaderV2::ReadyGpuFlatPrepWanted() ? vk::ShaderStageFlagBits::eCompute
                                              : vk::ShaderStageFlags{});
-    const std::array<vk::DescriptorSetLayoutBinding, 5> bindings{{
+    const std::array<vk::DescriptorSetLayoutBinding, 6> bindings{{
         {.binding = ReadyPageTableBinding,
          .descriptorType = vk::DescriptorType::eStorageBuffer,
          .descriptorCount = 1,
@@ -1059,6 +1062,10 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
          .descriptorType = vk::DescriptorType::eStorageBuffer,
          .descriptorCount = 1,
          .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        {.binding = ReadySceneJitterBinding,
+         .descriptorType = vk::DescriptorType::eStorageBuffer,
+         .descriptorCount = 1,
+         .stageFlags = vk::ShaderStageFlagBits::eVertex},
     }};
     {
         vk::DescriptorSetLayoutCreateInfo dsl_ci{};
@@ -1111,7 +1118,7 @@ void Initialize(const Instance& instance, Scheduler& scheduler, Runtime& runtime
         return;
     }
 
-    UpdateSet4Bindings(device, created->set, pt_buf, created->image_table_buffer.get(),
+    UpdateSetBindings(device, created->set, pt_buf, created->image_table_buffer.get(),
                        created->sampler_table_buffer.get(), created->control_buffer.get(),
                        image_bytes, sampler_bytes);
 
@@ -1971,7 +1978,7 @@ bool FlushDirtyTables(bool inside_pass) {
             GameVkDirect::NotePrepTransferDirty();
         }
         VideoCore::Buffer* pt_buf = s.buffer_cache->GetBdaPageTableBuffer();
-        UpdateSet4Bindings(device, s.set, pt_buf, s.image_table_buffer.get(),
+        UpdateSetBindings(device, s.set, pt_buf, s.image_table_buffer.get(),
                            s.sampler_table_buffer.get(), s.control_buffer.get(), image_bytes,
                            sampler_bytes, s.gpu_prep_control);
         s.image_table_needs_realloc = false;

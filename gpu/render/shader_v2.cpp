@@ -1603,6 +1603,19 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
     // descriptor per Plan resource at its stage's binding range, plus the stage's own index
     // into PushData::buf_offsets for a buffer bound below its base address. The vertex range
     // sits above the old backend's, so a mixed pair's old stage cannot alias it.
+    if (ready == nullptr && vertex_info != nullptr && vertex_info->dynamic_user_clip_planes) {
+        result.descriptors.push_back({
+            .binding = Shader::AbiV2::UserClipPlanesBinding,
+            .kind = DescriptorKind::UserClipPlanes,
+        });
+    }
+    if (ready == nullptr && vertex_info != nullptr && vertex_info->scene_jitter &&
+        vertex_info->scene_jitter_address == 0) {
+        result.descriptors.push_back({
+            .binding = Shader::AbiV2::SceneJitterBinding,
+            .kind = DescriptorKind::SceneJitter,
+        });
+    }
     u32 buffer_ordinal = 0;
     // The module bindless arrays count every plan Image (a storage image keeps its entry) and then
     // every plan Sampler: the same dense ordinal GcnV2::Spirv::OrdinalOf gives a slot, carried so

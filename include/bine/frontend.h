@@ -996,12 +996,14 @@ typedef int32_t (*BineSpirvCacheSaveFn)(const char *path, uint32_t v2_module_ver
                                                                uint64_t *out_words),
                                          void *ctx);
 
+/* stage_flags: bit 0 is needs_buffer_offsets, bits 1..11 are the canonical
+ * SPIR-V float-mode flags in the GPLS cache order. Legacy callers pass 0 or 1. */
 typedef uint64_t (*BineReadyStageStateHashFn)(uint64_t base_stage_hash, uint64_t pgm_hash,
                                              uint32_t sw_stage, uint32_t subgroup_size,
                                              uint32_t page_shift, int32_t allow_images,
                                              int32_t verify, int32_t scene_mip_bias,
                                              int32_t multistage, int32_t flat_only,
-                                             int32_t needs_buffer_offsets);
+                                             int32_t stage_flags);
 typedef const uint32_t *(*BineSpirvLookupFn)(void *ctx, uint8_t stage, uint64_t pgm_hash,
                                              uint64_t stage_state_hash, uint32_t subgroup_size,
                                              uint64_t *out_word_count);

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/v2_ready_gpu_prep.h"
+#include "render/clip_planes.h"
 #include "render/v2_direct_bindless_row.h"
 
 #include <algorithm>
@@ -100,7 +101,7 @@ constexpr u32 HostRowsSingle = GpuPrepHostSingleCapacity;
 constexpr u32 HostRowsMulti = GpuPrepHostMultiCapacity;
 static_assert(u64(DeviceRowsSingle) * ReadyGpuRowBytes(false, true) +
                   u64(DeviceRowsMulti) * ReadyGpuRowBytes(true, true) <=
-              (64ull << 20));
+              (69ull << 20));
 
 /// One front-to-back ring: a slot is only reused when the submission that read it finished. The
 /// wait is per slot and never flushes: a host row may be reserved inside an open render pass,
@@ -584,7 +585,8 @@ const VideoCore::Buffer* GpuPrepControlBuffer() noexcept {
 bool GpuPrepPrepare(Rasterizer& rasterizer, const Pipeline& pipeline,
              std::span<const u32> vs_ud, std::span<const u32> ps_ud,
              const std::array<std::array<u32, 16>, 3>& aux_ud, u32 table_epoch,
-             u32 table_masks, u32 page_shift, bool verify, GpuPrepDraw& out) {
+             u32 table_masks, u32 page_shift, bool verify, GpuPrepDraw& out,
+             const Gcn::Regs* draw_regs) {
     out = {};
     if (!GpuPrepAvailable() || !SafeForGpu()) {
         return false;
@@ -612,7 +614,9 @@ bool GpuPrepPrepare(Rasterizer& rasterizer, const Pipeline& pipeline,
     input.plan_id = plan_id;
     // Verify is raised by GpuPrepDispatch once the CPU reference row exists and its fingerprint
     // matches the dispatch's: the shader must never compare against a row that was not built.
-    input.flags = 0u;
+    if (draw_regs != nullptr) {
+        FillPrepClipPlanes(input, *draw_regs);
+    }
     input.table_epoch = table_epoch;
     input.table_masks = table_masks;
     input.page_shift = page_shift;

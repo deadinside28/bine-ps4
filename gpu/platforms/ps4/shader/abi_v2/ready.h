@@ -26,6 +26,7 @@ inline constexpr u32 ReadyControlBinding = 3;      ///< read-write u32[] (ReadyC
 /// BB_V2_GPU_FLAT_PREP: the compute prep's verify counters (ReadyGpuPrepControl); graphics
 /// modules do not declare it.
 inline constexpr u32 ReadyGpuPrepControlBinding = 4;
+inline constexpr u32 ReadySceneJitterBinding = 5;
 
 /// Growable open-addressed 8-way associative GPU hash tables (2x growth, no eviction).
 inline constexpr u32 ReadyImageSets = 2048;

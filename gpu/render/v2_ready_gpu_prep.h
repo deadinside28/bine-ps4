@@ -21,6 +21,10 @@ class Buffer;
 class BufferCache;
 }
 
+namespace Gcn {
+union Regs;
+}
+
 namespace Vulkan {
 
 class Instance;
@@ -107,7 +111,8 @@ void GpuPrepCoalesceComputeSlotChunks(
 [[nodiscard]] bool GpuPrepPrepare(Rasterizer& rasterizer, const Pipeline& pipeline,
                            std::span<const u32> vs_ud, std::span<const u32> ps_ud,
                            const std::array<std::array<u32, 16>, 3>& aux_ud, u32 table_epoch,
-                           u32 table_masks, u32 page_shift, bool verify, GpuPrepDraw& out);
+                           u32 table_masks, u32 page_shift, bool verify, GpuPrepDraw& out,
+                                  const Gcn::Regs* draw_regs = nullptr);
 
 /// Record phase, before the pass opens: reserves a device-local row, publishes the input and
 /// records the compute dispatch with its barriers. False when the row could not be reserved.

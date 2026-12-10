@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (661)
+## Tuning (664)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -544,6 +544,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SHADER_MERGE_LOAD_MS` | =N (default 64, 0: no per-frame merging): milliseconds a loading frame (draws/frame < 600) spends merging imported shader recipes |
 | `BB_SHADER_MERGE_MS` | =N (default 2, 0: no per-frame merging): milliseconds a frame in a level spends merging imported shader recipes |
 | `BB_SHADER_PRECOMPILE_ASYNC_LIBS` | =0/1 (default 1): on a warm gpl_spirv_cache.bin start with BB_SHADER_PRECOMPILE_LIBS=0, warm remaining uncompiled GPL stage libraries in a low-priority background thread (nice +10); =0 skips background warming |
+| `BB_SHADER_PRECOMPILE_CANONICAL_STATE` | =0/1 (default 1): synthesize scanner graphics modules with the profile-supported canonical FP32 modes and inferred position exports and FrontFacing, and key them with their actual Ready layout. Set 0 for the previous scanner defaults |
 | `BB_SHADOWS` | =1: shadow copies of written buffers on discrete GPUs |
 | `BB_SHADOW_FAST_NON_UD` | =0 (default 1): fast-path IndexBase and unchanged SetContextReg/SetUconfigReg/SetConfigReg writes in ApplyToShadow1Pass without per-packet env queries, program address loads, or kRegDirtyInfoTable lookups; =0 uses generic path |
 | `BB_SHADOW_SH_UD_FAST` | =0 (default 1): fast-path PS/VS user_data SetShReg writes (0x2C0C..0x2C1B, 0x2C4C..0x2C5B) in ApplyToShadow1Pass without per-packet env queries, program address checks, or kRegDirtyInfoTable lookups; =0 restores generic register loop |
@@ -600,8 +601,10 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_CFG_STRUCT_OPT` | =0 (default 1): disable general loop-guard continuation recovery in BuildStructured and self-identity Phi store elision in state-machine fallback |
 | `BB_V2_COND_WAVE_SYNC` | =0 (default 1): always emit SplitComputeWave LDS phase counters, entry workgroup barrier, and full wave64_scratch reservation on subgroup32 compute dispatches even when the program performs no cross-half lane exchange or dynamic ballot |
 | `BB_V2_DEFER_LANE_SELECT` | =0 (default 1 for every game; a game profile may turn it off): in a divergent block with no EXEC write and no cross-lane read, one lane select per written VGPR at the block end instead of one per write |
-| `BB_V2_DIRECT_BINDLESS_FAST` | =0/1 (default 0, opt-in): write resolved ReadyGpuDrawRow active prefixes directly into mapped ready_row[slot] from DirectBindlessTemplateCache or host BuildFlatRowImpl, bypassing 384-byte PrepInput, WitnessMix, compute SlotChunk pre-dispatch, and NoteDrawChunkTicksImpl in the translation layer; =0 restores the standard V2Ready prep path |
+| `BB_V2_DIRECT_BINDLESS_FAST` | =0/1 (default 0, opt-in): write resolved ReadyGpuDrawRow active prefixes directly into mapped ready_row[slot] from DirectBindlessTemplateCache or host BuildFlatRowImpl, bypassing the PrepInput, WitnessMix, compute SlotChunk pre-dispatch, and NoteDrawChunkTicksImpl in the translation layer; =0 restores the standard V2Ready prep path |
 | `BB_V2_DIRECT_BINDLESS_LAZY_BARRIER` | =0/1 (default 1): rely on V2DirectBindless::FlushBatchHostWriteBarrier instead of setting span.has_indirect_barrier on every DirectBindless span, preserving open render passes and skipping redundant barriers when host rows are cached; =0 sets has_indirect_barrier |
+| `BB_V2_DYNAMIC_SCENE_JITTER` | =0/1 (default 1): bind the scene jitter buffer as a descriptor so cached vertex shaders contain no session-specific address. Set 0 to bake the address |
+| `BB_V2_DYNAMIC_USER_CLIP_PLANES` | =0/1 (default 1): load the six PS4 user clip-plane equations from draw data. The vertex module key retains the enable mask. Set 0 to bake coefficients into the module |
 | `BB_V2_EXPORT_F16_DIRECT` | =1 (default 0): a compressed EXP whose data is a V_CVT_PKRTZ_F16_F32 pair exports the pair's two float sources directly when the attachment's SPI_SHADER_COL_FORMAT is ABGR_FP16 (R16G16B16A16Sfloat and the like), instead of packing to f16 and immediately unpacking back to f32. The SPIR-V keeps the unpack arm behind the format specialization constant, so UNORM16/SNORM16 exports keep the old decode; with ABGR_FP16 the driver folds the dead arm away. The guest pack's round-to-zero is not reproduced for a float attachment (the attachment stores the source floats), which is what the v1 frontend emitted |
 | `BB_V2_EXTENDED_IMAGES` | =0: keep 1D/1DArray/3D/Cube and integer images on the old shader backend |
 | `BB_V2_FAST_SPLIT_BALLOT` | =0 (default 1): revert SplitComputeWave dynamic WaveBallot from the 1-rendezvous 3-slot LDS ring back to the 3-rendezvous atomic-exchange path |
