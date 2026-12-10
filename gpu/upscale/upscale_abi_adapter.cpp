@@ -1077,6 +1077,21 @@ vk::Image CameraMotion::ObjectMotionImage(u32 width, u32 height) const noexcept 
     return object_motion ? object_motion->Image(width, height) : vk::Image{};
 }
 
+bool CameraMotion::PrepareObjectMotion(u32 width, u32 height, vk::Image& out_image,
+                                       vk::ImageView& out_view) const noexcept {
+    out_image = vk::Image{};
+    out_view = vk::ImageView{};
+    if (!object_motion || !object_motion->Enabled()) return false;
+    bool valid = false;
+    const vk::ImageView view = object_motion->PrepareRead(width, height, valid);
+    if (!valid || !view) return false;
+    const vk::Image image = object_motion->Image(width, height);
+    if (!image) return false;
+    out_image = image;
+    out_view = view;
+    return true;
+}
+
 float CameraMotion::VerticalFov() const noexcept {
     if (!current.valid || std::abs(current.proj[1]) < 1e-4f) return 1.0f;
     return 2.0f * std::atan(1.0f / std::abs(current.proj[1]));
@@ -1547,7 +1562,8 @@ void ObjectMotion::OnFrameStart() {
     ++frame;
     index_ranges.Trim(frame);
     if (!backend_) return;
-    const bool active = BbSettings::Get().upscaler != BbSettings::UpscalerOff &&
+    const bool active = BbSettings::Get().object_motion &&
+                        BbSettings::Get().upscaler != BbSettings::UpscalerOff &&
                         !BbSettings::IsSpatial(BbSettings::Get().upscaler);
     static const bool stats = bb_env("BB_FRAME_STATS") != nullptr;
     Api()->object_motion_on_frame_start(backend_, active ? 1 : 0, stats ? 1 : 0);
@@ -1586,7 +1602,17 @@ BineSceneNativeImageDesc PackNativeImage(const VideoCore::Image& img) noexcept {
     d.aspect_mask = static_cast<uint32_t>(img.aspect_mask);
     if (img.aspect_mask & vk::ImageAspectFlagBits::eDepth) d.flags |= BINE_SCENE_IMAGE_IS_DEPTH;
     if (img.info.props.is_block) d.flags |= BINE_SCENE_IMAGE_IS_BLOCK;
+    if (img.scene_proxy) d.flags |= BINE_SCENE_IMAGE_HAS_PROXY;
     return d;
+}
+
+void MarkSceneProxy(VideoCore::Image& img) {
+    static const bool proxy_epoch_fix = !bb_env_off("BB_SCENE_PROXY_EPOCH_FIX");
+    const bool was_proxy = img.scene_proxy;
+    img.scene_proxy = true;
+    if (!proxy_epoch_fix || !was_proxy) {
+        VideoCore::BumpImageStateEpoch();
+    }
 }
 
 BineSceneViewDesc PackSceneView(const VideoCore::ImageViewInfo& info) noexcept {
@@ -1732,6 +1758,7 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
         copying = false;
         Api()->scene_targets_attachment(backend_, &nd, ps.width, ps.height, &vd, &needs_fill, &out);
     }
+    if (out.image) MarkSceneProxy(native_img);
     return {vk::Image{reinterpret_cast<VkImage>(out.image)},
             vk::ImageView{reinterpret_cast<VkImageView>(out.view)},
             static_cast<vk::ImageLayout>(out.layout), vk::ImageUsageFlags{out.usage}};
@@ -1772,13 +1799,14 @@ SceneTargets::Target SceneTargets::Read(VideoCore::ImageId id, const VideoCore::
                                   static_cast<uint64_t>(dst_stages),
                                   static_cast<uint64_t>(dst_access), &needs_fill, &out);
     }
+    if (out.image) MarkSceneProxy(native_img);
     return {vk::Image{reinterpret_cast<VkImage>(out.image)},
             vk::ImageView{reinterpret_cast<VkImageView>(out.view)},
             static_cast<vk::ImageLayout>(out.layout), vk::ImageUsageFlags{out.usage}};
 }
 
 void SceneTargets::BeginClear(VideoCore::Image& image, const VideoCore::SubresourceRange& range) {
-    if (backend_) {
+    if (backend_ && image.scene_proxy) {
         Api()->scene_targets_begin_clear(backend_, image.image_uid, range.base.level,
                                          range.extent.levels);
     }
@@ -1786,7 +1814,7 @@ void SceneTargets::BeginClear(VideoCore::Image& image, const VideoCore::Subresou
 
 void SceneTargets::EndClear(VideoCore::Image& image, const VideoCore::SubresourceRange& range,
                             const vk::ClearColorValue& color) {
-    if (backend_ && Reduced() && Eligible(image)) {
+    if (backend_ && image.scene_proxy && Reduced() && Eligible(image)) {
         Api()->scene_targets_end_clear(backend_, image.image_uid, range.base.level,
                                        range.extent.levels, color.float32.data());
     }
@@ -1794,7 +1822,7 @@ void SceneTargets::EndClear(VideoCore::Image& image, const VideoCore::Subresourc
 
 void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access,
                                 std::source_location caller) {
-    if (copying || !backend_ || !Tracks(image.image_uid)) return;
+    if (copying || !backend_ || !image.scene_proxy || !Tracks(image.image_uid)) return;
     static const std::string no_resolve = [] {
         const char* env = bb_env("BB_SCENE_NO_RESOLVE");
         return env ? "," + std::string{env} + "," : std::string{};
@@ -1886,8 +1914,12 @@ bool SceneTargets::CopyProxy(VideoCore::ImageId src_id, VideoCore::ImageId dst_i
     const auto sd = PackNativeImage(*src);
     const auto dd = PackNativeImage(*dst);
     const auto ps = ProxySize(*dst, 0);
-    return Api()->scene_targets_copy_proxy(backend_, &sd, &dd, ps.width, ps.height,
-                                           debug ? 1 : 0) != 0;
+    if (!Api()->scene_targets_copy_proxy(backend_, &sd, &dd, ps.width, ps.height,
+                                         debug ? 1 : 0)) {
+        return false;
+    }
+    MarkSceneProxy(*dst);
+    return true;
 }
 
 void SceneTargets::ResolveAll() {
@@ -2669,10 +2701,13 @@ void TemporalUpscaler::Run() {
     hd.input_depth = MakeImgDesc(in_d, in_dv, depth.info.pixel_format,
                                  vk::ImageAspectFlagBits::eDepth, depth.usage_flags,
                                  vk::ImageLayout::eGeneral, w, h);
+    vk::Image obj_motion_img{};
+    vk::ImageView obj_motion_view{};
+    camera_motion.PrepareObjectMotion(w, h, obj_motion_img, obj_motion_view);
     hd.object_motion_image =
-        reinterpret_cast<BineGpuVkImage>(static_cast<VkImage>(camera_motion.ObjectMotionImage(w, h)));
+        reinterpret_cast<BineGpuVkImage>(static_cast<VkImage>(obj_motion_img));
     hd.object_motion_view =
-        reinterpret_cast<BineGpuVkImageView>(static_cast<VkImageView>(camera_motion.ObjectMotionView()));
+        reinterpret_cast<BineGpuVkImageView>(static_cast<VkImageView>(obj_motion_view));
     hd.render_width = w;
     hd.render_height = h;
     hd.output_width = ow;
@@ -2750,10 +2785,13 @@ void TemporalUpscaler::RunScaled() {
     sd.scene_depth_for_ui = MakeImgDesc(depth.GetImage(), {}, depth.info.pixel_format,
                                         vk::ImageAspectFlagBits::eDepth, depth.usage_flags,
                                         vk::ImageLayout::eTransferSrcOptimal, iw, ih);
+    vk::Image obj_motion_img{};
+    vk::ImageView obj_motion_view{};
+    camera_motion.PrepareObjectMotion(w, h, obj_motion_img, obj_motion_view);
     sd.object_motion_image =
-        reinterpret_cast<BineGpuVkImage>(static_cast<VkImage>(camera_motion.ObjectMotionImage(w, h)));
+        reinterpret_cast<BineGpuVkImage>(static_cast<VkImage>(obj_motion_img));
     sd.object_motion_view =
-        reinterpret_cast<BineGpuVkImageView>(static_cast<VkImageView>(camera_motion.ObjectMotionView()));
+        reinterpret_cast<BineGpuVkImageView>(static_cast<VkImageView>(obj_motion_view));
     sd.scene_width = w;
     sd.scene_height = h;
     sd.source_width = source_width;
