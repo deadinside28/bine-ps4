@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Format features of block-compressed formats on this driver (blit source, storage, ...).
 #include <stdio.h>
 #include <vulkan/vulkan.h>

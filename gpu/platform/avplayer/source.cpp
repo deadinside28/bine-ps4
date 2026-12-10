@@ -576,8 +576,9 @@ bool Source::ToFrame(Track& track, bool is_video, const AVFrame& decoded) {
         FramePtr converted;
         if (decoded.format != AV_SAMPLE_FMT_S16) {
             if (!swr) {
-                swr_alloc_set_opts2(&swr, &decoded.ch_layout, AV_SAMPLE_FMT_S16,
-                                    decoded.sample_rate, &decoded.ch_layout,
+                auto* ch_layout = const_cast<AVChannelLayout*>(&decoded.ch_layout);
+                swr_alloc_set_opts2(&swr, ch_layout, AV_SAMPLE_FMT_S16,
+                                    decoded.sample_rate, ch_layout,
                                     AVSampleFormat(decoded.format), decoded.sample_rate, 0,
                                     nullptr);
                 swr_init(swr);

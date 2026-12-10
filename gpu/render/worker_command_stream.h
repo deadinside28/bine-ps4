@@ -274,7 +274,7 @@ private:
                : vk::ImageLayout::eGeneral;
 }
 
-[[nodiscard]] constexpr vk::ImageMemoryBarrier2 MakePresentFrameReadBarrier(
+[[nodiscard]] inline vk::ImageMemoryBarrier2 MakePresentFrameReadBarrier(
     vk::Image image, const vk::ImageSubresourceRange& range, bool preserve_dcc_enabled,
     bool dump_or_uav_active) noexcept {
     vk::ImageMemoryBarrier2 b{};

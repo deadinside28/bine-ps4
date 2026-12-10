@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host memory import of 320 MiB resident pages while the GPU is busy (long copies in flight):
 // does the import wait for the GPU's queued work (WDDM paging), as the game's frames suggest?
 #define WIN32_LEAN_AND_MEAN

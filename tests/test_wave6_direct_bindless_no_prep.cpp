@@ -270,6 +270,8 @@ void BuildReferenceRowFull(const Vulkan::Pipeline& pipe,
     dst->image_index = img_idx;
     dst->sampler_index = smp_idx;
     dst->motion_param = 0u;
+    dst->ps_image_index_ext.fill(0xFFFFFFFFu);
+    dst->ps_sampler_index_ext.fill(0xFFFFFFFFu);
 }
 
 #else
@@ -429,6 +431,8 @@ void BuildReferenceRowStandalone(const StandalonePipelineSpec& spec,
     dst->image_index = img_idx;
     dst->sampler_index = smp_idx;
     dst->motion_param = 0u;
+    dst->ps_image_index_ext.fill(0xFFFFFFFFu);
+    dst->ps_sampler_index_ext.fill(0xFFFFFFFFu);
 }
 
 #endif // !BINE_DIRECT_BINDLESS_STANDALONE_TEST

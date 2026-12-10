@@ -4,7 +4,12 @@
 // (with standalone-test fallback when `libbine_core.so` is not linked).
 #include "memory/chunk_epoch.h"
 
+#ifndef _WIN32
+#include <pthread.h>
 #include <sys/mman.h>
+#endif
+#include <array>
+#include <new>
 
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +43,89 @@ namespace {
 }
 #else
 std::atomic<u32> g_standalone_trap_active{0};
+std::atomic<u32> g_standalone_trap_epoch{0};
+
+struct StandaloneUntrappedFilter {
+    static constexpr std::size_t kSlots = 32u;
+    struct Slot {
+        u32 chunk{0xFFFFFFFFu};
+        u32 expected_val{0u};
+        u64 obs_epoch{0ull};
+        bool untrapped{false};
+    };
+    std::array<Slot, kSlots> slots{};
+};
+
+#ifndef _WIN32
+pthread_key_t g_standalone_filter_key{};
+pthread_once_t g_standalone_filter_once = PTHREAD_ONCE_INIT;
+
+void DestroyStandaloneFilter(void* raw) {
+    delete static_cast<StandaloneUntrappedFilter*>(raw);
+}
+
+void InitStandaloneFilterKey() {
+    pthread_key_create(&g_standalone_filter_key, &DestroyStandaloneFilter);
+}
+
+StandaloneUntrappedFilter* GetStandaloneFilter() noexcept {
+    pthread_once(&g_standalone_filter_once, &InitStandaloneFilterKey);
+    auto* flt = static_cast<StandaloneUntrappedFilter*>(pthread_getspecific(g_standalone_filter_key));
+    if (flt == nullptr) {
+        flt = new (std::nothrow) StandaloneUntrappedFilter{};
+        if (flt != nullptr) {
+            pthread_setspecific(g_standalone_filter_key, flt);
+        }
+    }
+    return flt;
+}
+#else
+StandaloneUntrappedFilter* GetStandaloneFilter() noexcept {
+    return nullptr;
+}
+#endif
+
+void BumpStandaloneFromUntrappedRuntime(VAddr address, u64 size) noexcept {
+    auto* const slots = table;
+    if (!slots || size == 0 || address >= Limit) {
+        return;
+    }
+    if (!GateEnabled() || GetMode() == Mode::Shadow ||
+        g_standalone_trap_active.load(std::memory_order_acquire) != 0u) {
+        Bump(address, size);
+        return;
+    }
+    StandaloneUntrappedFilter* flt = GetStandaloneFilter();
+    if (flt == nullptr) {
+        Bump(address, size);
+        return;
+    }
+    const bool cache_untrapped = UntrappedCacheEnabled();
+    const u32 trap_ep = g_standalone_trap_epoch.load(std::memory_order_acquire);
+    const u64 submit_stamp = BbStats::guest_submit_stamp.load(std::memory_order_relaxed);
+    const u64 cpu_ep = LoadCpuChangeEpoch(std::memory_order_relaxed);
+    const u64 obs_epoch = (submit_stamp * 0x9E3779B97F4A7C15ull) ^
+                          (cpu_ep * 0xBF58476D1CE4E5B9ull) ^
+                          static_cast<u64>(trap_ep) ^ 1ull;
+    const u64 last = (size > Limit - address ? Limit - 1 : address + size - 1) >> Shift;
+    const std::size_t slot_mask = cache_untrapped ? (StandaloneUntrappedFilter::kSlots - 1u) : 7u;
+    for (u64 chunk = address >> Shift; chunk <= last; ++chunk) {
+        auto& s = flt->slots[static_cast<std::size_t>(chunk & slot_mask)];
+        if (s.chunk == static_cast<u32>(chunk) && s.obs_epoch == obs_epoch &&
+            slots[chunk].load(std::memory_order_relaxed) == s.expected_val) {
+            if (cache_untrapped) {
+                if (s.untrapped) {
+                    continue;
+                }
+            } else if (!Trapped(chunk << Shift, u64{1} << Shift)) {
+                continue;
+            }
+        }
+        const u32 next_val = slots[chunk].fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        const bool is_untrapped = cache_untrapped ? (!Trapped(chunk << Shift, u64{1} << Shift)) : false;
+        s = {static_cast<u32>(chunk), next_val, obs_epoch, is_untrapped};
+    }
+}
 #endif
 
 } // namespace
@@ -60,7 +148,10 @@ void BeginTrapChange() noexcept {
         api->chunk_epoch_begin_trap_change();
     }
 #else
-    g_standalone_trap_active.fetch_add(1u, std::memory_order_acq_rel);
+    if (GateEnabled()) {
+        g_standalone_trap_active.fetch_add(1u, std::memory_order_acq_rel);
+        g_standalone_trap_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    }
 #endif
 }
 
@@ -70,7 +161,9 @@ void EndTrapChange() noexcept {
         api->chunk_epoch_end_trap_change();
     }
 #else
-    g_standalone_trap_active.fetch_sub(1u, std::memory_order_acq_rel);
+    if (GateEnabled()) {
+        g_standalone_trap_active.fetch_sub(1u, std::memory_order_acq_rel);
+    }
 #endif
 }
 
@@ -141,7 +234,11 @@ void Init() {
     }
     table = static_cast<std::atomic<u32>*>(memory);
     BineHost::SetChunkBumpHook([](std::uint64_t address, std::uint64_t size) {
+#ifdef BINE_PS4_CHUNK_EPOCH_STANDALONE
+        BumpStandaloneFromUntrappedRuntime(std::uintptr_t(address), size);
+#else
         Bump(std::uintptr_t(address), size);
+#endif
     });
     if (GetMode() == Mode::Shadow) {
         std::atexit([] { PrintShadow("exit"); });

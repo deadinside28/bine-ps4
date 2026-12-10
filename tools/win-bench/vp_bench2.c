@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Why VirtualProtect takes ~10 ms per call in the game but 0.01 ms in vp_bench: the game's guest
 // memory is a multi-GiB section view placed into a placeholder, imported by the GPU in pieces,
 // read by the GPU while the CPU changes protections, with protections already fragmented.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // This file is part of the FidelityFX SDK.
 //
 // Copyright (C) 2026 Advanced Micro Devices, Inc.

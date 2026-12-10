@@ -213,9 +213,9 @@ struct __attribute__((visibility("default"))) GnmHleDirectState {
         std::array<u32, kInlineWrites> inline_values;
     };
     union InlineStorage {
-        std::array<RegWrite, kInlineWrites> inline_writes;
+        std::array<RegWrite, kInlineWrites> inline_writes{};
         RunStorage runs;
-        InlineStorage() noexcept {}
+        constexpr InlineStorage() noexcept : inline_writes{} {}
     };
     InlineStorage inline_storage;
     u32 inline_count = 0;

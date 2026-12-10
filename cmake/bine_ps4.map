@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+{
+  global:
+    BineFrontendGetModule;
+    bine_dev_register_module;
+    bine_dev_register_export;
+    bine_dev_log_stub;
+  local:
+    *;
+};

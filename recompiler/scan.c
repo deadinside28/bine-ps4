@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
 /* Offline, instruction-boundary-aware analysis of file-backed unwind ranges.
  * Output guest addresses only. No executing the binary and no opcode-byte scan.
  * Indirect jumps stop traversal: their undiscovered successors are NOT coverage.
