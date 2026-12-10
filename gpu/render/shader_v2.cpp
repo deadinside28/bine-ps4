@@ -975,12 +975,13 @@ bool ReadyFlatOnlyWanted() {
             f.explicit_on = true;
             return f;
         }
-        // D1 (BB_GAME_VK_DIRECT) drops the page-table fallback arm automatically on integrated
-        // UMA GPUs (where guest buffers stay contiguous in place); on discrete GPUs, partial
-        // 64 KiB VRAM mirrors produce split ranges (ResolveBda == 0) that still require the
-        // page-table arm unless BB_V2_READY_FLAT_ONLY=1 is forced explicitly.
-        f.auto_eligible =
-            DirectRequested() && !ReadyVerifyWanted() && !bb_env_off("BB_V2_READY_FLAT_ONLY");
+        // Even on integrated UMA GPUs, mixed/split or unresolved flat entries can yield
+        // ResolveBda == 0; keeping the page-table fallback arm by default avoids reading the
+        // pushed zero page. BB_V2_READY_SAFE_FLAT_FALLBACK=0 restores legacy auto-promotion to
+        // flat-only under BB_GAME_VK_DIRECT.
+        const bool safe_flat_fallback = !bb_env_off("BB_V2_READY_SAFE_FLAT_FALLBACK");
+        f.auto_eligible = !safe_flat_fallback && DirectRequested() && !ReadyVerifyWanted() &&
+                          !bb_env_off("BB_V2_READY_FLAT_ONLY");
         return f;
     }();
     if (flags.explicit_on) {
