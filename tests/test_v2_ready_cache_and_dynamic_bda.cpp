@@ -261,10 +261,61 @@ void TestReadyDynamicBdaGraphics() {
     }
 }
 
+void TestDynamicUserClipPlanes() {
+    // EXP POS0, v0,v0,v0,v0 done, then S_ENDPGM.
+    constexpr std::array code{0xF80008CFu, 0u, Sopp(OpS_END_PGM)};
+    const std::array<u32, Shader::ShaderParams::NumShaderUserData> ud{};
+    const auto params = Shader::ShaderParams{std::span<const u32, 16>{ud},
+                                             std::span<const u32>{code}, 0x121C11Full};
+    const Shader::Info info{Shader::HwStage::Vertex, Shader::SwStage::Vertex, params};
+    GcnV2::Spirv::VertexStageInfo vertex{};
+    vertex.user_clip_plane_mask = 0x5;
+    vertex.dynamic_user_clip_planes = true;
+    vertex.user_clip_planes[0][0] = 0x3f800000u;
+    auto animated = vertex;
+    animated.user_clip_planes[0][0] = 0x40000000u;
+    Expect(Vulkan::ShaderV2::VertexStageHash(vertex) == Vulkan::ShaderV2::VertexStageHash(animated),
+           "dynamic clip plane coefficient changes retain the stage hash");
+    auto literal = vertex;
+    literal.dynamic_user_clip_planes = false;
+    Expect(Vulkan::ShaderV2::VertexStageHash(vertex) != Vulkan::ShaderV2::VertexStageHash(literal),
+           "dynamic and literal clip planes have distinct stage hashes");
+
+    GcnV2::Spirv::ReadyInfo compact{};
+    compact.page_shift = 12;
+    compact.tsharp_index = true;
+    compact.flat_roots = true;
+    compact.gpu_flat_prep = true;
+    const GcnV2::Spirv::ReadyInfo* layouts[] = {nullptr, &compact};
+    for (const auto* ready : layouts) {
+        const auto generate = [&](const GcnV2::Spirv::VertexStageInfo& state) {
+            return Vulkan::ShaderV2::Generate(
+                info, code, Vulkan::ShaderV2::UserDataBindingVertex, &state, nullptr, false,
+                nullptr, nullptr, false, false, false, 64, nullptr, nullptr, false, ready);
+        };
+        const auto first = generate(vertex);
+        const auto second = generate(animated);
+        if (!first.ok || !second.ok) {
+            std::fprintf(stderr, "dynamic clip plane generation: %s (%s)\n",
+                         first.reason.c_str(), first.detail.c_str());
+            Expect(false, "dynamic clip planes generate for each transport");
+            continue;
+        }
+        Expect(first.spirv == second.spirv, "dynamic clip plane coefficients are absent from SPIR-V");
+        std::string validation;
+        const bool valid = GcnV2::ValidateModule(first.spirv, validation);
+        if (!valid) {
+            std::fprintf(stderr, "dynamic clip plane spvValidate: %s\n", validation.c_str());
+        }
+        Expect(valid, "dynamic clip plane SPIR-V validates");
+    }
+}
+
 } // namespace
 
 int main() {
     TestReadyModuleCacheRoundTrip();
     TestReadyDynamicBdaGraphics();
+    TestDynamicUserClipPlanes();
     return g_failures == 0 ? 0 : 1;
 }

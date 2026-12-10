@@ -25,6 +25,7 @@
 #include "render/gpl_state_cache.h"
 #include "render/shader_scan.h"
 #include "render/stage_state_hash.h"
+#include "render/stage_info_serdes.h"
 #include "render/v2_frontend_cache.h"
 #include "render/v2_stage_synth.h"
 #include "shader/abi_v2/spec_constants.h"
@@ -198,14 +199,17 @@ void LowerWorkerThreadPriority() noexcept {
 
 u64 ComputeReadyStageStateHash(u64 base_stage_hash, u64 pgm_hash, Shader::SwStage sw_stage,
                                u32 subgroup_size, const GcnV2::Spirv::ReadyInfo& ready_info,
-                               bool needs_buffer_offsets) noexcept {
+                               bool needs_buffer_offsets,
+                               const GcnV2::Spirv::FloatModes& float_modes) noexcept {
     const auto* ready_ops = BinePs4::Ready();
     if (ready_ops != nullptr && ready_ops->ready_stage_state_hash != nullptr) {
         return ready_ops->ready_stage_state_hash(
             base_stage_hash, pgm_hash, u32(sw_stage), subgroup_size, ready_info.page_shift,
             ready_info.allow_images ? 1 : 0, ready_info.verify ? 1 : 0,
             ready_info.scene_mip_bias ? 1 : 0, ready_info.multistage ? 1 : 0,
-            ready_info.flat_only ? 1 : 0, needs_buffer_offsets ? 1 : 0);
+            ready_info.flat_only ? 1 : 0,
+            int32_t(u32(needs_buffer_offsets) |
+                    (BinePs4::StageInfoSerdes::PackFloatModeFlags(float_modes) << 1)));
     }
     return base_stage_hash;
 }
@@ -759,6 +763,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
     g_bb_precompile_total.store(static_cast<u32>(scanned_programs.size()),
                                 std::memory_order_relaxed);
 
+    const bool trace = bb_env_on("BB_COMPILE_TRACE");
     auto worker = [&] {
         LowerWorkerThreadPriority();
         std::vector<SpirvCacheItem> local_spirv;
@@ -800,12 +805,22 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                                 : std::nullopt);
                 if (res.ok && !res.spirv.empty()) {
                     spirv_compiled.fetch_add(1, std::memory_order_relaxed);
+                    const auto& canonical_ready =
+                        BinePs4::StageHashUtil::CanonicalStateWanted() ? res.ready_info : ready_info;
                     const u32 ud_mask = ComputeEntryUserDataMask(*cached->front);
                     if (prog.stage == GcnV2::Spirv::Stage::Vertex && res.vertex_info.has_value()) {
                         const u64 base_sh = BinePs4::StageHashUtil::VertexStageHash(*res.vertex_info);
                         const u64 sh = ComputeReadyStageStateHash(
                             base_sh, prog.hash, Shader::SwStage::Vertex, res.subgroup_size,
-                            ready_info, profile.needs_buffer_offsets);
+                            canonical_ready, profile.needs_buffer_offsets, res.float_modes);
+                        if (trace) {
+                            std::printf("Scan trace: pgm=%016llx stage=%u state=%016llx "
+                                        "base=%016llx fp=%03x\n",
+                                        static_cast<unsigned long long>(prog.hash), u32(prog.stage),
+                                        static_cast<unsigned long long>(sh),
+                                        static_cast<unsigned long long>(base_sh),
+                                        BinePs4::StageInfoSerdes::PackFloatModeFlags(res.float_modes));
+                        }
                         has_canonical = true;
                         canonical_sh = sh;
                         canonical_sg = res.subgroup_size;
@@ -814,7 +829,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                             res.translation->spirv = std::move(res.spirv);
                             const int rc = options.on_ready_module(
                                 prog.hash, u32(Shader::SwStage::Vertex), sh, res.subgroup_size,
-                                ud_mask, &*res.vertex_info, nullptr, ready_info,
+                                ud_mask, &*res.vertex_info, nullptr, canonical_ready,
                                 *res.translation);
                             res.spirv = std::move(res.translation->spirv);
                             if (rc < 0) {
@@ -854,9 +869,17 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                             BinePs4::StageHashUtil::FragmentStageHash(*res.fragment_info);
                         const u64 sh = ComputeReadyStageStateHash(
                             base_sh, prog.hash, Shader::SwStage::Fragment, res.subgroup_size,
-                            ready_info, profile.needs_buffer_offsets);
+                            canonical_ready, profile.needs_buffer_offsets, res.float_modes);
                         const bool sample_shading =
                             res.fragment_info->persp_sample || res.fragment_info->linear_sample;
+                        if (trace) {
+                            std::printf("Scan trace: pgm=%016llx stage=%u state=%016llx "
+                                        "base=%016llx fp=%03x\n",
+                                        static_cast<unsigned long long>(prog.hash), u32(prog.stage),
+                                        static_cast<unsigned long long>(sh),
+                                        static_cast<unsigned long long>(base_sh),
+                                        BinePs4::StageInfoSerdes::PackFloatModeFlags(res.float_modes));
+                        }
                         has_canonical = true;
                         canonical_sh = sh;
                         canonical_sg = res.subgroup_size;
@@ -866,7 +889,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                             const int rc = options.on_ready_module(
                                 prog.hash, u32(Shader::SwStage::Fragment), sh,
                                 res.subgroup_size, ud_mask, nullptr, &*res.fragment_info,
-                                ready_info, *res.translation);
+                                canonical_ready, *res.translation);
                             res.spirv = std::move(res.translation->spirv);
                             if (rc < 0) {
                                 ready_valid = false;

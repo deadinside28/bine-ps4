@@ -22,6 +22,7 @@ namespace {
 constexpr vk::DeviceSize JitterBufferSize = 64;
 
 std::atomic<u64> s_buffer_address{0};
+std::atomic<VkBuffer> s_buffer{VK_NULL_HANDLE};
 
 struct ReplayAddressRecord {
     u32 magic = 0x534a3256u; // "V2JS"
@@ -174,6 +175,15 @@ u64 V2JitterShader::BufferAddress() noexcept {
     return s_buffer_address.load(std::memory_order_acquire);
 }
 
+bool V2JitterShader::DynamicBinding() noexcept {
+    static const bool enabled = !bb_env_off("BB_V2_DYNAMIC_SCENE_JITTER");
+    return enabled;
+}
+
+vk::Buffer V2JitterShader::Buffer() noexcept {
+    return vk::Buffer{s_buffer.load(std::memory_order_acquire)};
+}
+
 V2JitterShader::V2JitterShader(const Instance& instance) : instance_{instance} {
     if (!Enabled()) {
         return;
@@ -186,12 +196,14 @@ V2JitterShader::V2JitterShader(const Instance& instance) : instance_{instance} {
         std::printf("V2 jitter shader: buffer creation failed, off\n");
         return;
     }
+    s_buffer.store(buffer_, std::memory_order_release);
     s_buffer_address.store(address_, std::memory_order_release);
 }
 
 V2JitterShader::~V2JitterShader() {
     if (address_ != 0 && s_buffer_address.load(std::memory_order_relaxed) == address_) {
         s_buffer_address.store(0, std::memory_order_release);
+        s_buffer.store(VK_NULL_HANDLE, std::memory_order_release);
     }
     const VkDevice device = instance_.GetDevice();
     if (memory_) {

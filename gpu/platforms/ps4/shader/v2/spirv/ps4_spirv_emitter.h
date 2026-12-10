@@ -156,6 +156,9 @@ public:
                                       Sirit::Id& out_id);
     [[nodiscard]] bool RequiresNonUniformSampledImage(const Ir::Inst& inst,
                                                       const Ir::MemInfo& mem) const;
+    [[nodiscard]] Sirit::Id ReadClipPlaneWord(u32 word);
+    [[nodiscard]] Sirit::Id ReadSceneJitter();
+    Sirit::Id clip_planes_var_{};
     [[nodiscard]] bool TryReadMotionParam(Sirit::Id& out_id);
     [[nodiscard]] bool TryReadFlatUserData(u32 index,
                                            Sirit::Id& out_id);

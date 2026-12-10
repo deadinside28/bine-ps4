@@ -5,6 +5,7 @@
 // S3's light recorder will need; stage B publishes the pipeline it picked for the same packet and
 // submission stamp. A pass is certified when the record alone can replay it; the shadow measures
 // how often stage B's own choice agrees on such a pass, and why a draw fell out.
+#include "render/clip_planes.h"
 #include "render/pass_record.h"
 
 #include <algorithm>
@@ -140,6 +141,7 @@ struct DrawEntry {
     u16 vs_lib = 0;
     u16 ps_lib = 0;
     u8 draw_class = ClassOk; ///< why the record cannot replay this draw (Class before the pass's)
+    bool has_dynamic_clip_planes = false;
     u8 ready = 0;            ///< the fold's admission verdict
     u8 index_valid = 0;
     u8 b_joined = 0;
@@ -1084,6 +1086,7 @@ SkipDecision SkipDraw(u64 packet, u64 stamp, const Gcn::Regs& regs, Gcn::RegDirt
             NoteDrawDelta(*pass, regs, dirty, begin, end);
             pass->draws[draw].dyn_begin = begin;
             pass->draws[draw].dyn_end = end;
+            pass->draws[draw].has_dynamic_clip_planes = HasDynamicClipPlanes(regs);
             pass->skip_draws = draw + 1;
             skip_state.next_draw = draw + 1;
             skip_counters.draws.fetch_add(1, std::memory_order_relaxed);
@@ -1116,6 +1119,7 @@ SkipDecision SkipDraw(u64 packet, u64 stamp, const Gcn::Regs& regs, Gcn::RegDirt
         return decision;
     }
     pass->skip_draws = 1;
+    pass->draws[0].has_dynamic_clip_planes = HasDynamicClipPlanes(regs);
     pass->dyn_blocks.clear();
     pass->dyn_words.clear();
     pass->seen_blocks.clear();
@@ -1434,7 +1438,7 @@ u32 Replay(u64 number, Rasterizer& rasterizer, Gcn::Regs& regs, bool light) {
                 const auto* pipeline =
                     reinterpret_cast<const GraphicsPipeline*>(entry.pipeline);
                 if (pipeline == nullptr || !pipeline->UsesReady() ||
-                    entry.index_epoch != V2Ready::PublishedEpoch() ||
+                    entry.has_dynamic_clip_planes || entry.index_epoch != V2Ready::PublishedEpoch() ||
                     !ReplayableStages(*pipeline)) {
                     // Not a draw this path may prepare: it keeps the ordinary record, exactly as
                     // a draw the admission refused at draw time would.

@@ -40,7 +40,7 @@ layout(buffer_reference, std430, buffer_reference_align = 64) buffer CeOverrideR
 // alignment the page-table reader does not hold.
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer WordRef { uint words[]; };
 
-const uint InputStride = 384u;
+const uint InputStride = 512u;
 const uint PlanStride = 24576u;
 
 // ReadyGpuPrepInput words.
@@ -59,6 +59,8 @@ const uint InVerifyHi = 89u;
 const uint InCeOverrideLo = 90u;
 const uint InCeOverrideHi = 91u;
 const uint InVerifyFlag = 1u;
+const uint InClipPlanesFlag = 2u;
+const uint InClipPlanes = 92u;
 
 // ReadyGpuPrepPlan words.
 const uint PlanFlags = 1u;
@@ -158,9 +160,11 @@ const uint RowSinglePsImageExt = 244u;
 const uint RowSinglePsSamplerExt = 248u;
 const uint RowMultiPsImageExt = 532u;
 const uint RowMultiPsSamplerExt = 536u;
-// BB_V2_READY_NESTED_SRT: ReadyFlatExtArgs follows ReadyGpuDrawRow (1024 B) / ReadyGpuMultiDrawRow (2176 B).
-const uint RowSingleExt = 256u;
-const uint RowMultiExt = 544u;
+const uint RowSingleClipPlanes = 252u;
+const uint RowMultiClipPlanes = 540u;
+// ReadyFlatExtArgs follows the aligned base draw row.
+const uint RowSingleExt = 288u;
+const uint RowMultiExt = 576u;
 const uint RowExtVsVSharp = 0u;
 const uint RowExtPsVSharp = 32u;
 const uint RowExtVsNested = 64u;
@@ -791,6 +795,12 @@ void Main() {
     }
 
     row.words[multistage ? RowMultiMotionParam : RowSingleMotionParam] = in_rec.words[InMotionParam];
+    if ((in_rec.words[InFlags] & InClipPlanesFlag) != 0u) {
+        const uint clip_base = multistage ? RowMultiClipPlanes : RowSingleClipPlanes;
+        for (uint word = 0u; word < 24u; ++word) {
+            row.words[clip_base + word] = in_rec.words[InClipPlanes + word];
+        }
+    }
 
     if ((in_flags & InVerifyFlag) != 0u) {
         atomicAdd(prep_control.words[6], 1u); // verify-flagged invocations

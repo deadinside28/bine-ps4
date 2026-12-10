@@ -2173,7 +2173,7 @@ void TestReadyGpuFlatPrep() {
     using namespace Shader::AbiV2;
     // Input record: the compute shader reads plan_id/flags/epoch/masks at word 0..3, the user
     // data at 32/96/160 and the verify row at 352/356.
-    ExpectEq(sizeof(ReadyGpuPrepInput), 384, "gpu prep input size");
+    ExpectEq(sizeof(ReadyGpuPrepInput), 512, "gpu prep input size");
     ExpectEq(offsetof(ReadyGpuPrepInput, motion_param), 28, "gpu prep input motion_param");
     ExpectEq(offsetof(ReadyGpuPrepInput, vs_ud), 32, "gpu prep input vs_ud");
     ExpectEq(offsetof(ReadyGpuPrepInput, ps_ud), 96, "gpu prep input ps_ud");
@@ -2192,16 +2192,16 @@ void TestReadyGpuFlatPrep() {
     ExpectEq(sizeof(ReadyGpuPrepControl), 32, "gpu prep verify control");
     // Rows: ReadyFlatArgs first, then the user data and packed index halves, then the
     // BB_V2_READY_TYPED_HW pulled-attribute array (704/1856 stay the offsets the module reads).
-    ExpectEq(sizeof(ReadyGpuDrawRow), 1024, "gpu prep single row size");
-    ExpectEq(ReadyGpuRowBytes(false), 1024, "gpu prep single row stride");
+    ExpectEq(sizeof(ReadyGpuDrawRow), 1152, "gpu prep single row size");
+    ExpectEq(ReadyGpuRowBytes(false), 1152, "gpu prep single row stride");
     ExpectEq(ReadyGpuRowVsUdOffset(false), 512, "gpu prep single vs_ud");
     ExpectEq(ReadyGpuRowPsUdOffset(false), 576, "gpu prep single ps_ud");
     ExpectEq(ReadyGpuRowImageIndexOffset(false), 640, "gpu prep single image_index");
     ExpectEq(ReadyGpuRowSamplerIndexOffset(false), 672, "gpu prep single sampler_index");
     ExpectEq(ReadyFlatPullAttrRowOffsetSingle, 704, "gpu prep single pulled attributes");
     ExpectEq(ReadyGpuRowMotionParamOffset(false), 960, "gpu prep single motion_param");
-    ExpectEq(sizeof(ReadyGpuMultiDrawRow), 2176, "gpu prep multistage row size");
-    ExpectEq(ReadyGpuRowBytes(true), 2176, "gpu prep multistage row stride");
+    ExpectEq(sizeof(ReadyGpuMultiDrawRow), 2304, "gpu prep multistage row size");
+    ExpectEq(ReadyGpuRowBytes(true), 2304, "gpu prep multistage row stride");
     ExpectEq(ReadyGpuRowVsUdOffset(true), 1664, "gpu prep multistage vs_ud");
     ExpectEq(ReadyGpuRowImageIndexOffset(true), 1792, "gpu prep multistage image_index");
     ExpectEq(ReadyGpuRowSamplerIndexOffset(true), 1824, "gpu prep multistage sampler_index");
@@ -2960,8 +2960,8 @@ void TestReadyNestedSrt() {
     ExpectEq(sizeof(ReadyFlatExtArgs), 384, "nested SRT ext block size");
     ExpectEq(ReadyGpuRowExtOffset(false), 1024, "nested SRT single ext offset");
     ExpectEq(ReadyGpuRowExtOffset(true), 2176, "nested SRT multi ext offset");
-    ExpectEq(ReadyGpuRowBytes(false, true), 1408, "nested SRT single row bytes");
-    ExpectEq(ReadyGpuRowBytes(true, true), 2560, "nested SRT multi row bytes");
+    ExpectEq(ReadyGpuRowBytes(false, true), 1536, "nested SRT single row bytes");
+    ExpectEq(ReadyGpuRowBytes(true, true), 2688, "nested SRT multi row bytes");
     Expect(sizeof(ReadyGpuPrepPlan) <= ReadyGpuPrepPlanStride, "gpu prep plan fits in stride");
 
     // 2nd-level nested SRT: s[2:3] -> SRT1[16] -> SRT2 -> S_LOAD_DWORDX4 (V# at +32) -> S_BUFFER_LOAD_DWORD.

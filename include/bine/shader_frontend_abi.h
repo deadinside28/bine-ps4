@@ -1257,9 +1257,9 @@ typedef struct BineShaderStageInterface {
     uint8_t subtract_base_instance;
     uint8_t user_clip_plane_mask;
     uint8_t motion_vectors;
-    uint8_t scene_jitter;
+    uint8_t scene_jitter; /* 0 disabled, 1 baked address, 2 custom emitter value */
     uint8_t ui_edge_stretch;
-    uint8_t reserved0[1];
+    uint8_t dynamic_user_clip_planes; /* optional custom emitter clip-plane words */
     uint32_t subgroup_size;
     uint32_t local_size[3];
     uint32_t shared_memory_bytes;
@@ -1673,10 +1673,13 @@ typedef struct BineSpirvCustomEmitterVtable {
     BINE_PTR_FIELD(BineCeU32OutIdFn, try_emit_flat_word);
     BINE_PTR_FIELD(BineCeLoadWordFn, try_load_word);
     BINE_PTR_FIELD(BineCePagedStoreFn, try_emit_paged_buffer_store);
+    /* Optional ABI v1 tail, present when struct_size covers this member. */
+    BINE_PTR_FIELD(BineCeU32OutIdFn, try_read_clip_plane_word);
+    BINE_PTR_FIELD(BineCeOutIdFn, try_read_scene_jitter);
 } BineSpirvCustomEmitterVtable;
 
-BINE_STATIC_ASSERT(sizeof(BineSpirvCustomEmitterVtable) == 272u,
-                   "BineSpirvCustomEmitterVtable must be 272 bytes");
+BINE_STATIC_ASSERT(offsetof(BineSpirvCustomEmitterVtable, try_read_clip_plane_word) == 272u,
+                   "BineSpirvCustomEmitterVtable ABI v1 prefix must be 272 bytes");
 
 typedef struct BineSpirvEmitOptions {
     uint32_t struct_size;

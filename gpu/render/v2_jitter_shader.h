@@ -16,12 +16,14 @@ class Scheduler;
 
 /// Per-pass BDA uniform buffer holding the current scene pass's NDC sub-pixel jitter
 /// (vec2<f32> at offset 0). V2 scene vertex shaders (Scene3D / Skybox, !clip_disabled)
-/// load this offset by replayable device address and add `ndc * gl_Position.w` to
+/// load this offset through a descriptor (or a replayable address with the rollback) and add `ndc * gl_Position.w` to
 /// `gl_Position.xy` strictly after object motion captures the unjittered clip position.
 class V2JitterShader {
 public:
     [[nodiscard]] static bool Enabled() noexcept;
     [[nodiscard]] static u64 BufferAddress() noexcept;
+    [[nodiscard]] static bool DynamicBinding() noexcept;
+    [[nodiscard]] static vk::Buffer Buffer() noexcept;
 
     explicit V2JitterShader(const Instance& instance);
     ~V2JitterShader();

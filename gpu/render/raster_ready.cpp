@@ -6,6 +6,7 @@
 #include <cstring>
 #include "bbport_button_prompts.h"
 #include "render/bindless.h"
+#include "render/clip_planes.h"
 #include "render/gcn_to_vk.h"
 #include "render/pass_light.h"
 #include "render/v2_bind_image.h"
@@ -466,7 +467,7 @@ bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingCon
         gpu_prepared = V2Ready::GpuPrepPrepare(
             *this, pipeline, vs_ud, ps_ud, aux_ud, V2Ready::PublishedEpoch(),
             V2Ready::PublishedTableMasks(), pipeline_cache.GetProfile().sparse_page_shift, verify,
-            ctx.gpu_prep);
+            ctx.gpu_prep, &Regs());
         if (gpu_prepared && !verify) {
             ctx.ready_aux_index = {};
             return true;
@@ -552,6 +553,9 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
         row->image_index = push.image_index;
         row->sampler_index = push.sampler_index;
         row->motion_param = push.motion_param;
+        if (HasDynamicClipPlanes(Regs())) {
+            row->clip_planes = ReadClipPlanes(Regs());
+        }
         row->ps_image_index_ext = ctx.ready_index.ps_image_ext;
         row->ps_sampler_index_ext = ctx.ready_index.ps_sampler_ext;
         std::memcpy(data, staging.data(), row_bytes);
@@ -573,6 +577,9 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
         row->image_index = push.image_index;
         row->sampler_index = push.sampler_index;
         row->motion_param = push.motion_param;
+        if (HasDynamicClipPlanes(Regs())) {
+            row->clip_planes = ReadClipPlanes(Regs());
+        }
         row->ps_image_index_ext = ctx.ready_index.ps_image_ext;
         row->ps_sampler_index_ext = ctx.ready_index.ps_sampler_ext;
         std::memcpy(data, staging.data(), row_bytes);

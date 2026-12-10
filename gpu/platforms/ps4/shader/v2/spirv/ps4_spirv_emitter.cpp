@@ -738,6 +738,7 @@ StageInterfaceStorage BuildStageInterface(
         desc.max_viewport_width = vertex->max_viewport_width;
         desc.max_viewport_height = vertex->max_viewport_height;
         desc.user_clip_plane_mask = vertex->user_clip_plane_mask;
+        desc.dynamic_user_clip_planes = vertex->dynamic_user_clip_planes;
         std::memcpy(desc.user_clip_planes, vertex->user_clip_planes.data(),
                     sizeof(desc.user_clip_planes));
         desc.motion_vectors = vertex->motion_vectors ? 1u : 0u;
@@ -756,10 +757,10 @@ StageInterfaceStorage BuildStageInterface(
         desc.motion_table_offset = u32(::Shader::MotionVectors::TableOffset);
         const auto hints = ToAbiHints(vs_role, upscale);
         const bool is_scene_vs = stage == Stage::Vertex && vertex->scene_jitter &&
-                                 vertex->scene_jitter_address != 0 && !vertex->clip_disabled &&
+                                 !vertex->clip_disabled &&
                                  (hints.vs_role == u8(Ps4Abi::VsRole::Scene3D) ||
                                   hints.vs_role == u8(Ps4Abi::VsRole::Skybox));
-        desc.scene_jitter = is_scene_vs ? 1u : 0u;
+        desc.scene_jitter = !is_scene_vs ? 0u : (vertex->scene_jitter_address == 0 ? 2u : 1u);
         desc.scene_jitter_address = vertex->scene_jitter_address;
         desc.ui_edge_stretch = (stage == Stage::Vertex && !vertex->motion_vectors) ? 1u : 0u;
 
@@ -1983,6 +1984,43 @@ bool Ps4SpirvContext::RequiresNonUniformSampledImage(const Ir::Inst& inst,
     return !ready_->uniform_index || !ReadySharpUniform(inst, mem, true);
 }
 
+Sirit::Id Ps4SpirvContext::ReadSceneJitter() {
+    const auto storage = spv::StorageClass::StorageBuffer;
+    const auto vec2 = Vec(T(Basic::F32), 2);
+    const auto block = module_.TypeStruct(vec2);
+    module_.Decorate(block, spv::Decoration::Block);
+    module_.MemberDecorate(block, 0u, spv::Decoration::Offset, 0u);
+    const auto buffer = module_.AddGlobalVariable(Ptr(storage, block), storage);
+    module_.Name(buffer, "scene_jitter");
+    module_.Decorate(buffer, spv::Decoration::DescriptorSet,
+                     ready_ != nullptr ? Shader::AbiV2::ReadySet : 0u);
+    module_.Decorate(buffer, spv::Decoration::Binding,
+                     ready_ != nullptr ? Shader::AbiV2::ReadySceneJitterBinding
+                                       : Shader::AbiV2::SceneJitterBinding);
+    module_.Decorate(buffer, spv::Decoration::NonWritable);
+    return module_.OpLoad(vec2,
+                          module_.OpAccessChain(Ptr(storage, vec2), buffer, ConstU32(0)));
+}
+
+Sirit::Id Ps4SpirvContext::ReadClipPlaneWord(u32 word) {
+    if (ready_ != nullptr && ready_->gpu_flat_prep) {
+        return ReadyRowWord(Shader::AbiV2::ReadyGpuRowClipPlanesOffset(ready_->multistage) +
+                            word * sizeof(u32));
+    }
+    const auto storage = spv::StorageClass::StorageBuffer;
+    if (clip_planes_var_.value == 0) {
+        clip_planes_var_ = module_.AddGlobalVariable(Ptr(storage, BufferStruct()), storage);
+        module_.Name(clip_planes_var_, "user_clip_planes");
+        module_.Decorate(clip_planes_var_, spv::Decoration::DescriptorSet, 0u);
+        module_.Decorate(clip_planes_var_, spv::Decoration::Binding,
+                         Shader::AbiV2::UserClipPlanesBinding);
+        module_.Decorate(clip_planes_var_, spv::Decoration::NonWritable);
+    }
+    const auto type = T(Basic::U32);
+    return module_.OpLoad(type, module_.OpAccessChain(Ptr(storage, type), clip_planes_var_,
+                                                      ConstU32(0), ConstU32(word)));
+}
+
 bool Ps4SpirvContext::TryReadMotionParam(Sirit::Id& out_id) {
     if (ready_ != nullptr && ready_->gpu_flat_prep && ready_->motion_param_from_row) {
         out_id = ReadyRowWord(::Shader::AbiV2::ReadyGpuRowMotionParamOffset(ready_->multistage));
@@ -2909,6 +2947,20 @@ BineSpirvCustomEmitterVtable Ps4SpirvContext::MakeVtable() noexcept {
                    Ir::Inst::FromAbi(*inst), Ir::MemInfo::FromAbi(*mem))
                    ? 1
                    : 0;
+    };
+    vt.try_read_scene_jitter = +[](void* ctx, BineShaderSpvBuilderHandle b,
+                                   uint32_t* out_id) -> int {
+        auto* c = static_cast<Ps4SpirvContext*>(ctx);
+        c->Bind(b);
+        *out_id = c->ReadSceneJitter().value;
+        return 1;
+    };
+    vt.try_read_clip_plane_word = +[](void* ctx, BineShaderSpvBuilderHandle b, uint32_t word,
+                                      uint32_t* out_id) -> int {
+        auto* c = static_cast<Ps4SpirvContext*>(ctx);
+        c->Bind(b);
+        *out_id = c->ReadClipPlaneWord(word).value;
+        return 1;
     };
     vt.try_read_motion_param = +[](void* ctx, BineShaderSpvBuilderHandle b,
                                    uint32_t* out_id) -> int {

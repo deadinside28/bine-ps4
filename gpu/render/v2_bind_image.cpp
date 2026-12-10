@@ -26,6 +26,8 @@
 #include "memory/dirty_tracker.h"
 #include "render/pipeline.h"
 #include "render/bindless.h"
+#include "render/clip_planes.h"
+#include "render/v2_jitter_shader.h"
 #include "render/raster_internal.h"
 #include "render/shader_v2.h"
 #include "render/v2_jitter_shader.h"
@@ -708,6 +710,20 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
 
     const auto bind_non_image_resource = [&](const ShaderV2::DescriptorBinding& resource,
                                              u32 desc_index) {
+        if (resource.kind == ShaderV2::DescriptorKind::SceneJitter) {
+            buffer_infos.emplace_back(V2JitterShader::Buffer(), 0, 2 * sizeof(float));
+            set_writes[write_index++] = MakeBufferDescWrite(resource.binding, &buffer_infos.back());
+            return;
+        }
+        if (resource.kind == ShaderV2::DescriptorKind::UserClipPlanes) {
+            const auto planes = ReadClipPlanes(Regs());
+            auto& stream = buffer_cache.GetStreamBuffer();
+            const u64 offset = stream.Copy(planes.data(), sizeof(planes),
+                                           instance.StorageMinAlignment());
+            buffer_infos.emplace_back(stream.Handle(), offset, sizeof(planes));
+            set_writes[write_index++] = MakeBufferDescWrite(resource.binding, &buffer_infos.back());
+            return;
+        }
         if (resource.kind == ShaderV2::DescriptorKind::BdaPageTable) {
             // BB_LAYER_MEMORY / dynamic compute BDA: the compute module translates guest
             // addresses through the session's BDA page table.
@@ -1167,6 +1183,8 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         if (resource.kind == ShaderV2::DescriptorKind::Constants ||
             resource.kind == ShaderV2::DescriptorKind::GdsBuffer ||
             resource.kind == ShaderV2::DescriptorKind::BdaPageTable ||
+            resource.kind == ShaderV2::DescriptorKind::UserClipPlanes ||
+            resource.kind == ShaderV2::DescriptorKind::SceneJitter ||
             resource.kind == ShaderV2::DescriptorKind::StorageBuffer) {
             if (!use_tex_set_memo) {
                 bind_non_image_resource(resource, desc_index);

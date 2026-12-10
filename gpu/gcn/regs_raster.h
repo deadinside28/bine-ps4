@@ -180,6 +180,11 @@ struct ClipUserData {
     BB_X_PLAIN(u32, data_w)
 };
 
+[[nodiscard]] inline bool DynamicUserClipPlanes() {
+    static const bool enabled = !bb_env_off("BB_V2_DYNAMIC_USER_CLIP_PLANES");
+    return enabled;
+}
+
 /// PA_SC_AA_CONFIG.
 struct AaConfig {
     GCN_FIELDS_AaConfig

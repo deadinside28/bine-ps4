@@ -347,7 +347,7 @@ struct CachedPrepRowTemplate {
         valid = true;
     }
 
-    /// Populates `ReadyGpuPrepInput` (384 bytes) directly from pre-extracted user-data spans and
+    /// Populates `ReadyGpuPrepInput` directly from pre-extracted user-data spans and
     /// cached pipeline metadata without walking `Gcn::Regs` stage selectors.
     void WritePrepInput(Shader::AbiV2::ReadyGpuPrepInput& out, bool use_pulled_twin, u32 slot,
                         u32 table_epoch, u32 table_masks, u32 page_shift, bool zero_unused,

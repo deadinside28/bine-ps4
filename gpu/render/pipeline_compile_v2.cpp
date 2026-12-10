@@ -37,6 +37,7 @@
 #include "render/shader_v2_input.h"
 #include "render/v2_float_modes.h"
 #include "render/v2_ready.h"
+#include "render/v2_jitter_shader.h"
 #include "render/v2_ready_census.h"
 #include "render/v2_ready_gate.h"
 #include "shader/abi_v2/bindings.h"
@@ -116,6 +117,8 @@ GcnV2::Spirv::ReadyInfo BuildRuntimeReadyInfo(const Shader::Profile& profile, bo
         .typed_lazy_window = ShaderV2::ReadyTypedLazyWindowWanted(),
         .nested_srt = ShaderV2::ReadyNestedSrtWanted() && V2Ready::FlatRootsUsable(),
         .dynamic_bda = ShaderV2::ReadyDynamicBdaWanted(),
+        .dynamic_scene_jitter = V2JitterShader::DynamicBinding() &&
+                                V2JitterShader::BufferAddress() != 0,
     };
 }
 
@@ -242,9 +245,20 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         }
     }
     if (bb_env_on("BB_COMPILE_TRACE")) {
-        std::printf("Compile: v2 module %#llx (program %#llx)\n",
+        const u64 base_state = vertex != nullptr ? ShaderV2::VertexStageHash(*vertex)
+                              : fragment != nullptr ? ShaderV2::FragmentStageHash(*fragment)
+                                                    : 0;
+        const bool motion = (vertex != nullptr && vertex->motion_vectors) ||
+                            (fragment != nullptr && fragment->motion_vectors);
+        std::printf("Compile: v2 module %#llx (program %#llx) stage=%u state=%016llx "
+                    "ready=%d pulled=%d fp=%03llx ucp=%02x base=%016llx motion=%d jitter=%d\n",
                     static_cast<unsigned long long>(key),
-                    static_cast<unsigned long long>(info.pgm_hash));
+                    static_cast<unsigned long long>(info.pgm_hash), u32(info.sw_stage),
+                    static_cast<unsigned long long>(stage_state), ready, pulled,
+                    static_cast<unsigned long long>(ShaderV2::FloatModesHash(float_modes)),
+                    vertex != nullptr ? unsigned(vertex->user_clip_plane_mask) : 0u,
+                    static_cast<unsigned long long>(base_state), motion,
+                    vertex != nullptr && vertex->scene_jitter);
     }
     const u32 sw_stage = u32(info.sw_stage);
     const bool save_ready = ready && ShaderV2::ReadyModuleCacheWanted();
@@ -1072,7 +1086,8 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
             ShaderV2::NoteRefusal(fs_reason);
         }
     }
-    const bool table = ShaderV2::TableWanted();
+    const bool table = ShaderV2::TableWanted() && !vs_state.dynamic_user_clip_planes &&
+                       !(vs_state.scene_jitter && vs_state.scene_jitter_address == 0);
     const bool table_draw_id = table && profile.supports_shader_draw_parameters &&
                                !bb_env_off("BB_V2_TABLE_DRAW_ID") && !selection.indirect &&
                                !row_crosses_generated_tessellation;

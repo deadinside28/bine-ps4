@@ -580,7 +580,7 @@ bool SnapshotMatchesWrittenStaticsImpl(const PipelineRegSnapshot& snap, const Gc
     const u32 clip_word_ucp = SnapshotWord(snap, 0xA204);
     Gcn::ClipperControl snap_clip_ucp{};
     std::memcpy(&snap_clip_ucp, &clip_word_ucp, sizeof(clip_word_ucp));
-    if (snap_clip_ucp.user_clip_plane_enable != 0) {
+    if (!Gcn::DynamicUserClipPlanes() && snap_clip_ucp.user_clip_plane_enable != 0) {
         for (u32 word = 0xA16F; word < 0xA187; ++word) { // PA_CL_UCP_0_X..PA_CL_UCP_5_W
             if (!same(word)) {
                 return fail(StaticsMismatchKind::ClipUserPlanes);
@@ -886,9 +886,8 @@ u64 HashModuleInputs(const Gcn::Regs& regs, bool mask_statics, bool statics_ext)
     // PA_CL_VS_OUT_CNTL: every POS1..3 export map (point size, layer, viewport index, clip and
     // cull distances) is baked into the vertex module.
     hash = Mix(hash, regs.reg_array[RegWord(regs, regs.vs_output_control)]);
-    // PA_CL_UCP_*: the planes the module writes into gl_ClipDistance when the enable mask names
-    // them (a draw without planes keeps its old module, so they only hash when enabled).
-    if (regs.clipper_control.user_clip_plane_enable != 0) {
+    // Only the literal-coefficient module depends on the plane equations.
+    if (!Gcn::DynamicUserClipPlanes() && regs.clipper_control.user_clip_plane_enable != 0) {
         hash = Mix(hash, regs.clipper_control.user_clip_plane_enable);
         for (const Gcn::ClipUserData& plane : regs.clip_user_data) {
             const u32 first = RegWord(regs, plane);
@@ -1107,6 +1106,17 @@ u64 HashDynamicBaseState(const Gcn::Regs& regs, bool exec_hash_ext) noexcept {
                          ? u64(regs.clipper_control.clip_space)
                          : 0ull);
     hash = Mix(hash, regs.IsClipDisabled() ? 1u : 0u);
+    // Recorded rows are immutable. Replaying a secondary requires the same draw data.
+    if (Gcn::DynamicUserClipPlanes() && regs.clipper_control.user_clip_plane_enable != 0) {
+        for (u32 i = 0; i < Gcn::NUM_CLIP_PLANES; ++i) {
+            if ((regs.clipper_control.user_clip_plane_enable & (1u << i)) == 0) {
+                continue;
+            }
+            const auto& plane = regs.clip_user_data[i];
+            hash = Mix(hash, u64(plane.data_x) | (u64(plane.data_y) << 32));
+            hash = Mix(hash, u64(plane.data_z) | (u64(plane.data_w) << 32));
+        }
+    }
     hash = Mix(hash, regs.mode_control.vport_scissor_enable ? 1u : 0u);
     // FillPassTransform always reads the first viewport's scale/offset (the enables decide
     // whether they replace the identity).

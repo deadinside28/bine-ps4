@@ -107,11 +107,15 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
     const bool multistage_unavailable =
         multistage && (!ShaderV2::ReadyGeomTessWanted() || !V2Ready::FlatRootsUsable());
     const u64 display_lut_hash = DisplayLutProgramHash();
-    if (suppress_ready_ || !V2Ready::Available() || multistage_unavailable ||
+    // The compact layout carries draw data. On a noncompact layout use the ordinary
+    // V2 module and its per-draw storage descriptor.
+    const bool no_clip_row = vertex != nullptr && vertex->dynamic_user_clip_planes &&
+                             !V2Ready::GpuFlatPrepUsable();
+    if (no_clip_row || suppress_ready_ || !V2Ready::Available() || multistage_unavailable ||
         !ShaderV2::Allowed(info.pgm_hash) ||
         (display_lut_hash != 0 && info.pgm_hash == display_lut_hash)) {
         if (out_reason != nullptr) {
-            *out_reason = (!V2Ready::Available() || multistage_unavailable)
+            *out_reason = (!V2Ready::Available() || multistage_unavailable || no_clip_row)
                             ? ShaderV2::ReadyRefusal::ReadyUnavailable
                         : !ShaderV2::Allowed(info.pgm_hash) ? ShaderV2::ReadyRefusal::NotAllowed
                                                             : ShaderV2::ReadyRefusal::KnownBad;

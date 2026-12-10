@@ -489,6 +489,9 @@ BB_ENV(BB_CLOTH_DAMPING, DEBUG, "=0: cloth damping and time-corrected Verlet as 
 BB_ENV(BB_CLOTH_STIFFNESS, DEBUG, "=value: cloth stiffness bound at any frame rate")
 BB_ENV(BB_CLOTH_TIME, DEBUG, "=0: the cloth's and plants' step follows the frame's time at once, not a steady one")
 BB_ENV(BB_CACHE_TRACE, DEBUG, "=1: the pipeline cache preload's decisions: each metastage it skips or rejects and why (a diagnostic of stale pipelines)")
+BB_ENV(BB_SHADER_PRECOMPILE_CANONICAL_STATE, TUNING, "=0|1 (default 1): synthesize scanner graphics modules with the profile-supported canonical FP32 modes and inferred position exports and FrontFacing, and key them with their actual Ready layout. Set 0 for the previous scanner defaults")
+BB_ENV(BB_V2_DYNAMIC_SCENE_JITTER, TUNING, "=0|1 (default 1): bind the scene jitter buffer as a descriptor so cached vertex shaders contain no session-specific address. Set 0 to bake the address")
+BB_ENV(BB_V2_DYNAMIC_USER_CLIP_PLANES, TUNING, "=0|1 (default 1): load the six PS4 user clip-plane equations from draw data. The vertex module key retains the enable mask. Set 0 to bake coefficients into the module")
 BB_ENV(BB_COMPILE_TRACE, DEBUG, "=1: every shader and pipeline compiled during the session")
 BB_ENV(BB_CONSTRAM_WAIT_LOG, DEBUG, "set: constant RAM dumps that waited for the GPU, sampled")
 BB_ENV(BB_COPY_SHADER_TRACE, DEBUG, "set: the copy shader's buffers every 2 s")
@@ -1231,7 +1234,7 @@ BB_ENV(BB_PRIMARY_POOL_BATCHED, TUNING, "=0|1 (default 1): allocate WorkerComman
 // Wave 6 Task 2: Direct HLE libGnm register state without PM4 round-trip
 BB_ENV(BB_GNM_HLE_DIRECT_REGS, TUNING, "=0|1 (default 0, opt-in): bypass reverse PM4 packet parsing on the libGnm HLE hot path in the translation layer by recording per-DCB register deltas via the hle_synced_cmdptr watermark with automatic PM4 fallback on direct guest DCB writes; =0 disables for instant rollback")
 // Wave 6 Task 3: Direct Bindless Row without PrepInput / WitnessMix / Compute Pre-Dispatch
-BB_ENV(BB_V2_DIRECT_BINDLESS_FAST, TUNING, "=0|1 (default 0, opt-in): write resolved ReadyGpuDrawRow active prefixes directly into mapped ready_row[slot] from DirectBindlessTemplateCache or host BuildFlatRowImpl, bypassing 384-byte PrepInput, WitnessMix, compute SlotChunk pre-dispatch, and NoteDrawChunkTicksImpl in the translation layer; =0 restores the standard V2Ready prep path")
+BB_ENV(BB_V2_DIRECT_BINDLESS_FAST, TUNING, "=0|1 (default 0, opt-in): write resolved ReadyGpuDrawRow active prefixes directly into mapped ready_row[slot] from DirectBindlessTemplateCache or host BuildFlatRowImpl, bypassing the PrepInput, WitnessMix, compute SlotChunk pre-dispatch, and NoteDrawChunkTicksImpl in the translation layer; =0 restores the standard V2Ready prep path")
 BB_ENV(BB_V2_READ_TICK_SPAN_DEDUP, TUNING, "=1 (default when BB_V2_DIRECT_BINDLESS_FAST=1): deduplicate 64 KiB read chunks per span on worker threads and update chunk_read_tick in one O(1) batch on submit; =0 restores per-draw NoteDrawChunkTicksImpl")
 BB_ENV(BB_V2_WORKER_SPAN_READ_DEDUP, TUNING, "=1 (default 0, opt-in): offload V2ReadyReads 64 KiB chunk deduplication onto non-main worker threads so bb:GpuComm updates chunk_read_tick in one compact batch per span; =0 keeps NoteDrawsBatch on bb:GpuComm (faster on high-FPS PC where worker critical path dominates)")
 BB_ENV(BB_HANDLE_SH_FAST, TUNING, "=0 (default 1): fast-path contiguous graphics SetShReg packets (sh_off + count <= 0x200) inside an open GameVkDirect span directly to ApplyToShadow1Pass, bypassing BreaksSpanForStream and non-SH checks; =0 restores full HandlePacket path")

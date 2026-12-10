@@ -10,10 +10,12 @@
 
 #include <xxhash.h>
 
+#include "gcn/regs_raster.h"
 #include "platform/ps4_common.h"
 #include "platform/ps4_host_bridge.h"
 #include "platform/ps4_serdes.h"
 #include "render/stage_info_serdes.h"
+#include "render/stage_state_hash.h"
 #include "shader/profile.h"
 
 #ifdef _WIN32
@@ -257,6 +259,9 @@ u64 ComputeGplStateReadyFlags(const GcnV2::Spirv::ReadyInfo& ready,
     flags |= u64(!bb_env_off("BB_V2_READY_SLIM_BOUNDS")) << 27;
     flags |= u64(!bb_env_off("BB_V2_READY_PS_EXT_INDICES")) << 28;
     flags |= u64(ready.dynamic_bda) << 29;
+    flags |= u64(ready.dynamic_scene_jitter) << 30;
+    flags |= u64(Gcn::DynamicUserClipPlanes()) << 31;
+    flags |= u64(BinePs4::StageHashUtil::CanonicalStateWanted()) << 32;
     return flags;
 }
 

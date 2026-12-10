@@ -429,6 +429,8 @@ enum class DescriptorKind : u8 {
     /// BB_LAYER_MEMORY: the compute module's BDA page table (AbiV2::BdaPageTableBinding). One
     /// descriptor per dispatch whose plan has a paged buffer.
     BdaPageTable,
+    UserClipPlanes, ///< the draw's PA_CL_UCP_0..5 register snapshot
+    SceneJitter, ///< the pass NDC jitter buffer
 };
 
 /// One draw-time descriptor of a v2 module: where the dwords of its V#/T#/S# come from. The
