@@ -285,7 +285,7 @@ void CollectModifiedRegisteredImages(
 
 /// Coarse pass-boundary coherence before Scheduler::BeginRendering. Returns true if a coarse
 /// memory barrier was emitted or tables were updated.
-bool PreparePass(Rasterizer& rasterizer);
+bool PreparePass(Rasterizer& rasterizer, bool republish_active_targets = false);
 void OnFrameBoundary(Rasterizer& rasterizer);
 
 /// BB_V2_READY_B_COUNTERS: where PreparePass was called and what it found.

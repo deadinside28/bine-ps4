@@ -57,6 +57,12 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
                "FillBuffer address and size must be a multiple of 4 bytes");
     if (!is_gds) {
         BbGnmAdmitContracts::NoteGpuCommandWrite(address, num_bytes);
+        // The metadata address is distinct from the attachment's pixel range. A clear must
+        // follow earlier draws even when the CPU-only DMA fast path could move the fill.
+        if (texture_cache.IsMeta(address)) {
+            FlushPendingGameVkSpans();
+            scheduler.EndRenderingForMetadataClear();
+        }
         const bool meta = texture_cache.ClearMeta(address);
         if (FrameCapture::Active()) {
             char note[128];

@@ -1065,7 +1065,7 @@ void Rasterizer::UpdateReadyMipBias() {
         (!BbToggle::Disabled(BbToggle::SceneMipBias) && upscaler) ? upscaler->SceneMipBias() : 0.0f);
 }
 
-u32 Rasterizer::PublishReadyResources() {
+u32 Rasterizer::PublishReadyResources(bool republish_active_targets) {
     if (!V2Ready::Available()) {
         return 0;
     }
@@ -1077,9 +1077,8 @@ u32 Rasterizer::PublishReadyResources() {
     modified_images.clear();
 
     V2Ready::TakePendingAdmissions(pending_images, pending_samplers);
-    V2Ready::CollectModifiedRegisteredImages(
-        modified_images,
-        [](void* rast_ptr, u32 idx, u64 uid) noexcept -> bool {
+    const auto is_active_target =
+        +[](void* rast_ptr, u32 idx, u64 uid) noexcept -> bool {
             auto* self = static_cast<Rasterizer*>(rast_ptr);
             const VideoCore::Image* img =
                 self->texture_cache.TryGetImage(VideoCore::ImageId{idx}, uid);
@@ -1096,8 +1095,12 @@ u32 Rasterizer::PublishReadyResources() {
                 }
             }
             return true;
-        },
-        this);
+        };
+    // D1 can carry a pass through to the next batch without an intervening inline publish.
+    // Refresh its targets' sampled descriptors here. publish_image still leaves the active
+    // attachment layout alone and requeues the transition for after the pass.
+    V2Ready::CollectModifiedRegisteredImages(
+        modified_images, republish_active_targets ? nullptr : is_active_target, this);
     if (pending_images.empty() && pending_samplers.empty() && modified_images.empty()) {
         return 0;
     }

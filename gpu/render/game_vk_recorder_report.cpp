@@ -1048,7 +1048,7 @@ bool BatchAcrossReadyWork() noexcept {
 bool PreDispatchEnabled() noexcept {
     static const bool enabled =
         bb_env_on("BB_GAME_VK_DIRECT_PREDISPATCH") ||
-        (bb_env_off("BB_GAME_VK_DIRECT_SAFE_PASS_END") &&
+        (!bb_env_on("BB_GAME_VK_DIRECT_SAFE_PASS_END") &&
          !bb_env_off("BB_GAME_VK_DIRECT_PREDISPATCH"));
     return enabled;
 }
