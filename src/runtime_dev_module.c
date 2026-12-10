@@ -37,11 +37,11 @@ static pthread_once_t dev_loaded = PTHREAD_ONCE_INIT;
 static DevExport dev_exports[DEV_MAX_EXPORTS];
 static size_t dev_count;
 
-void bine_dev_register_module(const char *name, uint32_t version) {
+BINE_DEV_MODULE_EXPORT void bine_dev_register_module(const char *name, uint32_t version) {
     printf("Dev module: %s (version %u) registered\n", name, (unsigned)version);
 }
 
-void bine_dev_register_export(const char *module, const char *symbol, void *function) {
+BINE_DEV_MODULE_EXPORT void bine_dev_register_export(const char *module, const char *symbol, void *function) {
     if (!module || !symbol || !function) return;
     pthread_mutex_lock(&dev_lock);
     size_t at = dev_count;
@@ -59,7 +59,7 @@ void bine_dev_register_export(const char *module, const char *symbol, void *func
     pthread_mutex_unlock(&dev_lock);
 }
 
-void bine_dev_log_stub(const char *module, const char *symbol) {
+BINE_DEV_MODULE_EXPORT void bine_dev_log_stub(const char *module, const char *symbol) {
     pthread_mutex_lock(&dev_lock);
     for (size_t i = 0; i < dev_count; ++i) {
         if (strcmp(dev_exports[i].symbol, symbol)) continue;

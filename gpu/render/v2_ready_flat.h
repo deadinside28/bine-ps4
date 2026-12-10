@@ -11,7 +11,13 @@
 #include <span>
 
 #include "common/types.h"
+#ifndef BINE_DIRECT_BINDLESS_STANDALONE_TEST
 #include "render/shader_v2.h"
+#else
+namespace Vulkan::ShaderV2 {
+struct DescriptorBinding;
+} // namespace Vulkan::ShaderV2
+#endif
 #include "render/v2_bind_tables.h"
 #include "shader/abi_v2/ready.h"
 

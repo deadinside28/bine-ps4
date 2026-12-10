@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
 // VirtualQuery cost inside a large uniform section view: RegionSize is the run of pages with the
 // same attributes from the address on, which the kernel finds by walking them.
 #define WIN32_LEAN_AND_MEAN

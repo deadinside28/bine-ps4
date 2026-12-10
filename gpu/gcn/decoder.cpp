@@ -324,7 +324,7 @@ void DecodeDS(GcnInst& inst, u64 word) {
     auto& ds = inst.control.ds;
     ds = ControlOf<InstControlDS>(word);
     const auto is = [&inst](std::initializer_list<Opcode> opcodes) {
-        return std::ranges::contains(opcodes, inst.opcode);
+        return std::ranges::find(opcodes, inst.opcode) != opcodes.end();
     };
     const auto& format = FormatOf(InstEncoding::DS, op);
     ds.dual = is({Opcode::DS_WRITE2_B32, Opcode::DS_WRXCHG2_RTN_B32, Opcode::DS_READ2_B32,

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Cheat-Engine-style search in the running game (bb-probe) for a value that changes only while the
 // player does something (the character creator's model turned with the stick): read from outside
 // with ReadProcessMemory, candidates kept in a file between passes.

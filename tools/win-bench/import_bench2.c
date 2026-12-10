@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Host memory import of 320 MiB resident pages by memory type and allocate flags: which of the
 // game's choices (host-cached type, device address) makes the import 10x slower than the plain one.
 #define WIN32_LEAN_AND_MEAN

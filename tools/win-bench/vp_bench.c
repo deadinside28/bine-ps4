@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
 // VirtualProtect cost on a section view: plain, then imported by the GPU
 // (VK_EXT_external_memory_host), as bbport's guest memory on Windows.
 #define WIN32_LEAN_AND_MEAN

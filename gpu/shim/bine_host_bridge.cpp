@@ -2,6 +2,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "shim/bine_host_bridge.h"
 
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+extern "C" {
+__attribute__((weak)) void bine_core_host_register_guest_memory(const BineGuestMemoryOps* ops);
+__attribute__((weak)) void bine_core_host_register_mod_host(const BineModHostOps* ops);
+__attribute__((weak)) void bine_core_host_register_game_hints(const BineGameHints* hints);
+__attribute__((weak)) void bine_core_host_register_runtime_services(const BineRuntimeServices* svc);
+}
+#endif
+
 namespace BineHost {
 namespace detail {
 
@@ -79,6 +88,11 @@ void RegisterGuestMemory(const BineGuestMemoryOps* ops) noexcept {
         detail::g_default_guest_memory = copy;
         detail::g_guest_memory.store(&detail::g_default_guest_memory, std::memory_order_release);
     }
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+    if (bine_core_host_register_guest_memory != nullptr) {
+        bine_core_host_register_guest_memory(ops);
+    }
+#endif
 }
 
 void RegisterModHost(const BineModHostOps* ops) noexcept {
@@ -93,6 +107,11 @@ void RegisterModHost(const BineModHostOps* ops) noexcept {
         detail::g_default_mod_host = copy;
         detail::g_mod_host.store(&detail::g_default_mod_host, std::memory_order_release);
     }
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+    if (bine_core_host_register_mod_host != nullptr) {
+        bine_core_host_register_mod_host(ops);
+    }
+#endif
 }
 
 void RegisterGameHints(const BineGameHints* hints) noexcept {
@@ -107,6 +126,11 @@ void RegisterGameHints(const BineGameHints* hints) noexcept {
         detail::g_default_game_hints = copy;
         detail::g_game_hints.store(&detail::g_default_game_hints, std::memory_order_release);
     }
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+    if (bine_core_host_register_game_hints != nullptr) {
+        bine_core_host_register_game_hints(hints);
+    }
+#endif
 }
 
 void RegisterRuntimeServices(const BineRuntimeServices* svc) noexcept {
@@ -123,6 +147,11 @@ void RegisterRuntimeServices(const BineRuntimeServices* svc) noexcept {
         detail::g_runtime_services.store(&detail::g_default_runtime_services,
                                          std::memory_order_release);
     }
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+    if (bine_core_host_register_runtime_services != nullptr) {
+        bine_core_host_register_runtime_services(svc);
+    }
+#endif
 }
 
 void RegisterCoreApi(const BineCoreApi* api) noexcept {

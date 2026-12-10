@@ -16,9 +16,21 @@
 #include "common/types.h"
 #include "gcn/regs_raster.h"
 #include "shader/abi_v2/bindings.h"
-#include "shader/v2/plan/motion_plan.h"
 #include "shader/v2/plan/plan.h"
+#if __has_include("shader/v2/plan/motion_plan.h")
+#include "shader/v2/plan/motion_plan.h"
 #include "shader/v2/plan/upscale_hints.h"
+#else
+namespace GcnV2::Plan {
+using CameraLayout = Ps4Abi::CameraLayout;
+using Ps4Abi::CameraLayoutName;
+using MotionPlan = Ps4Abi::MotionPlan;
+using VsRole = Ps4Abi::VsRole;
+using PsMaterialClass = Ps4Abi::PsMaterialClass;
+using Ps4Abi::PsMaterialClassName;
+using UpscaleHints = Ps4Abi::UpscaleHints;
+} // namespace GcnV2::Plan
+#endif
 
 namespace Shader {
 struct Info;

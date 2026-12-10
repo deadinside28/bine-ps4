@@ -206,7 +206,7 @@ template <typename HostImg>
     return pipe;
 }
 
-[[nodiscard]] constexpr vk::WriteDescriptorSet ImageWrite(u32 binding, vk::DescriptorType kind,
+[[nodiscard]] inline vk::WriteDescriptorSet ImageWrite(u32 binding, vk::DescriptorType kind,
                                                           const vk::DescriptorImageInfo* info) noexcept {
     vk::WriteDescriptorSet w{};
     w.dstBinding = binding;
@@ -216,7 +216,7 @@ template <typename HostImg>
     return w;
 }
 
-[[nodiscard]] constexpr vk::WriteDescriptorSet BufferWrite(u32 binding, vk::DescriptorType kind,
+[[nodiscard]] inline vk::WriteDescriptorSet BufferWrite(u32 binding, vk::DescriptorType kind,
                                                            const vk::DescriptorBufferInfo* info) noexcept {
     vk::WriteDescriptorSet w{};
     w.dstBinding = binding;
@@ -247,7 +247,7 @@ template <typename HostImg>
     return cp;
 }
 
-[[nodiscard]] constexpr vk::ImageMemoryBarrier2 MakeImageBarrier2(
+[[nodiscard]] inline vk::ImageMemoryBarrier2 MakeImageBarrier2(
     vk::Image image, vk::ImageAspectFlags aspect, vk::ImageLayout from_layout,
     vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access, vk::ImageLayout to_layout,
     vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access,

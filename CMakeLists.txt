@@ -132,7 +132,7 @@ if (NOT miniz_FOUND)
     FetchContent_MakeAvailable(miniz)
     # libbine_ps4.so links this static library: it must be position independent (distro gcc does
     # not default to PIC for static libs; the Nix toolchain hid this).
-    set_target_properties(miniz PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    set_target_properties(miniz PROPERTIES POSITION_INDEPENDENT_CODE ON SYSTEM ON C_VISIBILITY_PRESET hidden)
     if (NOT TARGET miniz::miniz)
         add_library(miniz::miniz ALIAS miniz)
     endif()
@@ -241,7 +241,12 @@ add_library(bine_ps4 SHARED
     ${CP_ONLY_SOURCES}
     ${GCN_SOURCES})
 add_dependencies(bine_ps4 ps4_shaders)
-set_target_properties(bine_ps4 PROPERTIES POSITION_INDEPENDENT_CODE ON OUTPUT_NAME "bine_ps4")
+set_target_properties(bine_ps4 PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    OUTPUT_NAME "bine_ps4")
 target_include_directories(bine_ps4 PRIVATE
     ${BINE_SDK_INCLUDE_DIR}
     gpu
@@ -264,7 +269,12 @@ endif()
 target_compile_definitions(bine_ps4 PRIVATE BINE_STANDALONE_PS4 BOOST_ASIO_STANDALONE NDEBUG)
 target_compile_options(bine_ps4 PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
 if (NOT WIN32)
-    target_link_options(bine_ps4 PRIVATE -Wl,--no-undefined)
+    set_property(TARGET bine_ps4 APPEND PROPERTY
+        LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_ps4.map")
+    target_link_options(bine_ps4 PRIVATE
+        -Wl,--no-undefined
+        -Wl,-Bsymbolic-functions
+        "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_ps4.map")
 endif()
 target_link_libraries(bine_ps4 PRIVATE Boost::headers magic_enum::magic_enum tsl::robin_map
     PkgConfig::XXHASH PkgConfig::SDL3 PkgConfig::FFMPEG miniz::miniz Zydis::Zydis fmt::fmt
@@ -276,6 +286,7 @@ if (BINE_PS4_BUILD_RUNTIME)
     file(GLOB ATRAC9_SOURCES CONFIGURE_DEPENDS third_party/LibAtrac9/C/src/*.c)
     add_library(bine_ps4_atrac9 STATIC ${ATRAC9_SOURCES})
     set_target_properties(bine_ps4_atrac9 PROPERTIES
+        C_VISIBILITY_PRESET hidden
         C_STANDARD 99
         C_EXTENSIONS ON
         POSITION_INDEPENDENT_CODE ON)
@@ -328,6 +339,9 @@ if (BINE_PS4_BUILD_RUNTIME)
     target_compile_definitions(bine_ps4 PRIVATE BINE_PS4_HAS_RUNTIME=1)
     target_include_directories(bine_ps4 PRIVATE src)
     target_link_libraries(bine_ps4 PRIVATE bine_ps4_runtime)
+    if (NOT WIN32)
+        target_link_options(bine_ps4 PRIVATE -Wl,-u,bine_dev_register_export)
+    endif()
 endif()
 
 set(_bine_ps4_full_engine OFF)
@@ -514,7 +528,8 @@ if (_bine_ps4_full_engine)
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/cp
         ${BBGPU_SHADER_INCLUDE}
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/gcn/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include
+        ${SPIRV_HEADERS_INCLUDE_DIR})
     target_compile_definitions(bine_ps4_shader PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
     target_compile_options(bine_ps4_shader PRIVATE -fno-omit-frame-pointer -Wno-deprecated-declarations -Wno-missing-field-initializers)
     target_link_libraries(bine_ps4_shader PUBLIC
@@ -979,7 +994,7 @@ if (NOT TARGET Vulkan::Headers)
     find_package(Vulkan REQUIRED)
 endif()
 
-if (NOT TARGET bine::core)
+if ((_bine_ps4_full_engine OR BINE_CORE_DIR) AND NOT TARGET bine::core)
     find_package(BineCore CONFIG QUIET)
 endif()
 if (TARGET bine::core)
@@ -1008,7 +1023,9 @@ target_link_libraries(wave5-direct-submit-and-zcp-pool-test PRIVATE
     Threads::Threads
     Vulkan::Headers
     ${BINE_PS4_RENDER_ABI_LIBS})
-add_test(NAME wave5-direct-submit-and-zcp-pool-test COMMAND wave5-direct-submit-and-zcp-pool-test)
+if (TARGET bine::core)
+    add_test(NAME wave5-direct-submit-and-zcp-pool-test COMMAND wave5-direct-submit-and-zcp-pool-test)
+endif()
 
 add_executable(wave5-inline-eop-dma-target-dir-test
     tests/test_wave5_inline_eop_dma_target_dir.cpp
@@ -1063,7 +1080,9 @@ target_include_directories(wave6-zero-overhead-primary-pool-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
 target_link_libraries(wave6-zero-overhead-primary-pool-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads ${BINE_PS4_RENDER_ABI_LIBS})
-add_test(NAME wave6-zero-overhead-primary-pool-test COMMAND wave6-zero-overhead-primary-pool-test)
+if (TARGET bine::core)
+    add_test(NAME wave6-zero-overhead-primary-pool-test COMMAND wave6-zero-overhead-primary-pool-test)
+endif()
 
 add_executable(wave7b-async-submit-present-test
     tests/test_wave7b_async_submit_present.cpp
@@ -1083,7 +1102,9 @@ target_link_libraries(wave7b-async-submit-present-test PRIVATE
     Threads::Threads
     Vulkan::Headers
     ${BINE_PS4_RENDER_ABI_LIBS})
-add_test(NAME wave7b-async-submit-present-test COMMAND wave7b-async-submit-present-test)
+if (TARGET bine::core)
+    add_test(NAME wave7b-async-submit-present-test COMMAND wave7b-async-submit-present-test)
+endif()
 
 add_executable(wave6-direct-hle-no-pm4-test
     tests/test_wave6_direct_hle_no_pm4.cpp
@@ -1130,7 +1151,8 @@ else()
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/gcn/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include
+        ${SPIRV_HEADERS_INCLUDE_DIR})
     target_link_libraries(wave6-direct-bindless-no-prep-test PRIVATE
         Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
 endif()
@@ -1162,7 +1184,8 @@ else()
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/gcn/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include
+        ${SPIRV_HEADERS_INCLUDE_DIR})
     target_link_libraries(wave7b-session-flags-fast-env-test PRIVATE
         Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
 endif()
@@ -1225,7 +1248,9 @@ target_link_libraries(wave9a-eop-flip-latency-test PRIVATE
     fmt::fmt
     Threads::Threads
     ${BINE_PS4_RENDER_ABI_LIBS})
-add_test(NAME wave9a-eop-flip-latency-test COMMAND wave9a-eop-flip-latency-test)
+if (TARGET bine::core)
+    add_test(NAME wave9a-eop-flip-latency-test COMMAND wave9a-eop-flip-latency-test)
+endif()
 
 add_executable(wave9b-vblank-deadline-test
     tests/test_wave9b_vblank_deadline.cpp
@@ -1282,11 +1307,14 @@ else()
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
         ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/gcn/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include
+        ${SPIRV_HEADERS_INCLUDE_DIR})
     target_link_libraries(wave9c-submit-latency-and-dedup-test PRIVATE
         Boost::headers fmt::fmt Vulkan::Headers PkgConfig::XXHASH Threads::Threads ${BINE_PS4_RENDER_ABI_LIBS})
 endif()
-add_test(NAME wave9c-submit-latency-and-dedup-test COMMAND wave9c-submit-latency-and-dedup-test)
+if (TARGET bbgpu OR TARGET bine::core)
+    add_test(NAME wave9c-submit-latency-and-dedup-test COMMAND wave9c-submit-latency-and-dedup-test)
+endif()
 
 if (TARGET bbgpu)
     add_executable(dgpu-200fps-fixes-test

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Cost of importing host memory into Vulkan (VK_EXT_external_memory_host) by size, untouched and
 // touched pages, as the runtime's heap pieces (320 MiB) are imported when the game's heap grows.
 #define WIN32_LEAN_AND_MEAN
