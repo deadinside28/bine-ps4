@@ -37,6 +37,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/shader_v2.h"
+#include "render/worker_command_stream.h"
 #include "render/v2_ready_ce_ring.h"
 #include "render/v2_ready_cpu.h"
 #include "render/v2_ready_index_block.h"
@@ -619,10 +620,14 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
                 s.image_views[base + w] = view_handle;
                 TagImageLocked(s, base + w, image_id, image_uid);
                 NoteBucketDirty(s.dirty_image_buckets, bucket);
-                if (slot_changed && (PartialTexFixEnabled() || DccBarrierFixEnabled())) {
+                if (slot_changed && (PartialTexFixEnabled() || DccBarrierFixEnabled() ||
+                                     GameVkDirect::ReadyStableSampledLayoutEnabled())) {
                     static const bool no_layout_rebind_bump =
                         !bb_env_off("BB_V2_READY_NO_LAYOUT_REBIND_BUMP");
-                    const bool same_view_relayout =
+                    // A host-prepared D1 row embeds the slot, so a change must invalidate it
+                    // even if both descriptors name the same VkImageView.
+                    const bool suppress_legacy_relayout =
+                        !GameVkDirect::ReadyStableSampledLayoutEnabled() &&
                         no_layout_rebind_bump && old_bindless != 0u && bindless_index != 0u &&
                         view_handle != 0ull && old_view == view_handle &&
                         old_tag == image_id && same_uid;
@@ -633,7 +638,7 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
                         BbResources::ReadyValues::NoteImageWritten(image_id.index);
                     }
                     BbResources::ReadyValues::NoteMemoEpoch();
-                    if (!suppress_rebind_gen && !same_view_relayout) {
+                    if (!suppress_rebind_gen && !suppress_legacy_relayout) {
                         s.image_rebind_gen.fetch_add(1u, std::memory_order_release);
                     }
                 }

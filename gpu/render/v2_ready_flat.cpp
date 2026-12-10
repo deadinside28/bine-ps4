@@ -18,6 +18,7 @@
 #include "render/v2_ready.h"
 #include "render/v2_ready_ce_ring.h"
 #include "render/v2_ready_reads.h"
+#include "render/worker_command_stream.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
 #include "shader/frontend/fetch_shader.h"
@@ -705,7 +706,8 @@ u64 ResolveSnapshot(VideoCore::BufferCache& buffer_cache) noexcept {
     h ^= key.valid * 0xC2B2AE3D27D4EB4Full;
     h ^= key.source * 0xBF58476D1CE4E5B9ull;
     h ^= key.inv * 0x94D049BB133111EBull;
-    if (PartialTexFixEnabled() || DccBarrierFixEnabled()) {
+    if (PartialTexFixEnabled() || DccBarrierFixEnabled() ||
+        GameVkDirect::ReadyStableSampledLayoutEnabled()) {
         h ^= ImageRebindGeneration() * 0xD6E8FEB86659FD93ull;
     }
     return h ^ (h >> 31);

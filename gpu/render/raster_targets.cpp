@@ -1420,20 +1420,30 @@ void Rasterizer::BindDepthAttachment(RenderState& bine_state, bool bine_reduced,
                                                     : vk::ImageLayout::eDepthAttachmentOptimal)
                                  : bine_stencilWrite
                                        ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
-                                       : bine_hasStencil
-                                             ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-                                             : vk::ImageLayout::eDepthReadOnlyOptimal;
+                                       : GameVkDirect::ReadOnlyDepthAttachmentLayout(
+                                             bine_hasStencil,
+                                             GameVkDirect::ReadyStableSampledLayoutEnabled());
     if (!bine_reduced) {
-        const vk::AccessFlags2 bine_depthAccess =
+        vk::AccessFlags2 bine_depthAccess =
             (bine_isDepthClear || bine_isStencilClear)
                 ? (vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
                    vk::AccessFlagBits2::eDepthStencilAttachmentRead)
                 : GameVkDirect::SelectDepthAttachmentTransitAccess(
                       bine_layout, GameVkDirect::VkNarrowBarriersEnabled());
-        bine_needsBarrier |= runtime.Transit(&bine_image, bine_layout,
-                                         vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                                             vk::PipelineStageFlagBits2::eLateFragmentTests,
-                                         bine_depthAccess, bine_desc.view_info.range);
+        vk::PipelineStageFlags2 bine_depthStage = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                                  vk::PipelineStageFlagBits2::eLateFragmentTests;
+        if (bine_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal &&
+            GameVkDirect::ReadyStableSampledLayoutEnabled() && V2Ready::Available()) {
+            // A Ready span can sample the depth view while testing against the attachment.
+            // Make the last depth write visible to the shader as well as the attachment tests.
+            bine_depthStage = vk::PipelineStageFlagBits2::eAllGraphics;
+            bine_depthAccess |= vk::AccessFlagBits2::eShaderRead;
+            if (!GameVkDirect::VkReadonlyStoreNoneEnabled()) {
+                bine_depthAccess |= vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+            }
+        }
+        bine_needsBarrier |= runtime.Transit(&bine_image, bine_layout, bine_depthStage,
+                                            bine_depthAccess, bine_desc.view_info.range);
     }
     bine_state.width = std::min<u32>(bine_state.width, bine_image.info.size.width);
     bine_state.height = std::min<u32>(bine_state.height, bine_image.info.size.height);

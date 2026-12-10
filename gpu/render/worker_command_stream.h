@@ -43,6 +43,15 @@ class PrimaryFixupPool;
 [[nodiscard]] bool VkReadonlyStoreNoneEnabled() noexcept;
 [[nodiscard]] bool VkNarrowBarriersEnabled() noexcept;
 [[nodiscard]] bool VkPreserveDccEnabled() noexcept;
+[[nodiscard]] bool ReadyStableSampledLayoutEnabled() noexcept;
+
+[[nodiscard]] constexpr vk::ImageLayout ReadOnlyDepthAttachmentLayout(
+    bool has_stencil, bool stable_sampled_layout) noexcept {
+    // Ready publishes depth samples in DepthStencilReadOnlyOptimal, including depth-only views.
+    // The attachment and sampled image can share that layout for read-only depth tests.
+    return has_stencil || stable_sampled_layout ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                                : vk::ImageLayout::eDepthReadOnlyOptimal;
+}
 
 /// Re-reads primary stream and Wave 8 Vulkan barrier/DCC/store-op switches after environment
 /// changes in standalone unit tests (calling bb_env_invalidate_cache() first).
@@ -761,8 +770,8 @@ inline void FlushPrimaryStreamDeferredEops(WorkerCommandStream& stream,
         const vk::ImageLayout layout =
             depth_writable ? (entry.has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
                                                 : vk::ImageLayout::eDepthAttachmentOptimal)
-                           : (entry.has_stencil ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-                                                : vk::ImageLayout::eDepthReadOnlyOptimal);
+                           : ReadOnlyDepthAttachmentLayout(entry.has_stencil,
+                                                           ReadyStableSampledLayoutEnabled());
         out_desc.image = entry.image;
         out_desc.image_view = entry.image_view;
         out_desc.format = entry.format;
