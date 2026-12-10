@@ -58,6 +58,10 @@ public:
     /// This frame's object motion image (after RecordMotion), for the debug view; or null.
     vk::ImageView ObjectMotionView() const noexcept;
     vk::Image ObjectMotionImage(u32 width, u32 height) const noexcept;
+    /// Prepare this frame's object motion image for reading at `width` x `height` (transitions to
+    /// eGeneral). Outputs null handles when disabled or not written at that size.
+    bool PrepareObjectMotion(u32 width, u32 height, vk::Image& out_image,
+                             vk::ImageView& out_view) const noexcept;
 
     void SetJitter(std::array<float, 2> value) noexcept {
         previous_jitter = jitter;

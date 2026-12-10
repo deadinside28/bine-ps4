@@ -12,8 +12,11 @@
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
 #include "render/worker_command_stream.h"
+#include "shader/runtime_info.h"
 #include "textures/image.h"
 #include "textures/texture_cache.h"
+#include "upscale/vk_camera_motion.h"
+#include "upscale/vk_object_motion.h"
 #include "upscale/vk_scene_resolution.h"
 #include "upscale/vk_temporal_upscaler.h"
 #include "vulkan/instance.h"
@@ -143,6 +146,67 @@ void TestSceneTargetsWithLiveVulkanIfAvailable() {
     // Reset back to native.
     assert(targets.SetSize({1920, 1080}));
     assert(!targets.Reduced());
+
+    // ObjectMotion + CameraMotion::PrepareObjectMotion round-trip.
+    auto& s = BbSettings::Get();
+    const int saved_upscaler = s.upscaler.load();
+    const bool saved_obj = s.object_motion.load();
+    s.upscaler = BbSettings::UpscalerFsr3;
+    s.object_motion = true;
+
+    alignas(VideoCore::TextureCache)
+        std::array<std::uint8_t, sizeof(VideoCore::TextureCache)> dummy_tc{};
+    auto& tc = *reinterpret_cast<VideoCore::TextureCache*>(dummy_tc.data());
+
+    Vulkan::ObjectMotion obj_motion{*instance, scheduler};
+    Vulkan::CameraMotion cam_motion{*instance, scheduler, tc, rt};
+    cam_motion.SetObjectMotion(&obj_motion);
+
+    if (obj_motion.Enabled()) {
+        assert(Shader::MotionVectors::params_address != 0);
+        assert(Shader::MotionVectors::positions_address != 0);
+
+        obj_motion.OnFrameStart();
+
+        Vulkan::ObjectMotion::DrawInfo draw{};
+        draw.shader = 0x1111222233334444ull;
+        draw.geometry = 0x5555666677778888ull;
+        draw.indices = 0x90001000ull;
+        draw.topology = 0x1234ull;
+        draw.instance_data = 0x5678ull;
+        draw.index_count = 36;
+        draw.instances = 1;
+        draw.vertices = {10, 24};
+        const u32 param_idx = obj_motion.PrepareDraw(draw, {1.0f, 2.0f, 3.0f, true});
+        assert(param_idx > 0);
+
+        Vulkan::RenderState state{};
+        obj_motion.Attach(state, 1280, 720);
+        constexpr u32 slot = Shader::MotionVectors::Output;
+        assert(state.num_color_attachments > slot);
+        assert(state.color_attachments[slot].image_view);
+        assert(state.color_attachments[slot].is_clear == 1u);
+
+        obj_motion.RestoreClear(1280, 720);
+        Vulkan::RenderState state2{};
+        obj_motion.Attach(state2, 1280, 720);
+        assert(state2.color_attachments[slot].is_clear == 1u);
+
+        // Wrong size must return false with null handles.
+        vk::Image bad_img{};
+        vk::ImageView bad_view{};
+        assert(!cam_motion.PrepareObjectMotion(640, 360, bad_img, bad_view));
+        assert(!bad_img && !bad_view);
+
+        // Matching size must return true with valid handles.
+        vk::Image ok_img{};
+        vk::ImageView ok_view{};
+        assert(cam_motion.PrepareObjectMotion(1280, 720, ok_img, ok_view));
+        assert(ok_img && ok_view);
+    }
+
+    s.upscaler = saved_upscaler;
+    s.object_motion = saved_obj;
 }
 
 } // namespace
