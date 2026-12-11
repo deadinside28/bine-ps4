@@ -340,7 +340,10 @@ void TestShaderScanner(const std::filesystem::path& tmp_dir) {
     Expect(!run1.cache_hit, "Run1 is cold start (cache_hit=0)");
     ExpectEq(run1.programs_scanned, 4, "Run1 scanned 4 unique programs");
     ExpectEq(run1.frontend_warmed, 4, "Run1 warmed 4 FrontEnd entries");
-    ExpectEq(run1.spirv_compiled, 4, "Run1 compiled 4 SPIR-V modules");
+    const bool fragment_motion =
+        bb_env_on("BB_PRECOMPILE_MOTION_VARIANTS") && !bb_env_on("BB_V2_REFUSE_FS_MOTION");
+    ExpectEq(run1.spirv_compiled, fragment_motion ? 5 : 4,
+             "Run1 compiled the base modules and the enabled fragment motion variant");
     ExpectEq(run1.compute_compiled, 1, "Run1 compiled 1 CS module");
     ExpectEq(run1.gpl_states_loaded, 0, "Run1 loaded 0 gpl_states.bin entries");
     if (has_gpl_gpu) {

@@ -108,7 +108,7 @@ public:
                     const FragmentStageInfo* fragment, const Inject::Program* injection,
                     const BindlessInfo* bindless, bool bindless_all, bool table,
                     bool table_draw_id, const ReadyInfo* ready,
-                    const Ps4Abi::UpscaleHints* upscale);
+                    const Ps4Abi::UpscaleHints* upscale, u32 sparse_page_shift = 0);
 
     [[nodiscard]] static BineSpirvCustomEmitterVtable MakeVtable() noexcept;
 
@@ -350,6 +350,7 @@ private:
 
     // Paged buffers (spirv_paged.cpp)
     [[nodiscard]] bool IsDynamicComputeSlot(u32 slot) const noexcept;
+    [[nodiscard]] bool IsDynamicBdaLoadSlot(u32 slot) const noexcept;
     Sirit::Id BdaPageTableVar();
     Sirit::Id PagedRecordWord(u32 slot, u32 word);
     Sirit::Id PagedLoadWord(const Ir::Inst& inst, u32 slot, Sirit::Id byte_address);
@@ -584,7 +585,9 @@ private:
     std::vector<u8> paged_slots_;
     std::vector<u8> dynamic_slots_;
     bool has_dynamic_bda_ = false;
+    u32 sparse_page_shift_ = 0;
     Sirit::Id bda_pagetable_var_{};
+    Sirit::Id dynamic_sampler_var_{};
     Sirit::Id ready_read_fn_{};
     Sirit::Id ready_read_vec_fn_{};
     Sirit::Id ready_page_base_fn_{};

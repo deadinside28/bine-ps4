@@ -27,6 +27,32 @@ void FillColorConstants(std::span<u32> values,
     }
 }
 
+void FillCanonicalColorConstants(
+    std::span<u32> values,
+    const std::array<PsColorBuffer, MaxColorBuffers>& color_buffers,
+    u32 active_mrt_mask) {
+    std::ranges::fill(values, 0u);
+    for (u32 cb = 0; cb < MaxColorBuffers; ++cb) {
+        if (((active_mrt_mask >> cb) & 1u) != 0u) {
+            const auto& color = color_buffers[cb];
+            for (u32 component = 0; component < 4; ++component) {
+                values[ColorSwizzleSpecId(cb, component)] = u32(color.swizzle.array[component]);
+            }
+            values[ColorExportFormatSpecId(cb)] = u32(color.export_format);
+            values[ColorConversionSpecId(cb)] = u32(color.num_conversion);
+            values[ColorSelfScaleSpecId(cb)] = color.blend_self_scale ? 1u : 0u;
+        } else {
+            for (u32 component = 0; component < 4; ++component) {
+                values[ColorSwizzleSpecId(cb, component)] =
+                    u32(::Gcn::IdentityMapping.array[component]);
+            }
+            values[ColorExportFormatSpecId(cb)] = u32(::Gcn::ShaderExportFormat::ABGR_32);
+            values[ColorConversionSpecId(cb)] = u32(::Gcn::NumberConversion::None);
+            values[ColorSelfScaleSpecId(cb)] = 0u;
+        }
+    }
+}
+
 void NormalizeRuntimeInfo(RuntimeInfo& runtime_info) {
     if (!Enabled() || runtime_info.hw_stage != HwStage::Fragment) {
         return;

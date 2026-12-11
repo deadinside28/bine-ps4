@@ -356,23 +356,75 @@ void Bootstrap() {
     (void)registered;
 }
 
+std::array<u32, 4> DefaultFallbackSamplerWords() noexcept {
+    ::Gcn::Sampler sharp{};
+    sharp.clamp_x = ::Gcn::ClampMode::ClampLastTexel;
+    sharp.clamp_y = ::Gcn::ClampMode::ClampLastTexel;
+    sharp.clamp_z = ::Gcn::ClampMode::ClampLastTexel;
+    sharp.depth_compare_func = ::Gcn::DepthCompare::LessEqual;
+    sharp.max_lod = 0xFFFu;
+    sharp.xy_mag_filter = ::Gcn::Filter::Bilinear;
+    sharp.xy_min_filter = ::Gcn::Filter::Bilinear;
+    sharp.mip_filter = ::Gcn::MipFilter::Linear;
+    std::array<u32, 4> words{};
+    std::memcpy(words.data(), &sharp, sizeof(words));
+    return words;
+}
+
+bool HasDynamicBufferWriteInIr(const GcnV2::Ps4Abi::IrProgram* ir,
+                               const GcnV2::Plan::Plan& plan) noexcept {
+    if (ir == nullptr) {
+        return false;
+    }
+    const u32 bcount = ir->BlockCount();
+    const u32 mcount = ir->MemCount();
+    for (u32 bi = 0; bi < bcount; ++bi) {
+        const u32 icount = ir->Block(bi).inst_count;
+        for (u32 ii = 0; ii < icount; ++ii) {
+            const auto inst = ir->Inst(bi, ii);
+            if (inst.imm >= mcount) {
+                continue;
+            }
+            const auto mem = ir->Mem(inst.imm);
+            if (mem.kind != GcnV2::Ps4Abi::MemKind::BufferStore &&
+                mem.kind != GcnV2::Ps4Abi::MemKind::BufferAtomic) {
+                continue;
+            }
+            const u32 slot =
+                inst.imm < plan.node_slots.size() ? plan.node_slots[inst.imm] : GcnV2::Plan::NoSlot;
+            if (slot == GcnV2::Plan::NoSlot) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
                   GcnV2::Spirv::Stage stage, bool writable_on, std::string& reason,
                   const GcnV2::Ps4Abi::IrProgram* ir = nullptr,
-                  bool ready_dynamic_bda = false) {
+                  bool allow_dynamic_bda = false,
+                  bool allow_dynamic_sampler = false) {
     // The draw-time binder rebuilds a sharp from the flattened user data and binds a Vulkan
     // sampled image, sampler or storage buffer (a read V#: the module addresses it from the
     // sharp's base address). A written V# needs the old path's write tracking, a formatted V#
     // its draw-time format, a constant table a guest range, shared/GDS memory a backing buffer:
     // those stay on the old path until each has its own binder.
     if (!plan.dynamic.empty()) {
-        const bool dynamic_bda_ok =
-            ready_dynamic_bda &&
-            std::all_of(plan.dynamic.begin(), plan.dynamic.end(), [](const auto& dyn) {
-                return dyn.kind == GcnV2::Plan::ResourceKind::Constant ||
-                       dyn.kind == GcnV2::Plan::ResourceKind::Buffer;
+        const bool no_dyn_write = !HasDynamicBufferWriteInIr(ir, plan);
+        const bool dynamic_ok =
+            no_dyn_write &&
+            std::all_of(plan.dynamic.begin(), plan.dynamic.end(), [&](const auto& dyn) {
+                if (dyn.kind == GcnV2::Plan::ResourceKind::Constant ||
+                    dyn.kind == GcnV2::Plan::ResourceKind::Buffer) {
+                    return allow_dynamic_bda;
+                }
+                if (dyn.kind == GcnV2::Plan::ResourceKind::Sampler) {
+                    return allow_dynamic_sampler;
+                }
+                return false;
             });
-        if (!dynamic_bda_ok) {
+        if (!dynamic_ok) {
             reason = "plan_dynamic";
             return false;
         }
@@ -406,6 +458,26 @@ bool BindablePlan(const GcnV2::Plan::Plan& plan, bool needs_buffer_offsets,
             (VsharpBind::IsElidedHullFactorResource(resource, stage) ||
              (ir != nullptr &&
               GcnV2::Spirv::IsLoweredStageBufferResource(*ir, plan, stage, resource.slot)));
+        if (!lowered_stage_io && allow_dynamic_bda &&
+            GcnV2::Spirv::IsDynamicReadOnlyGraphicsPlanResource(resource)) {
+            continue;
+        }
+        if (resource.kind == ResourceKind::Sampler && allow_dynamic_sampler &&
+            GcnV2::Spirv::IsDynamicSamplerPlanResource(resource)) {
+            if ((resource.sampler_edits & GcnV2::Plan::SamplerEditAnisoOffAtLod0) != 0) {
+                const u32 img_slot =
+                    (resource.dfmt != 0u && resource.dfmt != 0xFFFFu) ? u32(resource.dfmt - 1u)
+                                                                      : GcnV2::Plan::NoSlot;
+                if (img_slot >= plan.resources.size() ||
+                    plan.resources[img_slot].kind != ResourceKind::Image ||
+                    plan.resources[img_slot].dwords < 4 ||
+                    plan.resources[img_slot].source_count < 4) {
+                    reason = "plan_sampler_tlod";
+                    return false;
+                }
+            }
+            continue;
+        }
         if (resource.kind == ResourceKind::Buffer) {
             // A lowered stage-I/O buffer emits no descriptor, but the emitter's dense
             // buffer_ordinal still counts it, so the cap must count it too.
@@ -1280,7 +1352,8 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
                    const GcnV2::Spirv::TessellationInfo* tess,
                    const GcnV2::Spirv::GeometryInfo* geometry, bool multistage,
                    const GcnV2::Spirv::ReadyInfo* ready,
-                   std::optional<bool> vsharp_writable_override) {
+                   std::optional<bool> vsharp_writable_override,
+                   u32 sparse_page_shift) {
     const bool writable_on = vsharp_writable_override.value_or(VsharpWritableOn());
     Generated result;
     result.user_data_binding = user_data_binding;
@@ -1417,10 +1490,14 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     options.program_hash = info.pgm_hash;
     options.table_writable = writable_on;
     options.table_fmt_null = VsharpFmtNullOn();
+    options.sparse_page_shift = sparse_page_shift;
     GcnV2::Spirv::ReadyInfo effective_ready{};
     if (ready != nullptr) {
         effective_ready = *ready;
         options.ready = &effective_ready;
+        if (options.sparse_page_shift == 0 && ready->page_shift != 0) {
+            options.sparse_page_shift = ready->page_shift;
+        }
     } else {
         options.ready = nullptr;
     }
@@ -1577,8 +1654,13 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
             }
         }
     }
+    const bool allow_dynamic_bda =
+        (ready != nullptr && ready->dynamic_bda) ||
+        (ready == nullptr && !bb_env_off("BB_V2_GRAPHICS_DYNAMIC_BDA"));
+    const bool allow_dynamic_sampler =
+        !bb_env_off("BB_V2_DYNAMIC_SAMPLER") && (ready == nullptr || ready->allow_images);
     if (!BindablePlan(translation.plan, buffer_offsets, stage, writable_on, result.reason,
-                      &translation.ir, ready != nullptr && ready->dynamic_bda)) {
+                      &translation.ir, allow_dynamic_bda, allow_dynamic_sampler)) {
         Note(false, result.reason);
         return result;
     }
@@ -1635,8 +1717,70 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
                 std::ranges::any_of(*stage_samplers, [](const auto& s) { return s.force_degamma; });
         }
     }
+    bool needs_non_ready_bda_table = false;
+    u16 non_ready_bda_usage = 0;
+    bool needs_non_ready_dyn_sampler = false;
+    u16 non_ready_dyn_sampler_usage = 0;
+    if (ready == nullptr) {
+        for (const auto& dyn : translation.plan.dynamic) {
+            if (allow_dynamic_bda &&
+                (dyn.kind == GcnV2::Plan::ResourceKind::Constant ||
+                 dyn.kind == GcnV2::Plan::ResourceKind::Buffer)) {
+                needs_non_ready_bda_table = true;
+                non_ready_bda_usage |= u16(GcnV2::Plan::UsageRead);
+            } else if (allow_dynamic_sampler &&
+                       dyn.kind == GcnV2::Plan::ResourceKind::Sampler) {
+                needs_non_ready_dyn_sampler = true;
+            }
+        }
+        if (allow_dynamic_sampler) {
+            for (u32 mid = 0; mid < mem_count; ++mid) {
+                const auto mem = translation.ir.Mem(mid);
+                const bool is_sampled =
+                    mem.kind == GcnV2::Ps4Abi::MemKind::ImageSample ||
+                    mem.kind == GcnV2::Ps4Abi::MemKind::ImageGather ||
+                    (mem.kind == GcnV2::Ps4Abi::MemKind::ImageQuery &&
+                     mem.image_query_op == GcnV2::Ps4Abi::ImageQueryOp::Lod);
+                if (!is_sampled) {
+                    continue;
+                }
+                const u32 s_slot = mid < translation.plan.node_sampler_slots.size()
+                                       ? translation.plan.node_sampler_slots[mid]
+                                       : GcnV2::Plan::NoSlot;
+                if (s_slot == GcnV2::Plan::NoSlot) {
+                    needs_non_ready_dyn_sampler = true;
+                    if ((mem.image_mods &
+                         GcnV2::Spirv::MimgBit(GcnV2::MimgModifier::Pcf)) != 0) {
+                        non_ready_dyn_sampler_usage |= u16(GcnV2::Plan::UsageCompare);
+                    }
+                    if (mem.kind == GcnV2::Ps4Abi::MemKind::ImageGather &&
+                        (mem.image_mods &
+                         GcnV2::Spirv::MimgBit(GcnV2::MimgModifier::Level0)) != 0) {
+                        non_ready_dyn_sampler_usage |= u16(GcnV2::Plan::UsageGatherLevelZero);
+                    }
+                }
+            }
+        }
+    }
     for (const auto& resource : translation.plan.resources) {
         using ResourceKind = GcnV2::Plan::ResourceKind;
+        const bool lowered_stage_io =
+            !translation.table &&
+            ((writable_on && VsharpBind::IsElidedHullFactorResource(resource, stage)) ||
+             ((multistage || (ready != nullptr && ready->multistage)) &&
+              GcnV2::Spirv::IsLoweredStageBufferResource(translation.ir, translation.plan,
+                                                         stage, resource.slot)));
+        if (!lowered_stage_io && allow_dynamic_bda &&
+            GcnV2::Spirv::IsDynamicReadOnlyGraphicsPlanResource(resource)) {
+            if (ready == nullptr) {
+                needs_non_ready_bda_table = true;
+                non_ready_bda_usage |= u16(resource.usage | GcnV2::Plan::UsageRead);
+            }
+            continue;
+        }
+        const bool dyn_sampler_res =
+            resource.kind == ResourceKind::Sampler && allow_dynamic_sampler &&
+            GcnV2::Spirv::IsDynamicSamplerPlanResource(resource);
         // A plan slot is a global resource index (images and samplers advance it too); the
         // push block's 40 offset bytes and the table row's entries count buffers instead.
         const u32 ordinal = resource.kind == ResourceKind::Buffer ? buffer_ordinal++ : 0;
@@ -1644,6 +1788,9 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
             resource.kind == ResourceKind::Image       ? plan_image_ordinal++
             : resource.kind == ResourceKind::Sampler ? plan_sampler_ordinal++
                                                      : 0;
+        if (dyn_sampler_res && ready != nullptr) {
+            continue;
+        }
         if (resource.kind == ResourceKind::Constant) {
             // S_LOAD through a table pointer in the user data: the module reads the guest range
             // at the SMRD offsets, so the binder needs the pointer's flat index and the extent
@@ -1657,17 +1804,35 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
         }
         // Hull factor stores and ES/GS hardware ring accesses lower directly to Vulkan stage
         // inputs/outputs with no guest StorageBuffer access on both non-Ready and Ready paths.
-        if (!translation.table &&
-            ((writable_on && VsharpBind::IsElidedHullFactorResource(resource, stage)) ||
-             ((multistage || (ready != nullptr && ready->multistage)) &&
-              GcnV2::Spirv::IsLoweredStageBufferResource(translation.ir, translation.plan,
-                                                         stage, resource.slot)))) {
+        if (lowered_stage_io) {
             if (stage == GcnV2::Spirv::Stage::Hull) {
                 ++result.elided_tcs_factors;
             }
             continue;
         }
         DescriptorBinding descriptor = MakeDescriptor(resource, stage_slot, ordinal);
+        if (dyn_sampler_res && ready == nullptr) {
+            const auto def_smp = DefaultFallbackSamplerWords();
+            descriptor.dwords = 4;
+            for (u32 i = 0; i < 4; ++i) {
+                const bool have_src = i < resource.source_count;
+                const auto src = have_src ? resource.sources[i] : GcnV2::Plan::DwordSource{};
+                const bool mod_ok =
+                    src.modified == 0 || (i == 0 && src.modified == src.benign_ops);
+                const bool static_ok =
+                    have_src && mod_ok &&
+                    (src.table ? (src.kind == GcnV2::Plan::RefKind::UserData && src.root < 15)
+                               : (src.kind == GcnV2::Plan::RefKind::UserData
+                                      ? (src.offset / 4u + src.root < 16u)
+                                      : src.kind == GcnV2::Plan::RefKind::Immediate));
+                if (!static_ok) {
+                    descriptor.source[i] = DescriptorBinding::FlatNone;
+                    descriptor.table_mask &= u8(~(1u << i));
+                    descriptor.nested_mask &= u8(~(1u << i));
+                    descriptor.immediate[i] = def_smp[i];
+                }
+            }
+        }
         if (descriptor.kind == DescriptorKind::Sampler) {
             if ((resource.sampler_edits & GcnV2::Plan::SamplerEditAnisoOffAtLod0) != 0 &&
                 resource.dfmt != 0u && resource.dfmt != 0xFFFFu) {
@@ -1819,6 +1984,27 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
             }
         }
         result.descriptors.push_back(descriptor);
+    }
+    if (ready == nullptr && needs_non_ready_bda_table) {
+        DescriptorBinding bda_desc{};
+        bda_desc.binding = Shader::AbiV2::BdaPageTableBinding;
+        bda_desc.kind = DescriptorKind::BdaPageTable;
+        bda_desc.usage = non_ready_bda_usage != 0 ? non_ready_bda_usage
+                                                  : u16(GcnV2::Plan::UsageRead);
+        result.descriptors.push_back(bda_desc);
+    }
+    if (ready == nullptr && needs_non_ready_dyn_sampler) {
+        const auto def_smp = DefaultFallbackSamplerWords();
+        DescriptorBinding smp_desc{};
+        smp_desc.binding = Shader::AbiV2::DynamicSamplerBindingForSlot(stage_slot);
+        smp_desc.kind = DescriptorKind::Sampler;
+        smp_desc.dwords = 4;
+        smp_desc.usage = non_ready_dyn_sampler_usage;
+        for (u32 i = 0; i < 4; ++i) {
+            smp_desc.source[i] = DescriptorBinding::FlatNone;
+            smp_desc.immediate[i] = def_smp[i];
+        }
+        result.descriptors.push_back(smp_desc);
     }
     result.ready_cpu_root_mask &= result.ready_root_mask;
     result.ready_const_only_root_mask = result.ready_root_mask & ~result.ready_cpu_root_mask;

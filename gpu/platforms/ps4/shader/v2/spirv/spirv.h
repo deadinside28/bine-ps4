@@ -1202,6 +1202,79 @@ struct BindlessInfo {
                                                 const Plan::Plan& plan, Stage stage,
                                                 u32 slot) noexcept;
 
+[[nodiscard]] inline bool IsBindableGraphicsBufferSources(const Plan::Resource& resource,
+                                                          u32 count) noexcept {
+    for (u32 i = 0; i < count; ++i) {
+        const auto& source = resource.sources[i];
+        if (source.modified != 0) {
+            return false;
+        }
+        if (source.table) {
+            if (source.kind != Plan::RefKind::UserData) {
+                return false;
+            }
+            continue;
+        }
+        if (source.kind != Plan::RefKind::UserData &&
+            source.kind != Plan::RefKind::Immediate) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// True for a Plan::Resource (Constant or read-only unformatted Buffer) whose descriptor dwords
+/// cannot be statically bound by the per-slot Set-0 binder (dynamic VGPR/SGPR computation or
+/// modified dwords) and can instead be read via the session's BDA page table.
+[[nodiscard]] inline bool IsDynamicReadOnlyGraphicsPlanResource(
+    const Plan::Resource& res) noexcept {
+    if (res.kind == Plan::ResourceKind::Constant) {
+        return res.ref != Plan::RefKind::UserData || res.source_count != 1 ||
+               res.sources[0].kind != Plan::RefKind::UserData ||
+               res.sources[0].modified != 0 || res.sources[0].table;
+    }
+    if (res.kind == Plan::ResourceKind::Buffer) {
+        if ((res.usage & (Plan::UsageWrite | Plan::UsageStore | Plan::UsageAtomic |
+                          Plan::UsageFormatted)) != 0) {
+            return false;
+        }
+        return res.ref != Plan::RefKind::UserData || res.dwords != 4 ||
+               res.source_count != 4 || !IsBindableGraphicsBufferSources(res, 4);
+    }
+    return false;
+}
+
+/// True for a Plan::Resource Sampler whose 4 S# dwords contain dynamic or non-benignly modified
+/// operands that cannot be resolved solely from static user-data/SRT fields on the CPU.
+[[nodiscard]] inline bool IsDynamicSamplerPlanResource(const Plan::Resource& res) noexcept {
+    if (res.kind != Plan::ResourceKind::Sampler) {
+        return false;
+    }
+    if (res.dwords != 4 || res.source_count != 4) {
+        return true;
+    }
+    for (u32 i = 0; i < 4; ++i) {
+        const auto& src = res.sources[i];
+        if (src.kind == Plan::RefKind::Dynamic) {
+            return true;
+        }
+        if (src.kind != Plan::RefKind::UserData && src.kind != Plan::RefKind::Immediate) {
+            return true;
+        }
+        if (src.table && (src.kind != Plan::RefKind::UserData || src.root >= 15)) {
+            return true;
+        }
+        if (!src.table && src.kind == Plan::RefKind::UserData &&
+            (src.offset / 4u + src.root >= 16u)) {
+            return true;
+        }
+        if (src.modified != 0 && !(i == 0 && src.modified == src.benign_ops)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// `program_hash` is the GCN program identity the caller caches the module under. A non-zero
 /// hash is written into the debug section as the OpSource file name
 /// `GCN_<VS|PS|CS|GS|HS|DS|ES|LS>_<16 hex>`, the identity a shader-mod layer can match across
@@ -1230,7 +1303,8 @@ struct BindlessInfo {
                             bool table_draw_id = false, u64 program_hash = 0,
                             const ReadyInfo* ready = nullptr,
                             Ps4Abi::VsRole vs_role = Ps4Abi::VsRole::Unknown,
-                            const Ps4Abi::UpscaleHints* upscale = nullptr);
+                            const Ps4Abi::UpscaleHints* upscale = nullptr,
+                            u32 sparse_page_shift = 0);
 
 } // namespace GcnV2::Spirv
 

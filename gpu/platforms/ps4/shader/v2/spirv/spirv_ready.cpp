@@ -220,7 +220,7 @@ bool Ps4SpirvContext::CheckReady() {
             continue;
         }
         if (ready_->allow_images && resource.kind == Plan::ResourceKind::Sampler) {
-            if (resource.source_count != 4) {
+            if (resource.source_count != 4 && bb_env_off("BB_V2_DYNAMIC_SAMPLER")) {
                 return Fail("ready_resource",
                             "s#-words=" + std::to_string(resource.source_count));
             }
@@ -318,7 +318,10 @@ bool Ps4SpirvContext::CheckReady() {
                 ready_->dynamic_bda &&
                 (mem.kind == Ir::MemKind::BufferLoad ||
                  (mem.kind == Ir::MemKind::ScalarLoad && mem.resource_arg != Ir::NoArg)) &&
-                (mem.flags & (Ir::MemTyped | Ir::MemFormatted | Ir::MemLds | Ir::MemTfe)) == 0;
+                (mem.flags & (Ir::MemLds | Ir::MemTfe)) == 0 &&
+                ((mem.flags & Ir::MemTyped) == 0 || ready_typed) &&
+                ((mem.flags & Ir::MemFormatted) == 0 || (mem.flags & Ir::MemTyped) != 0 ||
+                 ready_formatted);
             if (!lowered_stage_io && (mem.resource_arg != Ir::NoArg || is_image_op) &&
                 !allow_dynamic_vsharp &&
                 (mem_idx >= plan_.node_slots.size() || plan_.node_slots[mem_idx] == Plan::NoSlot ||
@@ -332,7 +335,10 @@ bool Ps4SpirvContext::CheckReady() {
                     mem.kind == Ir::MemKind::ImageGather ||
                     (mem.kind == Ir::MemKind::ImageQuery &&
                      !mem_name.starts_with("IMAGE_GET_RESINFO"));
-                if (needs_sampler &&
+                const bool allow_dynamic_sampler =
+                    ready_->allow_images && !bb_env_off("BB_V2_DYNAMIC_SAMPLER") &&
+                    mem.sampler_arg != Ir::NoArg;
+                if (needs_sampler && !allow_dynamic_sampler &&
                     (mem.sampler_arg == Ir::NoArg || mem_idx >= plan_.node_sampler_slots.size() ||
                      plan_.node_sampler_slots[mem_idx] == Plan::NoSlot ||
                      plan_.node_sampler_slots[mem_idx] >= plan_.resources.size())) {
@@ -727,11 +733,28 @@ void Ps4SpirvContext::DeclareReadyReader() {
 
     bool has_images = false;
     bool has_samplers = false;
+    bool has_dynamic_samplers = false;
     if (ready_->allow_images) {
         for (const auto& resource : plan_.resources) {
             has_images |= resource.kind == Plan::ResourceKind::Image;
             has_samplers |= resource.kind == Plan::ResourceKind::Sampler;
+            if (!bb_env_off("BB_V2_DYNAMIC_SAMPLER") && IsDynamicSamplerPlanResource(resource)) {
+                has_dynamic_samplers = true;
+            }
         }
+        if (!bb_env_off("BB_V2_DYNAMIC_SAMPLER")) {
+            for (const auto& dyn : plan_.dynamic) {
+                if (dyn.kind == Plan::ResourceKind::Sampler) {
+                    has_dynamic_samplers = true;
+                }
+            }
+            for (const u32 s_slot : plan_.node_sampler_slots) {
+                if (s_slot == Plan::NoSlot && has_images) {
+                    has_dynamic_samplers = true;
+                }
+            }
+        }
+        has_samplers |= has_dynamic_samplers;
     }
     // BB_V2_READY_FLAT_ROOTS verify still reports through the control block even without a T#/S#.
     const bool flat_verify = ready_->flat_roots && ready_->verify;
@@ -949,7 +972,7 @@ void Ps4SpirvContext::DeclareReadyReader() {
                                      Shader::AbiV2::ReadyPsExtIndexCount)
                                   : Shader::AbiV2::ReadyIndexPerStage;
         need_image_lookup = img_count > idx_limit;
-        need_sampler_lookup = smp_count > idx_limit;
+        need_sampler_lookup = smp_count > idx_limit || has_dynamic_samplers;
         if (!need_image_lookup || !need_sampler_lookup) {
             const u32 block_count = program_.BlockCount();
             const u32 mem_count = program_.MemCount();
@@ -1804,7 +1827,10 @@ Sirit::Id Ps4SpirvContext::ReadyLoadImage(const Ir::Inst& inst, const Ir::MemInf
 }
 
 Sirit::Id Ps4SpirvContext::ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot) {
-    if (ready_control_var_.value == 0 || slot >= plan_.resources.size()) {
+    const bool allow_dyn_sampler = !bb_env_off("BB_V2_DYNAMIC_SAMPLER");
+    if (ready_control_var_.value == 0 ||
+        (slot != Plan::NoSlot && slot >= plan_.resources.size()) ||
+        (slot == Plan::NoSlot && !allow_dyn_sampler)) {
         Fail("ready_dynamic", "missing Ready S# table");
         return {};
     }
@@ -1813,7 +1839,9 @@ Sirit::Id Ps4SpirvContext::ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemI
         Fail("ready_descriptor", "sampler op lacks 4-word S# operand");
         return {};
     }
-    const Plan::Resource& resource = plan_.resources[slot];
+    const bool dynamic_slot =
+        slot == Plan::NoSlot ||
+        (allow_dyn_sampler && IsDynamicSamplerPlanResource(plan_.resources[slot]));
     std::array<Sirit::Id, 5> args{};
     const auto sharp_arg = [&](u32 id) -> Sirit::Id {
         if (id < lazy_sharp_state_.size() && lazy_sharp_state_[id] == 3) {
@@ -1829,14 +1857,40 @@ Sirit::Id Ps4SpirvContext::ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemI
             args[i] = sharp_arg(inst_args[mem.sampler_arg + i]);
         }
     };
-    args[4] = ConstU32(
-        ReadySamplerSpecKey(resource, SamplerSpec(resource.slot), SamplerAppliesSceneMipBias(slot)));
+    u32 spec_key = 0;
+    if (slot != Plan::NoSlot) {
+        const Plan::Resource& resource = plan_.resources[slot];
+        spec_key = ReadySamplerSpecKey(resource, SamplerSpec(resource.slot),
+                                       SamplerAppliesSceneMipBias(slot));
+    } else {
+        Plan::Resource dyn_res{};
+        dyn_res.kind = Plan::ResourceKind::Sampler;
+        if ((mem.image_mods & MimgBit(GcnV2::MimgModifier::Pcf)) != 0) {
+            dyn_res.usage |= Plan::UsageCompare;
+        }
+        if (mem.kind == Ir::MemKind::ImageGather &&
+            (mem.image_mods & MimgBit(GcnV2::MimgModifier::Level0)) != 0) {
+            dyn_res.usage |= Plan::UsageGatherLevelZero;
+        }
+        const bool apply_bias = ResourceAppliesSceneMipBias(
+            dyn_res, ready_->scene_mip_bias, stage_ == Stage::Fragment, upscale_,
+            ready_->smart_mip_bias);
+        spec_key = ReadySamplerSpecKey(dyn_res, nullptr, apply_bias);
+    }
+    args[4] = ConstU32(spec_key);
     const bool sharp_uniform = ReadySharpUniform(inst, mem, true);
     Sirit::Id index{};
-    const bool lazy = ReadyIndexPickLazy() && sharp_uniform &&
+    const bool lazy = !dynamic_slot && ReadyIndexPickLazy() && sharp_uniform &&
                       ready_picked_index_var_.value != 0;
     const bool index_only = ready_->index_only && !ready_->verify;
-    if (lazy) {
+    if (dynamic_slot) {
+        if (ready_lookup_sampler_fn_.value == 0) {
+            Fail("ready_dynamic", "missing Ready S# table");
+            return {};
+        }
+        fill_args();
+        index = module_.OpFunctionCall(T(Basic::U32), ready_lookup_sampler_fn_, args);
+    } else if (lazy) {
         index = ReadyIndexPick(slot, true, {});
     }
     if (lazy && index.value != 0) {

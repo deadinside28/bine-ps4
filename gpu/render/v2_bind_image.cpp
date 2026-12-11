@@ -740,7 +740,9 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                      u16(GcnV2::Plan::UsageWrite | GcnV2::Plan::UsageStore |
                          GcnV2::Plan::UsageAtomic)) != 0;
                 runtime.AccessGlobal(
-                    vk::PipelineStageFlagBits2::eComputeShader,
+                    stage.hw_stage == Shader::HwStage::Compute
+                        ? vk::PipelineStageFlagBits2::eComputeShader
+                        : vk::PipelineStageFlagBits2::eAllGraphics,
                     dyn_write ? (vk::AccessFlagBits2::eShaderRead |
                                  vk::AccessFlagBits2::eShaderWrite)
                               : vk::AccessFlagBits2::eShaderRead);

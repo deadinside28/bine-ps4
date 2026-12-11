@@ -354,7 +354,8 @@ Translation Translate(const FrontEnd& fe, Spirv::Stage stage,
                          options.fragment, options.user_data_mask, options.user_data_vertex,
                          options.buffer_offsets, options.float_modes, options.injection,
                          out.bindless ? &bindless_info : nullptr, out.table, out.table_draw_id,
-                         options.program_hash, options.ready, out.upscale.vs_role, &out.upscale)) {
+                         options.program_hash, options.ready, out.upscale.vs_role, &out.upscale,
+                         options.sparse_page_shift)) {
         // If a writable V2Table module fails table guard/bounds lowering (for instance, a store
         // or atomic inside a loop header or past table row bounds), fall back to set-0
         // StorageBuffer descriptors for this program rather than refusing v2 translation.
@@ -371,7 +372,7 @@ Translation Translate(const FrontEnd& fe, Spirv::Stage stage,
                                 options.buffer_offsets, options.float_modes, options.injection,
                                 out.bindless ? &bindless_info : nullptr, false, false,
                                 options.program_hash, options.ready, out.upscale.vs_role,
-                                &out.upscale)) {
+                                &out.upscale, options.sparse_page_shift)) {
                 out.uses_flat_ud = error.uses_flat_ud;
                 out.ok = true;
                 return out;

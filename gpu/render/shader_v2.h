@@ -685,8 +685,9 @@ void NoteRefusal(std::string reason);
                                  const GcnV2::Spirv::TessellationInfo* tess = nullptr,
                                  const GcnV2::Spirv::GeometryInfo* geometry = nullptr,
                                  bool multistage = false,
-                                 const GcnV2::Spirv::ReadyInfo* ready = nullptr,
-                                 std::optional<bool> vsharp_writable_override = std::nullopt);
+const GcnV2::Spirv::ReadyInfo* ready = nullptr,
+                   std::optional<bool> vsharp_writable_override = std::nullopt,
+                   u32 sparse_page_shift = 0);
 
 /// Post-processes an already-completed `GcnV2::Translation` (for example from `ShaderScanner`)
 /// into a `Generated` module without running `GcnV2::Translate` again.

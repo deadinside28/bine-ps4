@@ -386,7 +386,7 @@ bool LocalConstantBits(const Ir::Program& program, u32 value, u32& bits, u32 dep
 }
 
 std::vector<BineShaderResourceBinding> ConvertResources(
-    const Plan::Plan& plan, Stage stage, const ComputeInfo* compute,
+    const Ir::Program& program, const Plan::Plan& plan, Stage stage, const ComputeInfo* compute,
     const std::vector<ImageSpecialization>* images_specs,
     const std::vector<SamplerSpecialization>* sampler_specs, bool bindless_all,
     const ReadyInfo* ready, const Ps4Abi::UpscaleHints* upscale, const BindlessInfo* bindless) {
@@ -428,23 +428,38 @@ std::vector<BineShaderResourceBinding> ConvertResources(
         desc.comp_swizzle[3] = u8(Ps4Abi::CoreComponentSwizzle::Alpha);
         desc.bindless_class = u32(::Shader::AbiV2::BindlessImageKind::Count);
 
-        if (res.kind == Plan::ResourceKind::Constant && stage == Stage::Compute &&
-            ready == nullptr && IsDynamicComputePlanResource(res)) {
+        const bool dyn_graphics_bda =
+            stage != Stage::Compute && ready == nullptr &&
+            !bb_env_off("BB_V2_GRAPHICS_DYNAMIC_BDA");
+        if (res.kind == Plan::ResourceKind::Constant && ready == nullptr &&
+            ((stage == Stage::Compute && IsDynamicComputePlanResource(res)) ||
+             (dyn_graphics_bda && IsDynamicReadOnlyGraphicsPlanResource(res)))) {
             desc.is_paged = 1u;
         }
         if (res.kind == Plan::ResourceKind::Buffer) {
-            const bool dyn_compute =
-                stage == Stage::Compute && ready == nullptr && IsDynamicComputePlanResource(res);
-            if (dyn_compute) {
+            const bool lowered_io =
+                IsLoweredStageBufferResource(program, plan, stage, res.slot);
+            const bool dyn_bda =
+                (stage == Stage::Compute && ready == nullptr &&
+                 IsDynamicComputePlanResource(res)) ||
+                (!lowered_io &&
+                 ((dyn_graphics_bda && IsDynamicReadOnlyGraphicsPlanResource(res)) ||
+                  (ready != nullptr && ready->dynamic_bda &&
+                   IsDynamicReadOnlyGraphicsPlanResource(res))));
+            if (dyn_bda && ready == nullptr) {
                 desc.kind = BINE_SHADER_RESOURCE_CONSTANT_BUF;
             }
-            desc.buffer_ordinal = dyn_compute ? 0u : buffer_ordinal;
+            desc.buffer_ordinal = dyn_bda ? 0u : buffer_ordinal;
             desc.table_buffer_index = stage_table_base + desc.buffer_ordinal;
             if (res.source_count >= 2 && res.sources[1].kind == Plan::RefKind::Immediate) {
                 desc.buffer_stride = (u32(res.sources[1].value) >> 16) & 0x3FFFu;
             }
-            desc.is_paged = (dyn_compute || (res.slot < paged_slots.size() && paged_slots[res.slot] != 0)) ? 1u : 0u;
-            if (!dyn_compute) {
+            desc.is_paged =
+                ((dyn_bda && ready == nullptr) ||
+                 (res.slot < paged_slots.size() && paged_slots[res.slot] != 0))
+                    ? 1u
+                    : 0u;
+            if (!dyn_bda) {
                 ++buffer_ordinal;
             }
         } else if (res.kind == Plan::ResourceKind::Image) {
@@ -1105,12 +1120,12 @@ Ps4SpirvContext::Ps4SpirvContext(
     const GeometryInfo* geometry, const TessellationInfo* tess, const VertexStageInfo* vertex,
     const FragmentStageInfo* fragment, const Inject::Program* injection,
     const BindlessInfo* bindless, bool bindless_all, bool table, bool table_draw_id,
-    const ReadyInfo* ready, const Ps4Abi::UpscaleHints* upscale)
+    const ReadyInfo* ready, const Ps4Abi::UpscaleHints* upscale, u32 sparse_page_shift)
     : program_{program}, cfg_{cfg}, plan_{plan}, stage_{stage}, exports_{exports},
       subgroup_size_{subgroup_size}, compute_{compute}, geometry_{geometry}, tess_{tess},
       vertex_{vertex}, fragment_{fragment}, injection_{injection}, bindless_{bindless},
       bindless_all_{bindless_all}, table_{table}, table_draw_id_{table_draw_id && table},
-      ready_{ready}, upscale_{upscale} {
+      ready_{ready}, upscale_{upscale}, sparse_page_shift_{sparse_page_shift} {
     if (ready != nullptr && ready->gpu_flat_prep && ready->MultiDrawActive() &&
         !ready->multistage && (stage == Stage::Vertex || stage == Stage::Fragment)) {
         // Under VK_EXT_multi_draw, hardware waves (e.g. NGG vertex subgroups and small-triangle
@@ -1159,6 +1174,25 @@ Ps4SpirvContext::Ps4SpirvContext(
         }
         for (const Plan::Resource& resource : plan.resources) {
             if (IsDynamicComputePlanResource(resource)) {
+                if (resource.slot < dynamic_slots_.size()) {
+                    dynamic_slots_[resource.slot] = 1;
+                }
+                has_dynamic_bda_ = true;
+            }
+        }
+    } else if (stage_ != Stage::Compute && ready_ == nullptr &&
+               !bb_env_off("BB_V2_GRAPHICS_DYNAMIC_BDA")) {
+        for (const auto& dyn : plan.dynamic) {
+            if (dyn.kind == Plan::ResourceKind::Constant ||
+                dyn.kind == Plan::ResourceKind::Buffer) {
+                has_dynamic_bda_ = true;
+            }
+        }
+        for (const Plan::Resource& resource : plan.resources) {
+            const bool lowered_io =
+                resource.kind == Plan::ResourceKind::Buffer &&
+                IsLoweredStageBufferResource(program_, plan_, stage_, resource.slot);
+            if (!lowered_io && IsDynamicReadOnlyGraphicsPlanResource(resource)) {
                 if (resource.slot < dynamic_slots_.size()) {
                     dynamic_slots_[resource.slot] = 1;
                 }
@@ -1465,6 +1499,17 @@ bool Ps4SpirvContext::CheckMemorySupported(const Ir::Inst& inst, const Ir::MemIn
         if ((mem.flags & (Ir::MemLds | Ir::MemTfe)) != 0) {
             return true; // Core will report the detailed lds/tfe refusal.
         }
+        if (mem.kind == Ir::MemKind::BufferStore && stage_ != Stage::Compute &&
+            ready_ == nullptr && !IsLoweredStageInstImpl(inst, mem) &&
+            !(stage_ == Stage::Hull && (mem.flags & (Ir::MemTyped | Ir::MemFormatted)) == 0 &&
+              mem.soffset_arg != Ir::NoArg &&
+              TessFactorBuffer(program_.Args(inst)[mem.soffset_arg]))) {
+            if (slot == Plan::NoSlot ||
+                (slot < dynamic_slots_.size() && dynamic_slots_[slot] != 0)) {
+                handled = true;
+                return Fail("dynamic_resource", "graphics buffer write without static V#");
+            }
+        }
         if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
             handled = true;
             if (ready_ != nullptr && ready_->allow_formatted &&
@@ -1518,10 +1563,29 @@ bool Ps4SpirvContext::CheckMemorySupported(const Ir::Inst& inst, const Ir::MemIn
         }
         return true;
     }
+    case Ir::MemKind::BufferAtomic: {
+        if (stage_ != Stage::Compute && ready_ == nullptr && !IsLoweredStageInstImpl(inst, mem) &&
+            !(stage_ == Stage::Hull && (mem.flags & (Ir::MemTyped | Ir::MemFormatted)) == 0 &&
+              mem.soffset_arg != Ir::NoArg &&
+              TessFactorBuffer(program_.Args(inst)[mem.soffset_arg]))) {
+            const u32 slot = MemSlot(inst);
+            if (slot == Plan::NoSlot ||
+                (slot < dynamic_slots_.size() && dynamic_slots_[slot] != 0)) {
+                handled = true;
+                return Fail("dynamic_resource", "graphics buffer write without static V#");
+            }
+        }
+        return true;
+    }
     case Ir::MemKind::ImageSample:
     case Ir::MemKind::ImageGather: {
         if (inst.imm < plan_.node_sampler_slots.size() &&
             plan_.node_sampler_slots[inst.imm] == Plan::NoSlot) {
+            if (!bb_env_off("BB_V2_DYNAMIC_SAMPLER") &&
+                (ready_ == nullptr || ready_->allow_images) &&
+                mem.sampler_arg != Ir::NoArg) {
+                return true;
+            }
             handled = true;
             const Plan::DynamicReason reason =
                 inst.imm < plan_.node_sampler_reasons.size()
@@ -1867,7 +1931,7 @@ bool Ps4SpirvContext::TryLoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem, 
         out_id = ReadyLoad(inst, mem, byte_address, 4);
         return true;
     }
-    if (IsDynamicComputeSlot(slot)) {
+    if (IsDynamicBdaLoadSlot(slot)) {
         out_id = DynamicComputeLoadWord(inst, mem, byte_address);
         return out_id.value != 0;
     }
@@ -1892,7 +1956,7 @@ bool Ps4SpirvContext::TryEmitPagedBufferStore(u32 slot, Sirit::Id byte_address, 
 
 bool Ps4SpirvContext::TryEmitBufferStride(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot,
                                           Sirit::Id& out_id) {
-    if (ready_ != nullptr || IsDynamicComputeSlot(slot)) {
+    if (ready_ != nullptr || IsDynamicBdaLoadSlot(slot)) {
         // Ready extracts stride from the runtime V# word 1[29:16].
         if (mem.resource_arg == Ir::NoArg) {
             return false;
@@ -1969,11 +2033,29 @@ bool Ps4SpirvContext::TryLoadImage(const Ir::Inst& inst, const Ir::MemInfo& mem,
 
 bool Ps4SpirvContext::TryLoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot,
                                      Sirit::Id& out_id) {
-    if (ready_ == nullptr || !ready_->allow_images) {
-        return false;
+    if (ready_ != nullptr) {
+        if (!ready_->allow_images) {
+            return false;
+        }
+        out_id = ReadyLoadSampler(inst, mem, slot);
+        return true;
     }
-    out_id = ReadyLoadSampler(inst, mem, slot);
-    return true;
+    if (slot == Plan::NoSlot && !bb_env_off("BB_V2_DYNAMIC_SAMPLER")) {
+        const Sirit::Id sampler_type = module_.TypeSampler();
+        if (dynamic_sampler_var_.value == 0) {
+            const Sirit::Id ptr = Ptr(spv::StorageClass::UniformConstant, sampler_type);
+            dynamic_sampler_var_ =
+                module_.AddGlobalVariable(ptr, spv::StorageClass::UniformConstant);
+            module_.Name(dynamic_sampler_var_, "dynamic_fallback_sampler");
+            module_.Decorate(dynamic_sampler_var_, spv::Decoration::DescriptorSet, 0u);
+            module_.Decorate(
+                dynamic_sampler_var_, spv::Decoration::Binding,
+                ::Shader::AbiV2::DynamicSamplerBindingForSlot(BindingSlot(stage_)));
+        }
+        out_id = module_.OpLoad(sampler_type, dynamic_sampler_var_);
+        return true;
+    }
+    return false;
 }
 
 bool Ps4SpirvContext::RequiresNonUniformSampledImage(const Ir::Inst& inst,
@@ -1981,7 +2063,8 @@ bool Ps4SpirvContext::RequiresNonUniformSampledImage(const Ir::Inst& inst,
     if (ready_ == nullptr || !ready_->allow_images) {
         return false;
     }
-    return !ready_->uniform_index || !ReadySharpUniform(inst, mem, true);
+    return !ready_->uniform_index || !ReadySharpUniform(inst, mem, true) ||
+           !ReadySharpUniform(inst, mem, false);
 }
 
 Sirit::Id Ps4SpirvContext::ReadSceneJitter() {
@@ -2500,12 +2583,8 @@ bool BindlessCompatible(const Plan::Plan& plan, Stage stage,
 }
 
 bool TableCompatible(const Plan::Plan& plan, bool allow_writable, bool allow_formatted) {
-    if (allow_writable) {
-        for (const auto& use : plan.dynamic) {
-            if (use.kind == Plan::ResourceKind::Buffer) {
-                return false;
-            }
-        }
+    if (!plan.dynamic.empty()) {
+        return false;
     }
     u32 buffers = 0;
     u32 unsupported = 0;
@@ -2516,6 +2595,10 @@ bool TableCompatible(const Plan::Plan& plan, bool allow_writable, bool allow_for
         unsupported |= Plan::UsageFormatted;
     }
     for (const auto& resource : plan.resources) {
+        if (IsDynamicReadOnlyGraphicsPlanResource(resource) ||
+            IsDynamicSamplerPlanResource(resource)) {
+            return false;
+        }
         if (resource.kind == Plan::ResourceKind::Buffer) {
             if ((resource.usage & unsupported) != 0) {
                 return false;
@@ -3063,7 +3146,8 @@ bool Generate(const Ir::Program& program, const Ps4Abi::CfgState& cfg, const Pla
               bool buffer_offsets, const FloatModes* float_modes,
               const Inject::Program* injection, const BindlessInfo* bindless, bool table,
               bool table_draw_id, u64 program_hash, const ReadyInfo* ready,
-              Ps4Abi::VsRole vs_role, const Ps4Abi::UpscaleHints* upscale) {
+              Ps4Abi::VsRole vs_role, const Ps4Abi::UpscaleHints* upscale,
+              u32 sparse_page_shift) {
     const std::vector<ImageSpecialization>* images_specs =
         vertex != nullptr     ? &vertex->images
         : fragment != nullptr ? &fragment->images
@@ -3092,12 +3176,13 @@ bool Generate(const Ir::Program& program, const Ps4Abi::CfgState& cfg, const Pla
     }
 
     const std::vector<BineShaderResourceBinding> resources = ConvertResources(
-        plan, stage, compute, images_specs, sampler_specs, bindless_all, ready, upscale, bindless);
+        program, plan, stage, compute, images_specs, sampler_specs, bindless_all, ready, upscale,
+        bindless);
 
     Ps4SpirvContext ps4_ctx{
         program, cfg, plan, stage, exports, subgroup_size, compute, geometry,
         tess, vertex, fragment, injection, bindless, bindless_all, table, table_draw_id, ready,
-        upscale};
+        upscale, sparse_page_shift};
 
     const BineShaderCoreApi* api = Ps4Abi::CoreApi();
     if (api == nullptr || api->spv_emit == nullptr) {

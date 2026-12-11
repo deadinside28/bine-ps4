@@ -796,6 +796,9 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
             bool has_canonical = false;
             u64 canonical_sh = 0;
             u32 canonical_sg = 0;
+            bool has_motion_canonical = false;
+            u64 motion_canonical_sh = 0;
+            u32 motion_canonical_sg = 0;
             if (prog.stage == GcnV2::Spirv::Stage::Vertex ||
                 prog.stage == GcnV2::Spirv::Stage::Fragment ||
                 (prog.stage == GcnV2::Spirv::Stage::Compute && options.compile_compute)) {
@@ -954,6 +957,132 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                             }
                         }
                     }
+
+                    // 1b. Second canonical motion_vectors=true variant for motion-eligible VS/FS.
+                    if (((prog.stage == GcnV2::Spirv::Stage::Vertex && ready_info.allow_motion) ||
+                         prog.stage == GcnV2::Spirv::Stage::Fragment) &&
+                        CanSynthesizeMotionVariant(
+                            *cached->front, prog.stage,
+                            res.vertex_info.has_value() ? &*res.vertex_info : nullptr,
+                            res.fragment_info.has_value() ? &*res.fragment_info : nullptr)) {
+                        CanonicalStageCompileResult mres =
+                            TryCompileCanonicalMotionStageSpirv(*cached, profile, ready_info);
+                        if (mres.ok && !mres.spirv.empty()) {
+                            spirv_compiled.fetch_add(1, std::memory_order_relaxed);
+                            const auto& motion_ready =
+                                BinePs4::StageHashUtil::CanonicalStateWanted() ? mres.ready_info
+                                                                               : ready_info;
+                            if (prog.stage == GcnV2::Spirv::Stage::Vertex &&
+                                mres.vertex_info.has_value()) {
+                                const u64 base_sh =
+                                    BinePs4::StageHashUtil::VertexStageHash(*mres.vertex_info);
+                                const u64 sh = ComputeReadyStageStateHash(
+                                    base_sh, prog.hash, Shader::SwStage::Vertex,
+                                    mres.subgroup_size, motion_ready,
+                                    profile.needs_buffer_offsets, mres.float_modes);
+                                has_motion_canonical = true;
+                                motion_canonical_sh = sh;
+                                motion_canonical_sg = mres.subgroup_size;
+                                bool ready_valid = true;
+                                if (options.on_ready_module && mres.translation.has_value()) {
+                                    mres.translation->spirv = std::move(mres.spirv);
+                                    const int rc = options.on_ready_module(
+                                        prog.hash, u32(Shader::SwStage::Vertex), sh,
+                                        mres.subgroup_size, ud_mask, &*mres.vertex_info, nullptr,
+                                        motion_ready, *mres.translation);
+                                    mres.spirv = std::move(mres.translation->spirv);
+                                    if (rc < 0) {
+                                        ready_valid = false;
+                                    } else if (rc > 0) {
+                                        v2_modules_populated.fetch_add(1,
+                                                                       std::memory_order_relaxed);
+                                    }
+                                }
+                                if (ready_valid) {
+                                    bool lib_ok = true;
+                                    if (options.compile_stage_libraries) {
+                                        const auto t_lib = std::chrono::steady_clock::now();
+                                        lib_ok = CompileGplStageLibrary(
+                                            options, prog.hash, prog.stage, sh,
+                                            mres.subgroup_size, false, nullptr, mres.spirv);
+                                        lib_compile_ns.fetch_add(
+                                            static_cast<u64>(
+                                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                    std::chrono::steady_clock::now() - t_lib)
+                                                    .count()),
+                                            std::memory_order_relaxed);
+                                    }
+                                    if (lib_ok) {
+                                        if (options.compile_stage_libraries) {
+                                            pre_raster_compiled.fetch_add(
+                                                1, std::memory_order_relaxed);
+                                        }
+                                        if (options.use_spirv_cache) {
+                                            local_spirv.push_back(MakeSpirvCacheEntry(
+                                                SpirvCacheItem::StageVertex, prog.hash, sh,
+                                                mres.subgroup_size, false, nullptr, mres.spirv));
+                                        }
+                                    }
+                                }
+                            } else if (prog.stage == GcnV2::Spirv::Stage::Fragment &&
+                                       mres.fragment_info.has_value()) {
+                                const u64 base_sh =
+                                    BinePs4::StageHashUtil::FragmentStageHash(*mres.fragment_info);
+                                const u64 sh = ComputeReadyStageStateHash(
+                                    base_sh, prog.hash, Shader::SwStage::Fragment,
+                                    mres.subgroup_size, motion_ready,
+                                    profile.needs_buffer_offsets, mres.float_modes);
+                                const bool sample_shading = mres.fragment_info->persp_sample ||
+                                                            mres.fragment_info->linear_sample;
+                                has_motion_canonical = true;
+                                motion_canonical_sh = sh;
+                                motion_canonical_sg = mres.subgroup_size;
+                                bool ready_valid = true;
+                                if (options.on_ready_module && mres.translation.has_value()) {
+                                    mres.translation->spirv = std::move(mres.spirv);
+                                    const int rc = options.on_ready_module(
+                                        prog.hash, u32(Shader::SwStage::Fragment), sh,
+                                        mres.subgroup_size, ud_mask, nullptr,
+                                        &*mres.fragment_info, motion_ready, *mres.translation);
+                                    mres.spirv = std::move(mres.translation->spirv);
+                                    if (rc < 0) {
+                                        ready_valid = false;
+                                    } else if (rc > 0) {
+                                        v2_modules_populated.fetch_add(1,
+                                                                       std::memory_order_relaxed);
+                                    }
+                                }
+                                if (ready_valid) {
+                                    bool lib_ok = true;
+                                    if (options.compile_stage_libraries) {
+                                        const auto t_lib = std::chrono::steady_clock::now();
+                                        lib_ok = CompileGplStageLibrary(
+                                            options, prog.hash, prog.stage, sh,
+                                            mres.subgroup_size, sample_shading, nullptr,
+                                            mres.spirv);
+                                        lib_compile_ns.fetch_add(
+                                            static_cast<u64>(
+                                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                    std::chrono::steady_clock::now() - t_lib)
+                                                    .count()),
+                                            std::memory_order_relaxed);
+                                    }
+                                    if (lib_ok) {
+                                        if (options.compile_stage_libraries) {
+                                            fragment_shader_compiled.fetch_add(
+                                                1, std::memory_order_relaxed);
+                                        }
+                                        if (options.use_spirv_cache) {
+                                            local_spirv.push_back(MakeSpirvCacheEntry(
+                                                SpirvCacheItem::StageFragment, prog.hash, sh,
+                                                mres.subgroup_size, sample_shading, nullptr,
+                                                mres.spirv));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -970,8 +1099,11 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                         entry.sw_stage != static_cast<u8>(SwStageOf(prog.stage))) {
                         continue;
                     }
-                    if (has_canonical && entry.stage_state_hash == canonical_sh &&
-                        entry.subgroup_size == canonical_sg && !entry.has_color_spec_constants) {
+                    if (((has_canonical && entry.stage_state_hash == canonical_sh &&
+                          entry.subgroup_size == canonical_sg) ||
+                         (has_motion_canonical && entry.stage_state_hash == motion_canonical_sh &&
+                          entry.subgroup_size == motion_canonical_sg)) &&
+                        !entry.has_color_spec_constants) {
                         continue;
                     }
                     GcnV2::TranslateOptions tr_opts{};

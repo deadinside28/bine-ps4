@@ -76,4 +76,20 @@ struct CanonicalStageCompileResult {
     const GcnV2::Spirv::ReadyInfo& ready_info,
     std::optional<std::array<u32, 3>> compute_num_thread = std::nullopt);
 
+/// Returns true when `front` is eligible for a second canonical `motion_vectors = true` Ready
+/// variant during `ShaderScanner::RunStartupPrecompile`.
+[[nodiscard]] bool CanSynthesizeMotionVariant(
+    const GcnV2::FrontEnd& front, GcnV2::Spirv::Stage stage,
+    const GcnV2::Spirv::VertexStageInfo* canonical_vs,
+    const GcnV2::Spirv::FragmentStageInfo* canonical_fs) noexcept;
+
+/// Compiles the `motion_vectors = true` twin of a canonical `Vertex` or `Fragment` program.
+[[nodiscard]] CanonicalStageCompileResult TryCompileCanonicalMotionStageSpirv(
+    const GcnV2::FrontEnd& front, GcnV2::Spirv::Stage stage, const Shader::Profile& profile,
+    const GcnV2::Spirv::ReadyInfo& ready_info, u64 program_hash = 0, u32 subgroup_size = 0);
+
+[[nodiscard]] CanonicalStageCompileResult TryCompileCanonicalMotionStageSpirv(
+    const CachedFrontEnd& cached, const Shader::Profile& profile,
+    const GcnV2::Spirv::ReadyInfo& ready_info);
+
 } // namespace Vulkan::ShaderV2

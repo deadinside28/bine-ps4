@@ -190,6 +190,17 @@ bool Ps4SpirvContext::IsDynamicComputeSlot(u32 slot) const noexcept {
            (slot < dynamic_slots_.size() && dynamic_slots_[slot] != 0);
 }
 
+bool Ps4SpirvContext::IsDynamicBdaLoadSlot(u32 slot) const noexcept {
+    if (!has_dynamic_bda_ || ready_ != nullptr) {
+        return false;
+    }
+    if (stage_ != Stage::Compute && bb_env_off("BB_V2_GRAPHICS_DYNAMIC_BDA")) {
+        return false;
+    }
+    return slot == Plan::NoSlot ||
+           (slot < dynamic_slots_.size() && dynamic_slots_[slot] != 0);
+}
+
 Sirit::Id Ps4SpirvContext::DynamicComputeLoadWord(const Ir::Inst& inst,
                                                   const Ir::MemInfo& mem,
                                                   Sirit::Id byte_address) {
@@ -198,7 +209,7 @@ Sirit::Id Ps4SpirvContext::DynamicComputeLoadWord(const Ir::Inst& inst,
     const Sirit::Id bool_type = T(Basic::Bool);
     const u32 shift = compute_ != nullptr && compute_->sparse_page_shift != 0
                           ? compute_->sparse_page_shift
-                          : 12u;
+                          : (sparse_page_shift_ != 0 ? sparse_page_shift_ : 12u);
     const auto args = program_.Args(inst);
     Sirit::Id base{};
     Sirit::Id size{};
@@ -230,11 +241,16 @@ Sirit::Id Ps4SpirvContext::DynamicComputeLoadWord(const Ir::Inst& inst,
         const Sirit::Id stride64 = module_.OpUConvert(u64_type, stride);
         size = module_.OpSelect(u64_type, module_.OpIEqual(bool_type, stride, ConstU32(0u)),
                                 nrec64, module_.OpIMul(u64_type, nrec64, stride64));
-        const Sirit::Id type_bits =
-            module_.OpShiftRightLogical(u32_type, w3, ConstU32(30u));
-        valid = module_.OpLogicalAnd(
-            bool_type, module_.OpINotEqual(bool_type, type_bits, ConstU32(0u)),
-            module_.OpINotEqual(bool_type, base, ConstU64(0u)));
+        if (stage_ == Stage::Compute) {
+            const Sirit::Id type_bits =
+                module_.OpShiftRightLogical(u32_type, w3, ConstU32(30u));
+            valid = module_.OpLogicalAnd(
+                bool_type, module_.OpINotEqual(bool_type, type_bits, ConstU32(0u)),
+                module_.OpINotEqual(bool_type, base, ConstU64(0u)));
+        } else {
+            (void)w3;
+            valid = module_.OpINotEqual(bool_type, base, ConstU64(0u));
+        }
     }
     const Sirit::Id offset = module_.OpUConvert(u64_type, AsU32(byte_address));
     const Sirit::Id address = module_.OpIAdd(u64_type, base, offset);

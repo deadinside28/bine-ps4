@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -20,6 +21,7 @@
 #include "gcn/formats.h"
 #include "gcn/regs_raster.h"
 #include "gcn/sharps.h"
+#include "render/gcn_to_vk.h"
 #include "render/shader_v2.h"
 #include "platforms/ps4/render/stage_state_hash.h"
 #include "render/v2_bind_tables.h"
@@ -30,6 +32,7 @@
 #include "shader/profile.h"
 #include "shader/runtime_info.h"
 #include "shader/specialization.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/pipeline.h"
 #include "shader/v2/spirv/spirv.h"
 #include "shim/bb_env.h"
@@ -74,6 +77,12 @@ bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code, bool fo
 bool FillSamplerSpecs(const Shader::Info& info, std::span<const u32> code,
                       std::vector<GcnV2::Spirv::SamplerSpecialization>& samplers,
                       bool& force_degamma);
+void CanonicalizeVertexStageInfoForIr(const Shader::Info& info, const Shader::Profile& profile,
+                                      std::span<const u32> code,
+                                      std::span<const Gcn::DataFormat> attr_data_formats,
+                                      GcnV2::Spirv::VertexStageInfo& out);
+void CanonicalizeFragmentStageInfoForIr(const Shader::Info& info, std::span<const u32> code,
+                                        GcnV2::Spirv::FragmentStageInfo& out);
 
 /// Whether the vertex module writes the emulated clip-distance varying: the user clip planes it
 /// lowers and the ClipDistance slots of the draw's export map, the same two sources
@@ -311,6 +320,13 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
             }
             for (const auto& existing : out.attributes) {
                 if (existing.location == attrib.semantic &&
+                    ::Gcn::GetNumberClass(existing.number_format) !=
+                        ::Gcn::GetNumberClass(sharp.GetNumberFmt())) {
+                    reason = "vs_attr_type";
+                    return false;
+                }
+                if (bb_env_off("BB_V2_CANONICAL_VERTEX_INPUT") &&
+                    existing.location == attrib.semantic &&
                     existing.number_format != sharp.GetNumberFmt()) {
                     reason = "vs_attr_type";
                     return false;
@@ -338,6 +354,16 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
     }
     if (!FillImageSpecs(info, code, force_degamma, out.images, reason)) {
         return false;
+    }
+    if (!bb_env_off("BB_V2_CANONICAL_VERTEX_INPUT")) {
+        std::vector<Gcn::DataFormat> attr_dfmts;
+        if (fetch != nullptr) {
+            attr_dfmts.reserve(fetch->attributes.size());
+            for (const auto& attrib : fetch->attributes) {
+                attr_dfmts.push_back(attrib.GetSharp(info).GetDataFmt());
+            }
+        }
+        CanonicalizeVertexStageInfoForIr(info, profile, code, attr_dfmts, out);
     }
     reason.clear();
     return true;
@@ -445,6 +471,9 @@ bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo&
     }
     if (!FillImageSpecs(info, code, force_degamma, out.images, reason)) {
         return false;
+    }
+    if (!bb_env_off("BB_V2_CANONICAL_FS_INPUTS")) {
+        CanonicalizeFragmentStageInfoForIr(info, code, out);
     }
     reason.clear();
     return true;
@@ -571,8 +600,15 @@ struct PlanImageSlot {
 struct PlanImageSet {
     bool built = false;
     bool requires_wave64 = true;
+    std::array<u64, 4> live_entry_vgpr_words{};
+    u32 interp_attr_mask = 0;
+    std::array<u8, 3> pos_export_comp_mask{};
     std::vector<PlanImageSlot> slots;
     std::vector<PlanImageSlot> samplers;
+
+    [[nodiscard]] bool IsEntryVgprLive(u32 vgpr) const noexcept {
+        return vgpr < 256u && ((live_entry_vgpr_words[vgpr >> 6] >> (vgpr & 63u)) & 1ull) != 0ull;
+    }
 };
 
 /// The key of one program's decode: the program cache's content hash plus the hardware stage
@@ -594,14 +630,98 @@ std::shared_ptr<const PlanImageSet> DecodePlanImages(const Shader::Info& info,
                                                      std::span<const u32> code) {
     auto set = std::make_shared<PlanImageSet>();
     if (!code.empty()) {
-        GcnV2::Plan::Plan plan;
-        std::string reason;
-        std::string detail;
-        if (GcnV2::BuildProgramPlan(code, plan, reason, detail, SpirvStageOf(info),
-                                    &set->requires_wave64)) {
+        const auto fe = GcnV2::AcquireFrontEnd(code);
+        if (fe != nullptr && fe->ok) {
             set->built = true;
+            set->requires_wave64 =
+                GcnV2::Plan::RequiresWave64(fe->ir, fe->plan, SpirvStageOf(info));
+            const auto& ir = fe->ir;
+            const u32 val_count = ir.ValueCount();
+            std::vector<u8> live_val(val_count, 0u);
+            const u32 bcount = ir.BlockCount();
+            for (u32 bi = 0; bi < bcount; ++bi) {
+                const auto blk = ir.Block(bi);
+                if (blk.branch_cond != GcnV2::Ps4Abi::NoValue && blk.branch_cond < val_count) {
+                    live_val[blk.branch_cond] = 1u;
+                }
+                for (u32 pi = 0; pi < blk.phi_count; ++pi) {
+                    const auto phi = ir.Phi(bi, pi);
+                    for (const u32 inc : ir.Incoming(phi)) {
+                        if (inc != GcnV2::Ps4Abi::NoValue && inc < val_count) {
+                            live_val[inc] = 1u;
+                        }
+                    }
+                }
+                for (u32 ii = 0; ii < blk.inst_count; ++ii) {
+                    const auto inst = ir.Inst(bi, ii);
+                    if (inst.op == GcnV2::Ps4Abi::Op::Copy ||
+                        inst.op == GcnV2::Ps4Abi::Op::Bitcast) {
+                        continue;
+                    }
+                    const auto inst_args = ir.Args(inst);
+                    for (u32 ai = 0; ai < inst_args.size(); ++ai) {
+                        if (inst.op == GcnV2::Ps4Abi::Op::Interp && ai == 1u &&
+                            inst.imm < ir.MemCount() && ir.Mem(inst.imm).interp_mode == 0u) {
+                            continue;
+                        }
+                        const u32 arg = inst_args[ai];
+                        if (arg != GcnV2::Ps4Abi::NoValue && arg < val_count) {
+                            live_val[arg] = 1u;
+                        }
+                    }
+                }
+            }
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                for (u32 bi = 0; bi < bcount; ++bi) {
+                    const u32 icount = ir.Block(bi).inst_count;
+                    for (u32 ii = 0; ii < icount; ++ii) {
+                        const auto inst = ir.Inst(bi, ii);
+                        if ((inst.op != GcnV2::Ps4Abi::Op::Copy &&
+                             inst.op != GcnV2::Ps4Abi::Op::Bitcast) ||
+                            inst.result == GcnV2::Ps4Abi::NoValue || inst.result >= val_count ||
+                            live_val[inst.result] == 0u) {
+                            continue;
+                        }
+                        for (const u32 arg : ir.Args(inst)) {
+                            if (arg != GcnV2::Ps4Abi::NoValue && arg < val_count &&
+                                live_val[arg] == 0u) {
+                                live_val[arg] = 1u;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for (u32 vid = 0; vid < val_count; ++vid) {
+                if (live_val[vid] == 0u) {
+                    continue;
+                }
+                const auto val = ir.Value(vid);
+                if (val.kind == GcnV2::Ps4Abi::ValueKind::Entry &&
+                    val.var != GcnV2::Ps4Abi::NoVar) {
+                    const u16 v = u16(val.var);
+                    if (GcnV2::Ir::GcnReg::IsVgpr(v)) {
+                        const u32 vgpr = GcnV2::Ir::GcnReg::VgprIndex(v);
+                        if (vgpr < 256u) {
+                            set->live_entry_vgpr_words[vgpr >> 6] |= (1ull << (vgpr & 63u));
+                        }
+                    }
+                }
+            }
+            const u32 mem_count = ir.MemCount();
+            for (u32 mid = 0; mid < mem_count; ++mid) {
+                const auto mem = ir.Mem(mid);
+                if (mem.kind == GcnV2::Ps4Abi::MemKind::Interp && mem.attr < 32u) {
+                    set->interp_attr_mask |= (1u << mem.attr);
+                } else if (mem.kind == GcnV2::Ps4Abi::MemKind::Export &&
+                           mem.exp_target >= 13u && mem.exp_target <= 15u) {
+                    set->pos_export_comp_mask[mem.exp_target - 13u] |= u8(mem.exp_en & 0xFu);
+                }
+            }
             const u32 stage_slot = ShaderV2::StageSlot(u32(info.sw_stage));
-            for (const auto& resource : plan.resources) {
+            for (const auto& resource : fe->plan.resources) {
                 if (resource.kind != GcnV2::Plan::ResourceKind::Image &&
                     resource.kind != GcnV2::Plan::ResourceKind::Sampler) {
                     continue;
@@ -669,6 +789,220 @@ const PlanImageSet* CachedPlanImages(const Shader::Info& info, std::span<const u
     }
     entry = L1Entry{info.pgm_hash, hw_stage, set};
     return set;
+}
+
+u32 NativeVkFormatChannels(Gcn::DataFormat dfmt, Gcn::NumberFormat nfmt) noexcept {
+    if (GcnToVk::TrySurfaceFormat(dfmt, nfmt) == vk::Format::eUndefined) {
+        return 0u;
+    }
+    switch (dfmt) {
+    case Gcn::DataFormat::Format8:
+    case Gcn::DataFormat::Format16:
+    case Gcn::DataFormat::Format32:
+    case Gcn::DataFormat::FormatBc4:
+        return 1u;
+    case Gcn::DataFormat::Format8_8:
+    case Gcn::DataFormat::Format16_16:
+    case Gcn::DataFormat::Format32_32:
+    case Gcn::DataFormat::FormatBc5:
+        return 2u;
+    case Gcn::DataFormat::Format10_11_11:
+    case Gcn::DataFormat::Format32_32_32:
+    case Gcn::DataFormat::Format5_6_5:
+    case Gcn::DataFormat::Format5_9_9_9:
+    case Gcn::DataFormat::FormatBc6:
+        return 3u;
+    default:
+        return 4u;
+    }
+}
+
+Gcn::NumberFormat CanonicalAttrNumberFormat(Gcn::NumberFormat fmt) noexcept {
+    switch (Gcn::GetNumberClass(fmt)) {
+    case Gcn::NumberClass::Uint:
+        return Gcn::NumberFormat::Uint;
+    case Gcn::NumberClass::Sint:
+        return Gcn::NumberFormat::Sint;
+    default:
+        return Gcn::NumberFormat::Float;
+    }
+}
+
+void CanonicalizeVertexStageInfoForIr(const Shader::Info& info, const Shader::Profile& profile,
+                                      std::span<const u32> code,
+                                      std::span<const Gcn::DataFormat> attr_data_formats,
+                                      GcnV2::Spirv::VertexStageInfo& out) {
+    const PlanImageSet* set = CachedPlanImages(info, code);
+    if (set == nullptr || !set->built) {
+        return;
+    }
+
+    // Track which VGPRs are overwritten by fetch attributes (last writer wins in rbegin..rend).
+    std::array<u32, 256> owner_attr;
+    owner_attr.fill(~0u);
+    for (u32 idx = 0; idx < out.attributes.size(); ++idx) {
+        const u32 base = out.attributes[idx].dest_vgpr;
+        for (u32 c = 0; c < 4u && base + c < owner_attr.size(); ++c) {
+            owner_attr[base + c] = idx;
+        }
+    }
+
+    const auto sys_vgpr_live = [&](u32 vgpr) noexcept {
+        return vgpr < owner_attr.size() && owner_attr[vgpr] == ~0u && set->IsEntryVgprLive(vgpr);
+    };
+    const bool live_v1 = out.num_input_vgprs >= 1u && sys_vgpr_live(1u);
+    const bool live_v2 = out.num_input_vgprs >= 2u && sys_vgpr_live(2u);
+    const bool live_v3 = out.num_input_vgprs >= 3u && sys_vgpr_live(3u);
+    out.num_input_vgprs = live_v3 ? 3u : live_v2 ? 2u : live_v1 ? 1u : 0u;
+    if (!live_v1) {
+        out.step_rate_0 = 0u;
+    }
+    if (!live_v2) {
+        out.step_rate_1 = 0u;
+    }
+
+    if (!profile.needs_clip_distance_emulation) {
+        for (u32 p = 0; p < 3u; ++p) {
+            for (u32 c = 0; c < 4u; ++c) {
+                if (((set->pos_export_comp_mask[p] >> c) & 1u) == 0u) {
+                    out.exports.position[p][c] = {};
+                }
+            }
+        }
+    }
+
+    if (!out.attributes.empty()) {
+        std::vector<GcnV2::Spirv::VertexInputAttribute> kept;
+        kept.reserve(out.attributes.size());
+        const bool same_dfmt_count = attr_data_formats.size() == out.attributes.size();
+        for (u32 idx = 0; idx < out.attributes.size(); ++idx) {
+            auto attr = out.attributes[idx];
+            u32 comp_live = 0u;
+            for (u32 c = 0; c < 4u; ++c) {
+                const u32 v = attr.dest_vgpr + c;
+                if (v < owner_attr.size() && owner_attr[v] == idx && set->IsEntryVgprLive(v)) {
+                    comp_live |= (1u << c);
+                }
+            }
+            if (comp_live == 0u) {
+                continue;
+            }
+            const Gcn::NumberFormat raw_nfmt = attr.number_format;
+            const Gcn::NumberFormat canon_nfmt = CanonicalAttrNumberFormat(raw_nfmt);
+            if (attr.number_conversion == Gcn::NumberConversion::None) {
+                attr.number_format = canon_nfmt;
+            }
+            const u32 vk_channels =
+                (same_dfmt_count && attr.number_conversion == Gcn::NumberConversion::None)
+                    ? NativeVkFormatChannels(attr_data_formats[idx], raw_nfmt)
+                    : 0u;
+            for (u32 c = 0; c < 4u; ++c) {
+                if (((comp_live >> c) & 1u) == 0u) {
+                    attr.swizzle.array[c] = Gcn::IdentityMapping.array[c];
+                    continue;
+                }
+                if (vk_channels >= 1u && vk_channels <= 3u && c >= vk_channels) {
+                    if ((c == 1u || c == 2u) &&
+                        attr.swizzle.array[c] == Gcn::CompSwizzle::Zero) {
+                        attr.swizzle.array[c] = Gcn::IdentityMapping.array[c];
+                    } else if (c == 3u && canon_nfmt == Gcn::NumberFormat::Float &&
+                               attr.swizzle.array[3] == Gcn::CompSwizzle::One) {
+                        attr.swizzle.array[3] = Gcn::CompSwizzle::Alpha;
+                    }
+                }
+            }
+            kept.push_back(attr);
+        }
+        out.attributes = std::move(kept);
+    }
+}
+
+void CanonicalizeFragmentStageInfoForIr(const Shader::Info& info, std::span<const u32> code,
+                                        GcnV2::Spirv::FragmentStageInfo& out) {
+    const PlanImageSet* set = CachedPlanImages(info, code);
+    if (set == nullptr || !set->built) {
+        return;
+    }
+
+    u32 at = 0u;
+    at += out.persp_sample ? 2u : 0u;
+    at += out.persp_center ? 2u : 0u;
+    at += out.persp_centroid ? 2u : 0u;
+    at += out.persp_pull_model ? 3u : 0u;
+    at += out.linear_sample ? 2u : 0u;
+    at += out.linear_center ? 2u : 0u;
+    at += out.linear_centroid ? 2u : 0u;
+    at += out.line_stipple ? 1u : 0u;
+
+    const u32 at_px = out.pos_x ? at++ : ~0u;
+    const u32 at_py = out.pos_y ? at++ : ~0u;
+    const u32 at_pz = out.pos_z ? at++ : ~0u;
+    const u32 at_pw = out.pos_w ? at++ : ~0u;
+    const u32 at_ff = out.front_face ? at++ : ~0u;
+    const u32 at_anc = out.ancillary ? at++ : ~0u;
+    const u32 at_cov = out.sample_coverage ? at++ : ~0u;
+
+    // Prune dead trailing system VGPRs from highest to lowest so every remaining live system VGPR
+    // keeps its exact physical register index.
+    if (out.sample_coverage && !set->IsEntryVgprLive(at_cov)) {
+        out.sample_coverage = false;
+        out.en_sample_coverage = false;
+    }
+    if (!out.sample_coverage && out.ancillary && !set->IsEntryVgprLive(at_anc)) {
+        out.ancillary = false;
+        out.en_ancillary = false;
+    }
+    if (!out.sample_coverage && !out.ancillary && out.front_face &&
+        !set->IsEntryVgprLive(at_ff)) {
+        out.front_face = false;
+    }
+    if (!out.front_face) {
+        out.en_front_face = false;
+        out.front_face_all_bits = false;
+    }
+    if (!out.sample_coverage && !out.ancillary && !out.front_face) {
+        if (out.pos_w && !set->IsEntryVgprLive(at_pw)) {
+            out.pos_w = false;
+            out.en_pos_w = false;
+        }
+        if (!out.pos_w && out.pos_z && !set->IsEntryVgprLive(at_pz)) {
+            out.pos_z = false;
+            out.en_pos_z = false;
+        }
+        if (!out.pos_w && !out.pos_z && out.pos_y && !set->IsEntryVgprLive(at_py)) {
+            out.pos_y = false;
+            out.en_pos_y = false;
+        }
+        if (!out.pos_w && !out.pos_z && !out.pos_y && out.pos_x &&
+            !set->IsEntryVgprLive(at_px)) {
+            out.pos_x = false;
+            out.en_pos_x = false;
+        }
+    }
+    if (!out.sample_coverage || !out.en_sample_coverage) {
+        out.num_samples = 1u;
+    }
+
+    if (!out.clip_distance_emulation) {
+        const u32 needed_inputs =
+            set->interp_attr_mask == 0u
+                ? 0u
+                : std::min<u32>(out.num_inputs, u32(std::bit_width(set->interp_attr_mask)));
+        out.num_inputs = needed_inputs;
+        for (u32 i = 0; i < out.inputs.size(); ++i) {
+            if (i >= out.num_inputs) {
+                out.inputs[i] = {};
+            } else if (((set->interp_attr_mask >> i) & 1u) == 0u) {
+                out.inputs[i] = {
+                    .location = i,
+                    .default_value = 0,
+                    .is_default = false,
+                    .is_flat = false,
+                    .is_passthrough = false,
+                };
+            }
+        }
+    }
 }
 
 /// The sampled type class of one T#: an integer format reads its texel words, everything else
