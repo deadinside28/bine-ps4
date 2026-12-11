@@ -46,6 +46,9 @@ public:
     [[nodiscard]] auto GetImageCount() const noexcept -> u32 {
         return state_->image_count;
     }
+    [[nodiscard]] vk::PresentModeKHR GetPresentMode() const noexcept {
+        return static_cast<vk::PresentModeKHR>(state_->present_mode);
+    }
     [[nodiscard]] auto GetExtent() const noexcept -> vk::Extent2D {
         return vk::Extent2D{state_->extent_width, state_->extent_height};
     }

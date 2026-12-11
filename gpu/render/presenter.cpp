@@ -95,25 +95,19 @@ bool PresentDirectPathEnabled() noexcept {
     return on;
 }
 
-bool PresentPaceGpuEnabled() noexcept {
+bool PresentPaceGpuEnabled(vk::PresentModeKHR mode) noexcept {
     static std::atomic<u64> cached_state{0};
     const u32 ep = bb_env_cache_epoch();
     const u64 cur = cached_state.load(std::memory_order_relaxed);
-    if (static_cast<u32>(cur >> 32) == ep && (cur & 2ull) != 0ull) {
-        return (cur & 1ull) != 0ull;
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 4ull) != 0ull) {
+        const u64 policy = cur & 3ull;
+        return policy == 1 || (policy == 2 && mode == vk::PresentModeKHR::eMailbox);
     }
-    bool on = false;
-    if (bb_env_off("BB_PRESENT_PACE_GPU")) {
-        on = false;
-    } else if (bb_env_on("BB_PRESENT_PACE_GPU")) {
-        on = true;
-    } else {
-        const char* mode = bb_env("BB_PRESENT_MODE");
-        on = (mode == nullptr || *mode == '\0' || std::strcmp(mode, "Mailbox") == 0);
-    }
-    cached_state.store((static_cast<u64>(ep) << 32) | 2ull | (on ? 1ull : 0ull),
+    const u64 policy = bb_env_off("BB_PRESENT_PACE_GPU") ? 0
+                       : bb_env_on("BB_PRESENT_PACE_GPU") ? 1 : 2;
+    cached_state.store((static_cast<u64>(ep) << 32) | 4ull | policy,
                        std::memory_order_relaxed);
-    return on;
+    return policy == 1 || (policy == 2 && mode == vk::PresentModeKHR::eMailbox);
 }
 
 /// BB_FRAMES_AHEAD (default 1, or 2 under BB_PACING_OVERLAP=1 when LowLatency is inactive):
@@ -996,12 +990,16 @@ bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine
             return false;
         }
     }
-    BbTimeline::Note(BbTimeline::AcquireBegin);
-    const bool bine_acquired = swapchain.AcquireNextImage();
-    BbTimeline::Note(BbTimeline::AcquireEnd);
-    if (!bine_acquired) {
+    const auto acquire = [&] {
+        BbTimeline::Note(BbTimeline::AcquireBegin);
+        BbStats::WaitTimer timer{BbStats::present_wait_ns};
+        const bool ok = swapchain.AcquireNextImage();
+        BbTimeline::Note(BbTimeline::AcquireEnd);
+        return ok;
+    };
+    if (!acquire()) {
         bine_recreate();
-        if (!swapchain.AcquireNextImage()) {
+        if (!acquire()) {
             // Resized faster than the swapchain can follow: this frame is skipped.
             LOG_WARNING(Render_Vulkan, "Skipping a frame: no swapchain image");
             return false;
@@ -1114,7 +1112,7 @@ bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine
         }
         image_present_ticks_.push_back({bine_swapImage, bine_tick});
     };
-    const bool bine_paceGpu = !bine_blank && PresentPaceGpuEnabled();
+    const bool bine_paceGpu = !bine_blank && PresentPaceGpuEnabled(swapchain.GetPresentMode());
     if (PresentDirectPathEnabled() && !bine_paceGpu) {
         bool bine_ok = true;
         {

@@ -393,7 +393,7 @@ BB_ENV(BB_PM4_WAIT_US, TUNING, "=N (default 20000): command processor wait timeo
 BB_ENV(BB_PRELOAD_BACKGROUND, TUNING, "=0: cached pipelines loaded before the game starts instead of in the background")
 BB_ENV(BB_PREP_WORKERS, TUNING, "=N (0-16): draw preparation threads (default 0: the draws are prepared on the game's own GX threads or on the GPU thread; a positive N starts the port's scanner and workers)")
 BB_ENV(BB_PRESENT_MODE, TUNING, "=Mailbox / Fifo / Immediate: swapchain present mode (default Mailbox)")
-BB_ENV(BB_PRESENT_PACE_GPU, TUNING, "=0|1|auto (default auto: 1 when BB_PRESENT_MODE is Mailbox, else 0): wait for the present command buffer's timeline tick on bb:Present before vkQueuePresentKHR so Wayland Mailbox at 100% GPU load commits an already-signaled present fence instead of overwriting unlatched pending buffers; =1 forces on, =0 disables")
+BB_ENV(BB_PRESENT_PACE_GPU, TUNING, "=0|1|auto (default auto: 1 when the selected swapchain mode is Mailbox, else 0): wait for the present command buffer's timeline tick on bb:Present before vkQueuePresentKHR so Wayland Mailbox at 100% GPU load commits an already-signaled present fence instead of overwriting unlatched pending buffers; =1 forces on, =0 disables")
 BB_ENV(BB_PRESENT_THREAD, TUNING, "=0: present on the vblank thread instead of its own")
 BB_ENV(BB_PROMOTE_MB_PER_FRAME, TUNING, "=N (0 none; default 32 on cards up to 4 GiB, else 256): VRAM copies per frame")
 BB_ENV(BB_RANGE_GENERATIONS, TUNING, "=0: memoized texture lookups expire with any image registered anywhere instead of over their own memory")
