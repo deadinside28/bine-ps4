@@ -177,7 +177,11 @@ void Rasterizer::ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawB
         bine_regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
     const bool bine_keepTmaskZero =
         GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported();
-    for (s32 bine_cb = 0; bine_cb < std::bit_width(bine_key.mrt_mask); ++bine_cb) {
+    const s32 bine_numMrt = std::bit_width(bine_key.mrt_mask);
+    for (s32 bine_cb = bine_numMrt; bine_cb < s32(Gcn::NUM_COLOR_BUFFERS); ++bine_cb) {
+        bine_cbDescs[bine_cb].first = {};
+    }
+    for (s32 bine_cb = 0; bine_cb < bine_numMrt; ++bine_cb) {
         auto& [image_id, desc] = bine_cbDescs[bine_cb];
         const auto& bine_colBuf = bine_regs.color_buffers[bine_cb];
         const u32 bine_targetMask = bine_regs.color_target_mask.GetMask(bine_cb);
@@ -388,6 +392,9 @@ bool Rasterizer::TryFastPassTargets(const GraphicsPipeline* bine_pipeline,
             (bine_key.mrt_mask & (1u << bine_cb)) != 0 && !bine_snap.cb_ids[bine_cb]) {
             return false;
         }
+    }
+    for (u32 bine_cb = bine_numColor; bine_cb < Gcn::NUM_COLOR_BUFFERS; ++bine_cb) {
+        bine_cbDescs[bine_cb].first = {};
     }
     for (u32 bine_cb = 0; bine_cb < bine_numColor; ++bine_cb) {
         auto& bine_imageId = bine_cbDescs[bine_cb].first;
@@ -619,6 +626,9 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
     auto& bine_cbDescs = bine_ctx.cb_descs;
     auto& bine_dbDesc = bine_ctx.db_desc;
     auto& bine_boundImages = bine_ctx.bound_images;
+    for (u32 bine_cb = bine_numColor; bine_cb < Gcn::NUM_COLOR_BUFFERS; ++bine_cb) {
+        bine_cbDescs[bine_cb].first = {};
+    }
     for (u32 bine_cb = 0; bine_cb < bine_numColor; ++bine_cb) {
         const VideoCore::ImageId id = match->cb_ids[bine_cb];
         bine_cbDescs[bine_cb].first = id;

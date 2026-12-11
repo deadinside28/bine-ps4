@@ -3046,6 +3046,9 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color, VideoCore::
         }
         [[fallthrough]];
     case UiComposition::Background::Copy:
+        if (!Active() && camera_motion.Ready() && ldr_target && ldr_target != color) {
+            return;
+        }
         RunUiOnly(color, depth);
         return;
     }

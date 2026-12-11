@@ -3362,10 +3362,10 @@ void Rasterizer::NoteUpscalerDraw(const GraphicsPipeline* pipeline,
         const bool was_ui = upscaler->InUiPhase();
         const auto& regs = Regs();
         const auto& viewport = regs.viewports[0];
+        // Only an explicit 1920x1080 viewport may trigger UI-phase entry via native_viewport;
+        // once in UI phase, ApplyTargetRedirect still scales CLIP_DISABLE window-space UI draws.
         const bool native_viewport =
-            UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2) ||
-            (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
-             !regs.viewport_control.yscale_enable);
+            UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2);
         upscaler->OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
                          ctx.cb_descs[0].first, ctx.db_desc.first, native_viewport);
         if (upscaler->InUiPhase() != was_ui) {
@@ -3418,7 +3418,13 @@ void Rasterizer::PublishGameVkDrawEnv(const DrawBindingContext& ctx) const noexc
         (FastUpscalerEnabled() && FastUpscalerInUiPhase()) ||
         (FastInfTaaEnabled() && FastInfTaaActive() && !suppress_ui_phase_for_frame_start_);
     const u64 ui_trigger_vs = upscaler != nullptr ? upscaler->UiTriggerVs() : 0u;
-    const bool ui_scaled_session = FastUpscalerIsScaled();
+    // Match TemporalUpscaler::OnDraw (`scaled_session && native_viewport`), which is active only
+    // when BB_RENDER_RES patches guest scene targets while keeping guest UI at 1920x1080.
+    static const bool render_res_session = [] {
+        const char* res = bb_env("BB_RENDER_RES");
+        return res != nullptr && res[0] != '\0';
+    }();
+    const bool ui_scaled_session = FastUpscalerEnabled() && render_res_session;
     const u8 active_clip_space = static_cast<u8>(Regs().clipper_control.clip_space);
     static const bool fix_ui_motion = !bb_env_off("BB_GAME_VK_PUBLISH_UI_MOTION_FIX");
     const u32 ui_motion_param =
@@ -3507,13 +3513,22 @@ void Rasterizer::NoteUpscalerSpan(const GameVkDirect::RecordedSpan& span,
     if (!FastUpscalerEnabled() || !InOrder()) {
         return;
     }
+    const u32 span_mrt_count =
+        (span.published != nullptr && span.published->pipeline != nullptr)
+            ? u32(std::popcount(span.published->pipeline->GetGraphicsKey().mrt_mask))
+            : 0u;
+    if (span_mrt_count > 1u) {
+        return;
+    }
+    const VideoCore::ImageId span_color =
+        span_mrt_count == 1u ? ctx.cb_descs[0].first : VideoCore::ImageId{};
     const bool was_ui = upscaler->InUiPhase();
     for (const GameVkDirect::SpanUpscalerDraw& note : span.upscaler_draws) {
         if (note.pipeline == nullptr) {
             continue;
         }
         upscaler->OnDraw(note.pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
-                         ctx.cb_descs[0].first, ctx.db_desc.first, note.native_viewport);
+                         span_color, ctx.db_desc.first, note.native_viewport);
     }
     if (upscaler->InUiPhase() != was_ui) {
         RefreshFrameFastFlags();

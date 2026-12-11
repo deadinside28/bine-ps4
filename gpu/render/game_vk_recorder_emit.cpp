@@ -1043,6 +1043,57 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         ReportDrawReject("state", "programs", stream, nullptr);
         return reject_fate(ZeroAbInlineReason::RecOther);
     }
+    const auto is_special_draw_pass = [](const Gcn::Regs& r) noexcept -> bool {
+        using Mode = Gcn::ColorControl::OperationMode;
+        switch (r.color_control.mode) {
+        case Mode::EliminateFastClear:
+        case Mode::FmaskDecompress:
+        case Mode::Resolve:
+            return true;
+        default:
+            break;
+        }
+        if (r.primitive_type == Gcn::PrimitiveType::None) {
+            return true;
+        }
+        if (r.color_control.mode == Mode::Disable) {
+            const auto& db = r.depth_buffer;
+            const auto& force = r.depth_render_override;
+            const bool depth_copy =
+                force.force_z_dirty && force.force_z_valid && db.DepthValid() &&
+                db.DepthWriteValid() && db.DepthAddress() != db.DepthWriteAddress();
+            const bool stencil_copy =
+                force.force_stencil_dirty && force.force_stencil_valid && db.StencilValid() &&
+                db.StencilWriteValid() && db.StencilAddress() != db.StencilWriteAddress();
+            if (depth_copy || stencil_copy) {
+                return true;
+            }
+        }
+        return false;
+    };
+    {
+        using Mode = Gcn::ColorControl::OperationMode;
+        const bool known_cb_ctl = stream.clear_state_seen || stream.Has(0xA202);
+        const bool known_prim = stream.clear_state_seen || stream.Has(0xC242);
+        const bool known_db_ov = stream.clear_state_seen || stream.Has(0xA003);
+        const Mode cb_mode = stream.shadow.color_control.mode;
+        const bool stream_special_cb =
+            known_cb_ctl && (cb_mode == Mode::EliminateFastClear ||
+                             cb_mode == Mode::FmaskDecompress || cb_mode == Mode::Resolve);
+        const bool stream_none_prim =
+            known_prim && stream.shadow.primitive_type == Gcn::PrimitiveType::None;
+        const auto& force = stream.shadow.depth_render_override;
+        const bool stream_db_copy_ov =
+            known_db_ov &&
+            ((force.force_z_dirty && force.force_z_valid) ||
+             (force.force_stencil_dirty && force.force_stencil_valid)) &&
+            (!known_cb_ctl || cb_mode == Mode::Disable);
+        if (stream_special_cb || stream_none_prim || stream_db_copy_ov) {
+            g_count.spans_rejected_state.fetch_add(1, std::memory_order_relaxed);
+            ReportDrawReject("state", "pass_op", stream, nullptr);
+            return reject_fate(ZeroAbInlineReason::RecOther);
+        }
+    }
     const bool is_indirect = indirect_spec != nullptr && indirect_spec->active;
     const u16 ind_vtx_sgpr = is_indirect ? indirect_spec->vertex_sgpr_offset : 0u;
     const u16 ind_inst_sgpr = is_indirect ? indirect_spec->instance_sgpr_offset : 0u;
@@ -2698,6 +2749,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         effective_scale = fp.effective_scale;
         effective_scene_size = fp.effective_scene_size;
     } else {
+        if (is_special_draw_pass(*effective)) {
+            g_count.spans_rejected_state.fetch_add(1, std::memory_order_relaxed);
+            ReportDrawReject("state", "pass_op", stream, nullptr);
+            return reject_fate(ZeroAbInlineReason::RecOther);
+        }
         const u64 draw_vs_hash =
             (pub->pipeline != nullptr)
                 ? pub->pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash
@@ -4321,10 +4377,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         SpanUpscalerDraw note;
         note.pipeline = pub->pipeline;
         const auto& vp = effective->viewports[0];
-        note.native_viewport =
-            UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2) ||
-            (effective->IsClipDisabled() && !effective->viewport_control.xscale_enable &&
-             !effective->viewport_control.yscale_enable);
+        // Only an explicit 1920x1080 viewport triggers UI-phase entry in BB_RENDER_RES sessions;
+        // CLIP_DISABLE screen-space quads also match 2560x1080 fullscreen scene/post passes.
+        note.native_viewport = UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2);
         if (!sess_dirty_fp_v2 || span.upscaler_draws.empty() ||
             span.upscaler_draws.back().pipeline != note.pipeline ||
             span.upscaler_draws.back().native_viewport != note.native_viewport) {

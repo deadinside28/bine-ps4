@@ -2303,10 +2303,17 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
         target_h = regs.depth_buffer.Height();
     }
     const auto& vp = regs.viewports[0];
+    const bool explicit_native_viewport =
+        UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2);
     const bool native_viewport =
-        UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2) ||
+        explicit_native_viewport ||
         (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
          !regs.viewport_control.yscale_enable);
+    const bool special_pass_op =
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::EliminateFastClear ||
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::FmaskDecompress ||
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Resolve ||
+        regs.primitive_type == Gcn::PrimitiveType::None;
 
     ScenePassEnvSnapshot scene_env{};
     u64 used_scene_seq = cur_scene_seq;
@@ -2370,9 +2377,9 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
         env.ui_output_width != 0 && env.ui_output_height != 0 &&
         active_color_count <= 1u && color_matches_ui && target_size_ok;
     const bool is_ui_trigger_draw =
-        could_be_ui_trigger && vs_hash != 0 &&
+        !special_pass_op && could_be_ui_trigger && vs_hash != 0 &&
         (vs_hash == env.ui_trigger_vs || UiComposition::MovieShader(vs_hash) ||
-         (env.ui_scaled_session != 0 && native_viewport));
+         (env.ui_scaled_session != 0 && explicit_native_viewport));
     if (is_ui_trigger_draw) {
         ctx.predicted_ui_phase = true;
         ctx.ui_phase_overridden_by_scene = false;
