@@ -470,12 +470,18 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& bine
     Image& bine_cached = slot_images[bine_cacheId];
     const ImageInfo& bine_old = bine_cached.info;
     const bool bine_stale = CurrentTick() - bine_cached.tick_accessed_last > TicksBeforeRemoval;
+    static const bool evict_recycled_rt = !bb_env_off("BB_RT_OVERLAP_EVICT");
+    const bool bine_canEvictOverlap =
+        bine_stale || (evict_recycled_rt && !bine_cached.BindingState().is_target &&
+                       !bine_cached.BindingState().is_bound &&
+                       (bine_cached.Content().usage.render_target ||
+                        bine_cached.Content().usage.depth_target));
 
     if (bine_info.guest_address == bine_old.guest_address) {
         // Different block layouts at one address: most likely memory reused from a pool.
         if (bine_info.BlockDim() != bine_old.BlockDim() ||
             bine_info.num_bits * bine_info.num_samples != bine_old.num_bits * bine_old.num_samples) {
-            if (bine_stale) {
+            if (bine_canEvictOverlap) {
                 FreeImage(bine_cacheId);
             }
             return {bine_mergedId, -1, -1};
@@ -508,7 +514,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& bine
         }
         // Larger only by its tiling: the address reused for another image.
         if (bine_info.tile_mode != bine_old.tile_mode) {
-            if (bine_stale) {
+            if (bine_canEvictOverlap) {
                 FreeImage(bine_cacheId);
             }
             return {bine_mergedId, -1, -1};
@@ -539,7 +545,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& bine
             }
         }
         // A chance overlap.
-        if (bine_stale) {
+        if (bine_canEvictOverlap) {
             FreeImage(bine_cacheId);
         }
         return {{}, -1, -1};

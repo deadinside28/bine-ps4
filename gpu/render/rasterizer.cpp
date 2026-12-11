@@ -3285,10 +3285,14 @@ void Rasterizer::NoteUpscalerDraw(const GraphicsPipeline* pipeline,
     if (FastUpscalerEnabled() && InOrder() &&
         std::popcount(pipeline->GetGraphicsKey().mrt_mask) == 1) {
         const bool was_ui = upscaler->InUiPhase();
-        const auto& viewport = Regs().viewports[0];
+        const auto& regs = Regs();
+        const auto& viewport = regs.viewports[0];
+        const bool native_viewport =
+            UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2) ||
+            (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
+             !regs.viewport_control.yscale_enable);
         upscaler->OnDraw(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
-                         ctx.cb_descs[0].first, ctx.db_desc.first,
-                         UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2));
+                         ctx.cb_descs[0].first, ctx.db_desc.first, native_viewport);
         if (upscaler->InUiPhase() != was_ui) {
             RefreshFrameFastFlags();
         }

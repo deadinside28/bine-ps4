@@ -4298,7 +4298,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         SpanUpscalerDraw note;
         note.pipeline = pub->pipeline;
         const auto& vp = effective->viewports[0];
-        note.native_viewport = UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2);
+        note.native_viewport =
+            UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2) ||
+            (effective->IsClipDisabled() && !effective->viewport_control.xscale_enable &&
+             !effective->viewport_control.yscale_enable);
         if (!sess_dirty_fp_v2 || span.upscaler_draws.empty() ||
             span.upscaler_draws.back().pipeline != note.pipeline ||
             span.upscaler_draws.back().native_viewport != note.native_viewport) {

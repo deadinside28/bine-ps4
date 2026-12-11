@@ -477,6 +477,21 @@ void TextureCache::RefreshImage(Image& image, bool partial_ok) {
     // creator's exposure (1x1, written by a compute shader) went to 0: no character (#178).
     const bool gpu_modified = True(image.Content().flags & ImageFlagBits::GpuModified);
     const bool gpu_written = gpu_modified && False(image.Content().flags & ImageFlagBits::GpuDirty);
+    static const bool skip_rt_stale_reupload = !bb_env_off("BB_RT_SKIP_STALE_REUPLOAD");
+    if (skip_rt_stale_reupload && gpu_written && info.props.is_tiled &&
+        (image.Content().usage.render_target || image.Content().usage.depth_target)) {
+        for (u32 level = 0; level < levels; ++level) {
+            const auto& layout = info.mips_layout[level];
+            image.Content().mip_hashes[level] = XXH3_64bits(
+                std::bit_cast<const u8*>(info.guest_address) + layout.offset, layout.size);
+        }
+        WatchImage(image, "refresh: skipped stale cpu write into gpu render target");
+        image.Content().flags &= ~ImageFlagBits::Dirty;
+        image.Content().resident_level = 0;
+        BumpImageStateEpoch();
+        Vulkan::V2Ready::NoteImageModified(image.self_id);
+        return;
+    }
     // Past the frame's upload budget a sampled texture starts with its small levels.
     const u32 first = !gpu_modified && partial_ok ? PartialUploadStart(image) : 0u;
     const bool was_partial = image.Content().resident_level != 0;

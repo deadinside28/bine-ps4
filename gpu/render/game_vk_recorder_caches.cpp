@@ -2299,16 +2299,21 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
             ctx.ui_phase_overridden_by_scene = true;
         }
     }
-    const bool depth_ok =
-        (db_addr == 0) || (env.ui_depth_addr == 0) || (db_addr == env.ui_depth_addr);
     const bool target_size_ok =
         env.ui_guest_width == 0 || env.ui_guest_height == 0 ||
         (target_w >= env.ui_guest_width && target_w < env.ui_guest_width + 8u &&
          target_h >= env.ui_guest_height && target_h < env.ui_guest_height + 8u);
+    // TemporalUpscaler::OnDraw adopts any bound UI depth (PrepareUiDepth) when color == ui_color,
+    // and triggers RunScaled/RunUiOnly on any render-size RGBA8 target (even double-buffered LDR).
+    const bool color_matches_ui =
+        cb0_addr != 0 &&
+        (cb0_addr == env.ui_color_addr ||
+         (env.ui_scaled_session != 0 && target_size_ok &&
+          (regs.color_buffers[0].GetNumberFmt() == Gcn::NumberFormat::Unorm ||
+           regs.color_buffers[0].GetNumberFmt() == Gcn::NumberFormat::Srgb)));
     const bool could_be_ui_trigger =
         env.ui_output_width != 0 && env.ui_output_height != 0 &&
-        active_color_count <= 1u && cb0_addr != 0 && cb0_addr == env.ui_color_addr && depth_ok &&
-        target_size_ok;
+        active_color_count <= 1u && color_matches_ui && target_size_ok;
     const bool is_ui_trigger_draw =
         could_be_ui_trigger && vs_hash != 0 &&
         (vs_hash == env.ui_trigger_vs || UiComposition::MovieShader(vs_hash) ||

@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (675)
+## Tuning (678)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -533,8 +533,11 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_RING_DEDUP` | =1/0: force on/off (default: on discrete GPUs, off integrated): constants already in the constant ring with the same bytes bound there again, not copied over the bus once more |
 | `BB_RING_MEMO` | =1/0: force on/off (default: on discrete GPUs, off integrated): a small read-only guest range copied into the constant ring again without hashing or copying when nothing changed it since its last copy |
 | `BB_RING_MEMO_SLOTS` | =2^n: slots of the BB_RING_MEMO table (default 4096) |
+| `BB_RT_OVERLAP_EVICT` | =0/1 (default 1): immediately evict unbound cached render/depth targets on incompatible layout/tiling or sub-range pool recycling overlap instead of waiting TicksBeforeRemoval |
+| `BB_RT_SKIP_STALE_REUPLOAD` | =0/1 (default 1): skip re-uploading stale guest RAM over live GPU-written tiled render/depth targets when CPU allocator metadata touches recycled SystemShared pages |
 | `BB_RUNTIME_ADAPTIVE_MUTEX` | =0/1 (default 1): use PTHREAD_MUTEX_ADAPTIVE_NP for PS4 normal/adaptive mutexes and short 24-iter pause+trylock spin before futex wait; =0 disables |
 | `BB_RUNTIME_FAST_SYNC` | =0/1 (default 1): per-semaphore locks with O(1) ID lookup, per-thread cached condition variables, cached BB_TRACE_SEMA, gated sync stats counters, and waiter-gated event-flag broadcasts in PS4 sync HLE; =0 restores legacy global-lock and stats behavior |
+| `BB_SCALED_GRAPHICS_HEAPS` | =0/1 (default 0): use legacy proportional (pixels/1080p-1)/3 graphics heap scaling instead of full 3952/2560 MiB heaps above 1920x1080 |
 | `BB_SCENE_COPY_PROXY` | =0: disable proxy-to-proxy image copies in SceneTargets |
 | `BB_SCENE_DEPTH_PROXIES` | =0: depth images read at the native size, not as reduced proxies |
 | `BB_SCENE_MIP_BIAS_OFFSET` | =offset (default -1): FSR scene mip bias offset, 0: the ratio alone |
