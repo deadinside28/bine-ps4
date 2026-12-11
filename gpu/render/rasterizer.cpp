@@ -1166,19 +1166,25 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     // The display pass is the frame boundary (V2Ready::OnFrameBoundary and the profiler run
     // there); the game's own recorded draws do not describe it.
     static const bool taa_resize_fix = !bb_env_off("BB_TAA_RESIZE_FIX");
-    // V2Ready / GameVkDirect D1 does not sample SceneTargets scene_proxy images; when the user
-    // changes upscaler preset live in-game (size != native, both downscale and upscale), fall back
-    // to inline draws which properly handle scene_proxy/SampleProxy/NativeAccess.
+    // Ready tables describe native views. Keep the proxy-rendered part of the frame on the
+    // inline path, including the draw that can start it. Outside that part D1 can use the native
+    // views after resolving outstanding proxy writes.
     static const bool d1_allow_reduced = bb_env_on("BB_D1_ALLOW_REDUCED");
+    const bool guard_scene_proxies =
+        taa_resize_fix && !d1_allow_reduced && scene_targets != nullptr && scene_targets->Reduced();
     if (FastFrameCaptureActive() || !span.secondary_cmdbuf || published == nullptr ||
         published->pipeline == nullptr ||
-        (taa_resize_fix && !d1_allow_reduced && scene_targets != nullptr &&
-         scene_targets->Reduced()) ||
+        (guard_scene_proxies && upscaler->RasterScaling() &&
+         (scene_started || std::popcount(published->pipeline->GetGraphicsKey().mrt_mask & 0x7fu) >= 5)) ||
         (regs.color_buffers[0] && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) ||
         !FilterDrawPasses()) {
         // This span's fallback runs inline: whatever is pending must execute before it.
         FlushPendingGameVkSpans();
         return reject(GameVkDirect::ExecuteReject::Other);
+    }
+    if (guard_scene_proxies && scene_targets->HasPendingNativeResolve()) {
+        FlushPendingGameVkSpans();
+        scene_targets->ResolveAll();
     }
     const GraphicsPipeline* const pipeline = published->pipeline;
     // The invalidation epoch only gates whether the rows are still dispatched, the table masks

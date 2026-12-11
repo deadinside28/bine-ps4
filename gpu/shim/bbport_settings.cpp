@@ -438,10 +438,11 @@ bool ResolutionNeedsRestart() {
     // Over the startup patch (HybridSession) presets and the output apply at once (proxies,
     // larger than the game's targets too); the upscaler's kind needs the next start.
     const bool preset_restart = !HybridSession() && v.preset != v.startup_preset;
-    // Hybrid: another output applies at once too (the scene within the game's targets).
+    // Hybrid can switch between native and FSR over the startup patch.
     return FixedRenderSession() &&
         (preset_restart || (!HybridSession() && CurrentOutput() != v.startup_output) ||
-         (v.upscaler == UpscalerOff) != (v.startup_upscaler == UpscalerOff) ||
+         (!HybridSession() &&
+          (v.upscaler == UpscalerOff) != (v.startup_upscaler == UpscalerOff)) ||
          (v.upscaler == UpscalerTaa) != (v.startup_upscaler == UpscalerTaa));
 }
 

@@ -91,6 +91,7 @@ public:
     /// first (the game copies its targets every frame for the next one). False: not done.
     bool CopyProxy(VideoCore::ImageId src, VideoCore::ImageId dst);
     void ResolveAll();
+    [[nodiscard]] bool HasPendingNativeResolve() const noexcept { return pending_native_resolve; }
     void CleanupStaleEntries(); ///< Remove proxy entries for images no longer in texture cache
     bool debug = false; ///< BB_SCENE_DEBUG frame: print resolves and fills
     /// Set around a shader's sampled or storage access (Rasterizer::TransitSampled). Those
@@ -98,6 +99,7 @@ public:
     /// after a live preset change: black glows and lamp travel fades, so only for diagnostics).
     bool sampled_access = false;
 private:
+    bool pending_native_resolve = false;
     void SyncCachedState() noexcept;
     const Instance& instance;
     Scheduler& scheduler;

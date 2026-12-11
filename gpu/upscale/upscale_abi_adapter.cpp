@@ -1758,7 +1758,10 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
         copying = false;
         Api()->scene_targets_attachment(backend_, &nd, ps.width, ps.height, &vd, &needs_fill, &out);
     }
-    if (out.image) MarkSceneProxy(native_img);
+    if (out.image) {
+        MarkSceneProxy(native_img);
+        pending_native_resolve = true;
+    }
     return {vk::Image{reinterpret_cast<VkImage>(out.image)},
             vk::ImageView{reinterpret_cast<VkImageView>(out.view)},
             static_cast<vk::ImageLayout>(out.layout), vk::ImageUsageFlags{out.usage}};
@@ -1919,11 +1922,13 @@ bool SceneTargets::CopyProxy(VideoCore::ImageId src_id, VideoCore::ImageId dst_i
         return false;
     }
     MarkSceneProxy(*dst);
+    pending_native_resolve = true;
     return true;
 }
 
 void SceneTargets::ResolveAll() {
     if (!backend_) return;
+    pending_native_resolve = false;
     const uint32_t count = Api()->scene_targets_list_tracked_uids(backend_, nullptr, 0);
     if (count == 0) return;
     std::vector<uint64_t> uids(count);
@@ -1932,7 +1937,14 @@ void SceneTargets::ResolveAll() {
         const auto it = uid_to_id_.find(uid);
         if (it == uid_to_id_.end()) continue;
         if (auto* img = lookup(it->second, uid)) {
+            bool dirty = false;
+            for (u32 level = 0; level < img->info.resources.levels && !dirty; ++level) {
+                dirty = Api()->scene_targets_is_dirty(backend_, uid, level) != 0;
+            }
+            if (!dirty) continue;
             NativeAccess(*img, vk::AccessFlagBits2::eMemoryRead);
+            // A resolve writes the native backing in a transfer/attachment layout.
+            V2Ready::NoteImageModified(it->second);
         }
     }
 }
@@ -2232,7 +2244,10 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
     native_height = render_height;
     if (const char* hyb = bb_env("BB_LIVE_HYBRID"); scaled_session && hyb && hyb[0] == '1') {
         hybrid = true;
-        startup_preset = BbSettings::Get().preset.load();
+        const auto& settings = BbSettings::Get();
+        startup_preset = settings.startup_upscaler == BbSettings::UpscalerOff
+                             ? BbSettings::NativeAA
+                             : settings.startup_preset;
         scene_targets.SetNative({native_width, native_height});
     }
     BbSettings::Get().scene_proxies =
@@ -2380,7 +2395,7 @@ bool TemporalUpscaler::OnFrameStart() {
             const auto outputs = BbSettings::Outputs(BbSettings::Get().aspect);
             if (fields >= 2 && output >= 0 && output < outputs.count)
                 BbSettings::Get().output_res.store(BbSettings::PackSize(outputs.sizes[output]));
-            if (fields == 3 && provider >= 0 && provider < BbSettings::UpscalerCount)
+            if (fields >= 3 && provider >= 0 && provider < BbSettings::UpscalerCount)
                 BbSettings::Get().upscaler.store(provider);
             std::fclose(f);
         }
@@ -2741,6 +2756,8 @@ void TemporalUpscaler::RunScaled() {
     }
     vk::Image depth_image = depth.GetImage(), color_image = color.GetImage();
     vk::ImageView depth_view{}, color_view{};
+    auto depth_usage = depth.usage_flags;
+    auto color_usage = color.usage_flags;
     u32 source_width = iw, source_height = ih;
     if (ProxiesOn()) {
         VideoCore::ImageViewInfo ci, di;
@@ -2748,26 +2765,23 @@ void TemporalUpscaler::RunScaled() {
         di.format = depth.info.pixel_format;
         const auto cp = scene_targets.Read(ldr_target, ci);
         const auto dp = scene_targets.Read(camera_motion.Depth(), di);
+        if (!cp.image || !cp.view || !dp.image || !dp.view) return;
         color_image = cp.image;
         color_view = cp.view;
+        color_usage = cp.usage;
         depth_image = dp.image;
         depth_view = dp.view;
+        depth_usage = dp.usage;
         source_width = w;
         source_height = h;
     } else {
-        const int up = BbSettings::Get().upscaler;
-        const bool custom_gen =
-            BbSettings::IsFsr4(up) || up == BbSettings::UpscalerDlss ||
-            up == BbSettings::UpscalerTaa || BbSettings::IsSpatial(up);
-        const auto read_layout = (!custom_gen && V2Ready::BarrierFixEnabled())
-                                     ? vk::ImageLayout::eShaderReadOnlyOptimal
-                                     : vk::ImageLayout::eGeneral;
         depth_view = CachedView(depth, depth.info.pixel_format, vk::ImageAspectFlagBits::eDepth);
         color_view = CachedView(color, color.info.pixel_format, vk::ImageAspectFlagBits::eColor);
         runtime.Transit(&depth, vk::ImageLayout::eGeneral,
                         vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead);
-        runtime.Transit(&color, read_layout, vk::PipelineStageFlagBits2::eComputeShader,
+        // The FSR bridge imports GENERIC_READ as GENERAL and tracks layout from there.
+        runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead);
         runtime.FlushBarriers();
     }
@@ -2777,10 +2791,10 @@ void TemporalUpscaler::RunScaled() {
     sd.struct_size = sizeof(sd);
     sd.abi_version = BINE_GPU_UPSCALE_ABI_VERSION;
     sd.input_color = MakeImgDesc(color_image, color_view, color.info.pixel_format,
-                                 vk::ImageAspectFlagBits::eColor, color.usage_flags,
+                                 vk::ImageAspectFlagBits::eColor, color_usage,
                                  vk::ImageLayout::eGeneral, source_width, source_height);
     sd.input_depth = MakeImgDesc(depth_image, depth_view, depth.info.pixel_format,
-                                 vk::ImageAspectFlagBits::eDepth, depth.usage_flags,
+                                 vk::ImageAspectFlagBits::eDepth, depth_usage,
                                  vk::ImageLayout::eGeneral, source_width, source_height);
     sd.scene_depth_for_ui = MakeImgDesc(depth.GetImage(), {}, depth.info.pixel_format,
                                         vk::ImageAspectFlagBits::eDepth, depth.usage_flags,
