@@ -92,6 +92,7 @@ struct PendingSmpHash {
 
 struct RetiredTable {
     u64 tick = 0;
+    std::shared_ptr<std::atomic<u64>> submit_tick;
     vk::DescriptorPool pool{};
     vk::DescriptorSet set{};
     std::unique_ptr<VideoCore::Buffer> buffer;
@@ -329,7 +330,9 @@ void ReclaimRetiredLocked(State& s) {
     }
     const vk::Device device = s.instance->GetDevice();
     for (auto it = s.retired_tables.begin(); it != s.retired_tables.end();) {
-        if (it->tick == 0 || s.scheduler->IsFree(it->tick)) {
+        const u64 retire_tick =
+            it->submit_tick ? it->submit_tick->load(std::memory_order_acquire) : it->tick;
+        if (retire_tick == 0 || (retire_tick != ~u64{0} && s.scheduler->IsFree(retire_tick))) {
             if (it->set && it->pool) {
                 (void)device.freeDescriptorSets(it->pool, it->set);
             }
@@ -1975,20 +1978,28 @@ bool FlushDirtyTables(bool inside_pass) {
         const vk::DescriptorSet new_set = AllocateReadySetLocked(s, device, new_pool);
         const vk::DescriptorPool old_pool = std::exchange(s.set_pool, new_pool);
         const vk::DescriptorSet old_set = std::exchange(s.set, new_set);
+        const auto pending_submit_tick =
+            s.scheduler != nullptr ? std::make_shared<std::atomic<u64>>(~u64{0}) : nullptr;
         bool wrote_table_transfer = false;
         if (new_img) {
             auto old_buf = std::exchange(s.image_table_buffer, std::move(new_img));
-            s.retired_tables.push_back({tick, old_pool, old_set, std::move(old_buf)});
+            s.retired_tables.push_back(
+                {tick, pending_submit_tick, old_pool, old_set, std::move(old_buf)});
             s.runtime->FillBuffer(s.image_table_buffer.get(), 0, image_bytes, 0u);
             wrote_table_transfer = true;
         } else if (old_set) {
-            s.retired_tables.push_back({tick, old_pool, old_set, nullptr});
+            s.retired_tables.push_back({tick, pending_submit_tick, old_pool, old_set, nullptr});
         }
         if (new_smp) {
             auto old_buf = std::exchange(s.sampler_table_buffer, std::move(new_smp));
-            s.retired_tables.push_back({tick, {}, {}, std::move(old_buf)});
+            s.retired_tables.push_back({tick, pending_submit_tick, {}, {}, std::move(old_buf)});
             s.runtime->FillBuffer(s.sampler_table_buffer.get(), 0, sampler_bytes, 0u);
             wrote_table_transfer = true;
+        }
+        if (pending_submit_tick && s.scheduler != nullptr) {
+            s.scheduler->DeferToSubmission([pending_submit_tick](u64 submit_tick) {
+                pending_submit_tick->store(submit_tick, std::memory_order_release);
+            });
         }
         if (wrote_table_transfer) {
             GameVkDirect::NotePrepTransferDirty();

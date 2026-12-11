@@ -135,8 +135,10 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     if (pipeline->V2Stages() != 0) {
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
-    if (pipelined && pipeline->UsesReady() && pipeline->UsesReadyImages() &&
-        scene_targets != nullptr && scene_targets->Reduced()) {
+    static const bool draw_pipe_ready = bb_env_on("BB_DRAW_PIPE_READY") != 0;
+    if (pipelined && pipeline->UsesReady() &&
+        (!draw_pipe_ready ||
+         (pipeline->UsesReadyImages() && scene_targets != nullptr && scene_targets->Reduced()))) {
         if (const GraphicsPipeline* const fb = pipeline->NonReadyFallback()) {
             V2Ready::NoteRecordFallback();
             pipeline = fb;
@@ -145,6 +147,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                     const_cast<Shader::Info*>(stage)->RefreshFlatBuf();
                 }
             }
+        } else if (!draw_pipe_ready) {
+            SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::Reason::AsyncPending);
+            return;
         }
     }
     const IndirectDraw indirect = {arg_address + offset, count_address, stride, max_count,
@@ -1067,7 +1072,11 @@ void Rasterizer::BeginDraw(const GraphicsPipeline* pipeline, const RenderState& 
             scheduler.CutPendingSegmentBeforePass();
             // A cut that became pending after the draw's vertex/index commands were recorded leaves
             // them in the previous segment; record them again in the new one.
-            EmitVertexBuffers(ctx);
+            if (pipeline != nullptr && pipeline->VertexPulled()) {
+                V2VertexPull::EnsureVertexInput(scheduler, instance.IsVertexInputDynamicState());
+            } else {
+                EmitVertexBuffers(ctx);
+            }
             if (is_indexed) {
                 EmitIndexBuffer(ctx);
             }

@@ -198,6 +198,7 @@ DEFAULTS = {
     "fps_mode": "uncap",
     "fps_limit": 0,
     "shader_precompile_gpl": "sync",
+    "game_vk_direct": True,
     "draw_pipe": "",
     "mangohud": False,
     "frame_stats": False,
@@ -448,6 +449,12 @@ def game_environment(s):
         if "=" in item:
             key, value = item.split("=", 1)
             env[key] = value
+    # BB_GAME_VK_DIRECT=1 by default so players run on the direct GX->Vulkan recorder instead of
+    # the legacy BB_DRAW_PIPE=1 path; an explicit BB_GAME_VK_DIRECT (e.g. =0) from the shell or
+    # extra_env wins as a rollback.
+    if "BB_GAME_VK_DIRECT" not in env:
+        direct_on = s.get("game_vk_direct", True) not in (False, 0, "0", "off", "false")
+        env["BB_GAME_VK_DIRECT"] = "1" if direct_on else "0"
     # BB_SHADER_PRECOMPILE_GPL (gpu/shim/bb_env.h bb_gpl_precompile_enabled): "auto" keeps the
     # port's default, which is GPL on with the game's own GX threads recording their draws
     # (BB_GAME_VK_DIRECT=1/on/true). The first D1 start pays the precompile once, so the launcher

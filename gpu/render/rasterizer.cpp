@@ -510,8 +510,15 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::TakeReason());
         return;
     }
-    if (pipelined && FilterDrawPasses() && pipeline->UsesReady() && pipeline->UsesReadyImages() &&
-        scene_targets != nullptr && scene_targets->Reduced()) {
+    // PostDrawOn omits Stage-A ring/SRT-root/flat_ud snapshots and per-range read tracking for
+    // Ready pipelines, so a late Stage-B fallback (or deferred Stage-B flat-row build after
+    // world-entry mirror compaction / CE reuse) reads live overwritten guest SRT pages. Switch
+    // pipelined draws on Stage A to their non-Ready twin unless BB_DRAW_PIPE_READY=1 is requested.
+    static const bool draw_pipe_ready = bb_env_on("BB_DRAW_PIPE_READY") != 0;
+    if (pipelined && pipeline->UsesReady() &&
+        (!draw_pipe_ready ||
+         (FilterDrawPasses() && pipeline->UsesReadyImages() && scene_targets != nullptr &&
+          scene_targets->Reduced()))) {
         if (const GraphicsPipeline* const fb = pipeline->NonReadyFallback()) {
             V2Ready::NoteRecordFallback();
             ready_cpu.publish = false;
@@ -522,6 +529,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
                     const_cast<Shader::Info*>(stage)->RefreshFlatBuf();
                 }
             }
+        } else if (!draw_pipe_ready) {
+            SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::Reason::AsyncPending);
+            return;
         }
     }
     const u64 ready_inv_epoch = pipeline->UsesReady() ? ready_epoch_at_draw : 0;

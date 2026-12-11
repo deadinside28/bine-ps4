@@ -7,7 +7,7 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (104)
+## Settings (105)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -87,6 +87,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_MOD_PASSES` | =0: no full-screen GLSL passes on the final frame (<mod>/passes/*.frag, docs/MODDING.md) |
 | `BB_MOD_REQUIRE_SIGNED` | =1: only mods with a mod.sig package signature are applied (tools/mod-install.sh verifies it; the runtime checks that the file is there) |
 | `BB_MOD_SCRIPTS` | =0: .override / .patch.hks function files are not merged into a mod's plain-text HKS base |
+| `BB_MOUSE_AUTO_CAPTURE` | =0 / 1: auto-capture the mouse on window focus without a click (default 1, off while BB_PAD_FILE or BB_PAD_TAP_TEST is set) |
 | `BB_MOUSE_AUTO_ROTATE` | =1: the game's camera auto rotation also with the mouse |
 | `BB_MOUSE_DEADZONE` | =N (default 16 of 127): mouse look dead zone |
 | `BB_NATIVE_MOUSE` | =0: mouse look through the right stick instead of the camera hook |
@@ -1300,7 +1301,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (41)
+## Experimental (42)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1309,6 +1310,7 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_BARRIER_NARROW` | =0: off (default 1): narrow Runtime::FlushBarriers MemoryBarrier2 dstAccessMask (execution-only when pending_writes == 0; non-attachment accesses for compute-only shader writes) |
 | `BB_COPY_SHADER_BATCH_BARRIER` | =0: off (default 1): batch consecutive native copy shader dispatches with disjoint guest ranges behind one barrier |
 | `BB_D1_ALLOW_REDUCED` | =0/1 (default 0): allow GameVkDirect D1 spans when SceneTargets::Reduced() is active (live in-game upscaler preset change where size != native); default 0 falls back to inline draws during live proxy resize because V2Ready does not bind scene_proxy views, preventing dark G-buffer / GPU reset |
+| `BB_DRAW_PIPE_READY` | =1 (default 0): allow V2Ready pipelines on BB_DRAW_PIPE=1 without Stage-A ring/SRT/flat snapshots; default 0 switches pipelined draws on Stage A to their non-Ready twin so Stage B never walks overwritten SRT/CE memory or stale mirrors |
 | `BB_FSR4_LEAN` | =0 (default 1 since 2026-11-25): lean FSR 4.1.1 wrapper (fuse RCAS+sRGB encode directly into UI image, overlap motion+decode, merge border-clear barriers; =0 restores full barriers) |
 | `BB_GAME_VK_DIRECT_BATCH_READY` | =1: a span may join a pending same-pass run while V2Ready has pending table work or the invalidation epoch moved, as long as that run is not yet part of an open pass and the table epoch and masks still match (its flush re-prepares and re-dispatches); the default keeps the strict join so a run is never extended across a table epoch it did not dispatch under |
 | `BB_GAME_VK_DIRECT_CLEAR_KEEP` | =1: a game span rejected after its pass began puts the consumed colour clear bits back, so the inline fallback still executes the game's clear (default: off) |
