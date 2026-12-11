@@ -2010,9 +2010,15 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         if (formats_known) {
             const u64 static_hash = HashGamePipelineStaticState(stream.shadow, prim);
             const u64 formats_hash = HashRenderingFormats(formats);
-            const u64 lookup_witness =
+            const u64 base_witness =
                 (witness_key_active && ensure_draw_witness()) ? draw_witness : 0;
             if (!witness_key_active || draw_witness_ok) {
+                const bool want_mip_bias =
+                    witness_key_active && env.scene_mip_bias_active &&
+                    formats.num_color_attachments >= 5;
+                const u64 primary_witness =
+                    witness_key_active ? SaltWitnessForSceneMipBias(base_witness, want_mip_bias)
+                                       : base_witness;
                 const u64 dir_gen = sess_pipe_memo ? DirectoryGeneration() : 0;
                 const u8 pref_clip =
                     stream.RangeKnown(0xA204u, 1u)
@@ -2020,19 +2026,28 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         : (stream.has_clip_space ? stream.last_clip_space
                                                  : (env.active_clip_space & 1u));
                 const int pref_clip_arg = sess_clip_dual ? int(pref_clip) : -1;
-                const PipeMemo::ExactKey memo_key{vs,           ps,           hs,
-                                                  ds,           gs,           static_hash,
-                                                  fetch_addr,   formats_hash, lookup_witness,
-                                                  motion_draw,  ind_pipe_key,
-                                                  sess_clip_dual ? pref_clip : u8{0}};
-                const PublishedPipeline* exact = nullptr;
-                if (!sess_pipe_memo || !ctx.pipe_memo.LookupExact(memo_key, dir_gen, exact)) {
-                    exact = FindPipeline(vs, ps, static_hash, fetch_addr, motion_draw, hs, ds, gs,
-                                         lookup_witness, ind_pipe_key, pref_clip_arg);
-                    if (sess_pipe_memo && exact != nullptr && exact->eligible && exact->handle &&
-                        exact->plan_id != kInvalidPlanId && formats_hash == exact->formats_hash) {
-                        ctx.pipe_memo.StoreExact(memo_key, dir_gen, exact);
+                auto lookup_exact_for_witness = [&](u64 w_key) noexcept {
+                    const PipeMemo::ExactKey memo_key{vs,          ps,           hs,
+                                                      ds,          gs,           static_hash,
+                                                      fetch_addr,  formats_hash, w_key,
+                                                      motion_draw, ind_pipe_key,
+                                                      sess_clip_dual ? pref_clip : u8{0}};
+                    const PublishedPipeline* found = nullptr;
+                    if (!sess_pipe_memo || !ctx.pipe_memo.LookupExact(memo_key, dir_gen, found)) {
+                        found = FindPipeline(vs, ps, static_hash, fetch_addr, motion_draw, hs, ds,
+                                             gs, w_key, ind_pipe_key, pref_clip_arg);
+                        if (sess_pipe_memo && found != nullptr && found->eligible &&
+                            found->handle && found->plan_id != kInvalidPlanId &&
+                            formats_hash == found->formats_hash) {
+                            ctx.pipe_memo.StoreExact(memo_key, dir_gen, found);
+                        }
                     }
+                    return found;
+                };
+                const PublishedPipeline* exact = lookup_exact_for_witness(primary_witness);
+                if (exact == nullptr && primary_witness != base_witness) {
+                    // >=5-MRT shaders without PS Ready images keep entry->scene_mip_bias == false.
+                    exact = lookup_exact_for_witness(base_witness);
                 }
                 if (exact != nullptr && exact->eligible && exact->handle &&
                     exact->plan_id != kInvalidPlanId && formats_hash == exact->formats_hash) {
@@ -2091,7 +2106,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         if (cached) {
             if (witness_key_active) {
                 if (!ensure_draw_witness() || !ctx.seed_cache.pub->witness_valid ||
-                    ctx.seed_cache.pub->witness != draw_witness ||
+                    ctx.seed_cache.pub->witness !=
+                        SaltWitnessForSceneMipBias(draw_witness,
+                                                   ctx.seed_cache.pub->scene_mip_bias) ||
                     !CheckSceneMipBias(*ctx.seed_cache.pub, env.scene_mip_bias_active) ||
                     (sess_gate_filter &&
                      !DrawGatesAllow(*ctx.seed_cache.pub, vs_ud, ps_ud, hs_ud, ds_ud, gs_ud))) {
@@ -2221,7 +2238,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                             saw_witness_unresolved = true;
                             break;
                         }
-                        if (!candidate->witness_valid || candidate->witness != draw_witness ||
+                        if (!candidate->witness_valid ||
+                            candidate->witness !=
+                                SaltWitnessForSceneMipBias(draw_witness,
+                                                           candidate->scene_mip_bias) ||
                             !CheckSceneMipBias(*candidate, env.scene_mip_bias_active) ||
                             (sess_gate_filter &&
                              !DrawGatesAllow(*candidate, vs_ud, ps_ud, hs_ud, ds_ud, gs_ud,
@@ -4281,6 +4301,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         if (EffectiveStencilWrites(*effective)) {
             span.any_stencil_write = true;
         }
+    }
+    if (pub->pipeline != nullptr && pub->pipeline->UsesReadyImages()) {
+        span.any_ready_images = true;
     }
     ++span.draws;
     if (sess_report || (sess_shadow_skip && !sess_verify)) {

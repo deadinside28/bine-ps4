@@ -1238,6 +1238,10 @@ void TestWave7SpanReadTickDedup600ChunksAndOverflow() {
 }
 
 int main() {
+    // Synthetic TestDirectPipeline populates v2_stage_summaries[].non_image_descriptors after the
+    // Pipeline base constructor ran, so precomputed vsharp_plan is empty unless disabled here.
+    setenv("BB_V2_READY_VSHARP_PLAN", "0", 1);
+    bb_env_invalidate_cache();
     TestBitwiseRowParityAndActivePrefix();
     TestSlotChunkAndReadTicksElision();
     TestEpochInvalidations();

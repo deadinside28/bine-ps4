@@ -535,13 +535,15 @@ void FillVSharp(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<
         return;
     }
     if (VSharpPlanEnabled()) {
-        const auto& plans = pipeline.GetV2StageSummary(stage).vsharp_plans;
-        for (const auto& plan : plans) {
-            if (plan.descriptor_idx < descriptors.size()) {
-                FillVSharpPlanned(ctx, descriptors[plan.descriptor_idx], plan, ud, out, out_ext);
+        const auto& summary = pipeline.GetV2StageSummary(stage);
+        if (!summary.vsharp_plans.empty() || summary.non_image_descriptors.empty()) {
+            for (const auto& plan : summary.vsharp_plans) {
+                if (plan.descriptor_idx < descriptors.size()) {
+                    FillVSharpPlanned(ctx, descriptors[plan.descriptor_idx], plan, ud, out, out_ext);
+                }
             }
+            return;
         }
-        return;
     }
     if (FlatVsharpFastEnabled()) {
         const auto& non_image = pipeline.GetV2StageSummary(stage).non_image_descriptors;

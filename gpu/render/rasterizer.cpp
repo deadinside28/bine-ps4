@@ -1150,20 +1150,44 @@ static bool SpanPendingBarriers(Runtime& runtime) {
     return write_only ? runtime.HasPendingWriteBarriers() : runtime.HasPendingBarriers();
 }
 
+static bool D1GbufferProxiesEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_D1_GBUFFER_PROXIES");
+    return on;
+}
+
 bool Rasterizer::ScenePassUsesProxies(const GraphicsPipeline& pipeline) const noexcept {
-    // Include the G-buffer opener before BeginRenderingFull sets scene_started.
-    return upscaler->RasterScaling() &&
-           (scene_started || std::popcount(pipeline.GetGraphicsKey().mrt_mask & 0x7fu) >= 5);
+    // Include the G-buffer opener before BeginRenderingFull sets scene_started; exclude the
+    // post-upscale UI phase (scene_started stays true until display_pass, while RunScaled has
+    // already finished reading reduced proxies once FastUpscalerInUiPhase() becomes true).
+    const bool is_gbuffer = std::popcount(pipeline.GetGraphicsKey().mrt_mask & 0x7fu) >= 5;
+    const bool in_proxy_scene =
+        upscaler != nullptr && upscaler->RasterScaling() && !FastUpscalerInUiPhase() &&
+        (scene_started || is_gbuffer);
+    if (!in_proxy_scene) {
+        return false;
+    }
+    if (!D1GbufferProxiesEnabled()) {
+        return true;
+    }
+    // >=5-MRT G-buffer writers write to reduced proxy attachments bound by BeginRendering and
+    // sample static material textures (excluded from SceneTargets::Eligible); draws without
+    // Ready Set-2 images read no sampled views at all. Only <5-MRT post-G-buffer scene passes
+    // that sample images must stay inline for SceneTargets::SampleProxy (91d5bfd / bf7d26e).
+    return pipeline.UsesReadyImages() && !is_gbuffer;
 }
 
 bool Rasterizer::PrepareNativeReadyImages(const GraphicsPipeline& pipeline) {
-    if (!pipeline.UsesReadyImages() || !scene_targets->Reduced()) {
+    if (!pipeline.UsesReadyImages() || scene_targets == nullptr || !scene_targets->Reduced()) {
         return true;
     }
     if (!InOrder() || ScenePassUsesProxies(pipeline)) {
         return false;
     }
-    if (scene_targets->HasPendingNativeResolve()) {
+    const bool is_gbuffer = std::popcount(pipeline.GetGraphicsKey().mrt_mask & 0x7fu) >= 5;
+    const bool in_proxy_scene =
+        upscaler != nullptr && upscaler->RasterScaling() && !FastUpscalerInUiPhase() &&
+        (scene_started || is_gbuffer);
+    if (!in_proxy_scene && scene_targets->HasPendingNativeResolve()) {
         if (scheduler.InSecondary()) {
             return false;
         }
@@ -1195,16 +1219,29 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     static const bool d1_allow_reduced = bb_env_on("BB_D1_ALLOW_REDUCED");
     const bool guard_scene_proxies =
         taa_resize_fix && !d1_allow_reduced && scene_targets != nullptr && scene_targets->Reduced();
+    bool span_uses_ready_images = span.any_ready_images;
+    bool is_gbuffer = false;
+    bool in_proxy_scene = false;
+    bool span_uses_proxies = false;
+    if (published != nullptr && published->pipeline != nullptr) {
+        span_uses_ready_images = span_uses_ready_images || published->pipeline->UsesReadyImages();
+        is_gbuffer =
+            std::popcount(published->pipeline->GetGraphicsKey().mrt_mask & 0x7fu) >= 5;
+        in_proxy_scene = upscaler != nullptr && upscaler->RasterScaling() &&
+                         !FastUpscalerInUiPhase() && (scene_started || is_gbuffer);
+        span_uses_proxies =
+            in_proxy_scene && (!D1GbufferProxiesEnabled() || (span_uses_ready_images && !is_gbuffer));
+    }
     if (FastFrameCaptureActive() || !span.secondary_cmdbuf || published == nullptr ||
-        published->pipeline == nullptr ||
-        (guard_scene_proxies && ScenePassUsesProxies(*published->pipeline)) ||
+        published->pipeline == nullptr || (guard_scene_proxies && span_uses_proxies) ||
         (regs.color_buffers[0] && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) ||
         !FilterDrawPasses()) {
         // This span's fallback runs inline: whatever is pending must execute before it.
         FlushPendingGameVkSpans();
         return reject(GameVkDirect::ExecuteReject::Other);
     }
-    if (guard_scene_proxies && scene_targets->HasPendingNativeResolve()) {
+    if (guard_scene_proxies && !in_proxy_scene && span_uses_ready_images &&
+        scene_targets->HasPendingNativeResolve()) {
         FlushPendingGameVkSpans();
         scene_targets->ResolveAll();
     }
@@ -3187,6 +3224,16 @@ void Rasterizer::OnFrameStart(bool after_display_pass) {
     suppress_ui_phase_for_frame_start_ = !after_display_pass;
 
     PublishGameVkDrawEnv(ctx);
+    if (FastUpscalerRasterScaling() && scene_targets != nullptr && scene_targets->Reduced()) {
+        const auto sh_sz = scene_targets->ShaderSceneSize();
+        const auto nat = scene_targets->Native();
+        if (sh_sz.width != 0 && sh_sz.height != 0 && nat.width != 0 && nat.height != 0) {
+            const u32 cfg_scene_size = (sh_sz.height << 16) | (sh_sz.width & 0xFFFFu);
+            const u32 guest_scene_size = (nat.height << 16) | (nat.width & 0xFFFFu);
+            GameVkDirect::PublishConfiguredScenePassEnv(cfg_scene_size, scene_scale.data(),
+                                                        guest_scene_size);
+        }
+    }
 
     suppress_ui_phase_for_frame_start_ = false;
     ctx.push_data.scene_size = saved_scene_size;

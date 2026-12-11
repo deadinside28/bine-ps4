@@ -432,6 +432,8 @@ void TestBug2DrawDedupAndBug3NoopRtClose() {
     // Also verify end-to-end through ReplaceSetRenderTargetFast / ReplaceSetDepthRenderTargetFast
     // when BinePs4::GameVk() is populated (e.g. linked with libbbgpu.so).
     if (const auto* gvk = BinePs4::GameVk(); gvk != nullptr && gvk->enabled != nullptr) {
+        BbGnmHle::SetGnmHleDirectRegsForTest(0);
+        BbGnmHle::GnmHleDirectState::ResetAllForTest();
         GVK::SetSkipNoopRtCloseForTest(1);
         setenv("BB_HOOK_DIRECT_SKIP_NOOP_RT_CLOSE", "1", 1);
         bb_env_invalidate_cache();
@@ -469,6 +471,7 @@ void TestBug2DrawDedupAndBug3NoopRtClose() {
         unsetenv("BB_HOOK_DIRECT_SKIP_NOOP_RT_CLOSE");
         bb_env_invalidate_cache();
         BbGnmDcbReplace::ClearReplaceModeOverrideForTest();
+        BbGnmHle::SetGnmHleDirectRegsForTest(-1);
     }
 
     GVK::ClearThreadSpanForTest();

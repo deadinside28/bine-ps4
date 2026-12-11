@@ -571,6 +571,7 @@ struct RecordedSpan {
     bool any_depth_write = false;
     bool any_stencil_test = false;
     bool any_stencil_write = false;
+    bool any_ready_images = false;
     bool occlusion_covers_all_draws = false;
     bool occlusion_open_at_end = false;
     std::vector<u32> occlusion_query_slots{};
@@ -697,6 +698,7 @@ struct RecordedSpan {
         any_depth_write = false;
         any_stencil_test = false;
         any_stencil_write = false;
+        any_ready_images = false;
         occlusion_covers_all_draws = false;
         occlusion_open_at_end = false;
         occlusion_query_slots.clear();
@@ -1227,6 +1229,8 @@ __attribute__((visibility("default"))) bool ConsumeHleStreamExactGapTest(
 
 void PublishScenePassEnv(u32 scene_size, const float target_scale[2],
                          const Gcn::Regs& regs, u32 guest_scene_size = 0) noexcept;
+void PublishConfiguredScenePassEnv(u32 scene_size, const float target_scale[2],
+                                   u32 guest_scene_size = 0) noexcept;
 void InvalidateScenePassEnv() noexcept;
 void PatchSpanPassParams(RecordedSpan& span, u32 live_scene_size, u32 live_motion_param,
                          u32 live_table_epoch, u32 live_table_masks) noexcept;

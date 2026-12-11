@@ -90,8 +90,9 @@ PassScaleOutput ResolveEffectivePassScale(const PassScaleInput& in) noexcept {
         if (in.cb0_addr != 0) {
             // TemporalUpscaler::OnDraw adopts a newly bound UI stencil/depth buffer via
             // PrepareUiDepth(depth) whenever color == ui_color.
-            is_ui_target = (in.cb0_addr == in.env_ui_color_addr) ||
-                           (in.ui_phase_predicted && guest_size_matches && !in.matches_scene_rt_addr);
+            is_ui_target = guest_size_matches &&
+                           ((in.cb0_addr == in.env_ui_color_addr) ||
+                            (in.ui_phase_predicted && !in.matches_scene_rt_addr));
         } else if (in.db_addr != 0) {
             is_ui_target =
                 (in.env_ui_depth_addr != 0 && in.db_addr == in.env_ui_depth_addr &&
