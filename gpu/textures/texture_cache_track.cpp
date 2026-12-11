@@ -220,8 +220,10 @@ void TextureCache::DeleteImage(ImageId image_id, bool idle_gc) {
 
     const auto& meta = img.info.meta_info;
     for (const VAddr meta_addr : {meta.cmask_addr, meta.fmask_addr, meta.htile_addr}) {
-        if (meta_addr != 0) {
-            surface_metas.erase(meta_addr);
+        if (meta_addr == 0) continue;
+        const auto entry = surface_metas.find(meta_addr);
+        if (entry != surface_metas.end() && entry->second.image_uid == img.image_uid) {
+            surface_metas.erase(entry);
         }
     }
     if (has_partial_uploads_.load(std::memory_order_relaxed)) {

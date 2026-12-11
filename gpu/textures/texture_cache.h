@@ -332,8 +332,10 @@ private:
     struct MetaInfo {
         MetaType type;
         s32 clear_mask = -1;
+        u64 image_uid = 0;
     };
 
+    void RegisterTargetMeta(VAddr address, MetaType type, u64 image_uid, s32 clear_mask = -1);
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
     Vulkan::Runtime& runtime;
