@@ -2283,6 +2283,17 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         return true;
     };
+    // Ready's image table contains guest-size views. Bind through the ordinary path while
+    // scene proxies are active so the G-buffer is available to lighting in the same frame.
+    if (pipeline->UsesReadyImages() && scene_targets->Reduced()) {
+        V2Ready::NoteRecordFallback();
+        if (!use_non_ready_twin()) {
+            scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::NonReady);
+            DiscardAbortedDrawBindings(ctx);
+            SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::Reason::AsyncPending);
+            return;
+        }
+    }
     // Avoid mutating V2Ready::shadow_images (and bumping global image_rebind_gen twice per frame)
     // when the single display pass redirects ui_color to the upscaled ui_image.
     static const bool display_redirect_no_rebind =

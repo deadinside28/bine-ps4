@@ -34,6 +34,7 @@
 #include "render/v2_ready.h"
 #include "render/v2_ready_cpu.h"
 #include "render/v2_vertex_pull.h"
+#include "upscale/vk_scene_resolution.h"
 
 namespace Vulkan {
 
@@ -164,7 +165,8 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         return;
     }
     if (pipeline->UsesReady()) {
-        if (V2Ready::Available() &&
+        const bool ready_images_supported = !pipeline->UsesReadyImages() || !scene_targets->Reduced();
+        if (ready_images_supported && V2Ready::Available() &&
             (V2Ready::NeedsEpochSync() || V2Ready::HasPendingWork() ||
              (V2Ready::DccBarrierFixEnabled() && !scheduler.IsRendering() &&
               V2Ready::HasWrittenTargets()))) {
@@ -173,7 +175,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             }
             (void)V2Ready::PreparePass(*this);
         }
-        if (!V2Ready::Available() || !GateReadyIndex(*pipeline, ctx)) {
+        if (!ready_images_supported || !V2Ready::Available() || !GateReadyIndex(*pipeline, ctx)) {
             const GraphicsPipeline* const fb = pipeline->NonReadyFallback();
             V2Ready::NoteRecordFallback();
             if (!fb) {
