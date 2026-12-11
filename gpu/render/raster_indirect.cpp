@@ -183,7 +183,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         return;
     }
     if (pipeline->UsesReady()) {
-        const bool ready_images_supported = !pipeline->UsesReadyImages() || !scene_targets->Reduced();
+        const bool ready_images_supported = PrepareNativeReadyImages(*pipeline);
         if (ready_images_supported && V2Ready::Available() &&
             (V2Ready::NeedsEpochSync() || V2Ready::HasPendingWork() ||
              (V2Ready::BarrierFixEnabled() && !scheduler.IsRendering() &&

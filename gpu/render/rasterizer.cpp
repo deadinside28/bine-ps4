@@ -1150,6 +1150,29 @@ static bool SpanPendingBarriers(Runtime& runtime) {
     return write_only ? runtime.HasPendingWriteBarriers() : runtime.HasPendingBarriers();
 }
 
+bool Rasterizer::ScenePassUsesProxies(const GraphicsPipeline& pipeline) const noexcept {
+    // Include the G-buffer opener before BeginRenderingFull sets scene_started.
+    return upscaler->RasterScaling() &&
+           (scene_started || std::popcount(pipeline.GetGraphicsKey().mrt_mask & 0x7fu) >= 5);
+}
+
+bool Rasterizer::PrepareNativeReadyImages(const GraphicsPipeline& pipeline) {
+    if (!pipeline.UsesReadyImages() || !scene_targets->Reduced()) {
+        return true;
+    }
+    if (!InOrder() || ScenePassUsesProxies(pipeline)) {
+        return false;
+    }
+    if (scene_targets->HasPendingNativeResolve()) {
+        if (scheduler.InSecondary()) {
+            return false;
+        }
+        FlushPendingGameVkSpans();
+        scene_targets->ResolveAll();
+    }
+    return true;
+}
+
 bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     const GameVkDirect::DirectProfScope bine_prof{GameVkDirect::DirectProf::ExecuteSpan};
     const auto reject = [&span](GameVkDirect::ExecuteReject reason) {
@@ -1174,8 +1197,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         taa_resize_fix && !d1_allow_reduced && scene_targets != nullptr && scene_targets->Reduced();
     if (FastFrameCaptureActive() || !span.secondary_cmdbuf || published == nullptr ||
         published->pipeline == nullptr ||
-        (guard_scene_proxies && upscaler->RasterScaling() &&
-         (scene_started || std::popcount(published->pipeline->GetGraphicsKey().mrt_mask & 0x7fu) >= 5)) ||
+        (guard_scene_proxies && ScenePassUsesProxies(*published->pipeline)) ||
         (regs.color_buffers[0] && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) ||
         !FilterDrawPasses()) {
         // This span's fallback runs inline: whatever is pending must execute before it.
@@ -2367,9 +2389,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         return true;
     };
-    // Ready's image table contains guest-size views. Bind through the ordinary path while
-    // scene proxies are active so the G-buffer is available to lighting in the same frame.
-    if (pipeline->UsesReadyImages() && scene_targets->Reduced()) {
+    // Ready's table contains native views. Preserve Ready publication outside the part of
+    // the frame that needs proxy sampling, including for a newly compiled native pipeline.
+    if (!PrepareNativeReadyImages(*pipeline)) {
         V2Ready::NoteRecordFallback();
         if (!use_non_ready_twin()) {
             scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::NonReady);

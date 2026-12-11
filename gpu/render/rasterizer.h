@@ -818,6 +818,8 @@ private:
 
     bool FilterDraw();
     bool FilterDrawPasses() const;
+    [[nodiscard]] bool ScenePassUsesProxies(const GraphicsPipeline& pipeline) const noexcept;
+    [[nodiscard]] bool PrepareNativeReadyImages(const GraphicsPipeline& pipeline);
     /// Parts of DrawRecord and DrawIndirectRecord: the upscaler's view of the draw, the push
     /// data scaled to the target drawn into, and the pipeline bind, dynamic state and render
     /// pass (`jitter_eligible`: not a full-screen pass).
