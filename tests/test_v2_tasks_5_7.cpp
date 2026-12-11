@@ -519,20 +519,27 @@ void TestTaskBCanonicalColorSpecAndStageHashes() {
             *fs_fe, GcnV2::Spirv::Stage::Fragment, profile, ready, 0x2222ull, 64);
         Expect(base_vs.ok && base_fs.ok, "Task B: base canonical VS/FS compile");
 
-        const auto mot_vs = Vulkan::ShaderV2::TryCompileCanonicalMotionStageSpirv(
-            *vs_fe, GcnV2::Spirv::Stage::Vertex, profile, ready, 0x1111ull, 64);
-        const auto mot_fs = Vulkan::ShaderV2::TryCompileCanonicalMotionStageSpirv(
-            *fs_fe, GcnV2::Spirv::Stage::Fragment, profile, ready, 0x2222ull, 64);
-        Expect(mot_vs.ok && mot_vs.vertex_info.has_value() && mot_vs.vertex_info->motion_vectors,
-               "Task B: motion canonical VS compiles cleanly");
-        Expect(mot_fs.ok && mot_fs.fragment_info.has_value() &&
-                   mot_fs.fragment_info->motion_vectors,
-               "Task B: motion canonical FS compiles cleanly");
-        ValidateSpirvModule(mot_vs.spirv, "TaskB_CanonicalMotion_VS");
-        ValidateSpirvModule(mot_fs.spirv, "TaskB_CanonicalMotion_FS");
-        Expect(BinePs4::StageHashUtil::VertexStageHash(*mot_vs.vertex_info) !=
-                   BinePs4::StageHashUtil::VertexStageHash(*base_vs.vertex_info),
-               "Task B: motion VS stage hash differs from non-motion VS stage hash");
+        Expect(!Vulkan::ShaderV2::CanSynthesizeMotionVariant(
+                   *vs_fe, GcnV2::Spirv::Stage::Vertex, &*base_vs.vertex_info, nullptr),
+               "Task B: BB_PRECOMPILE_MOTION_VARIANTS defaults to opt-in (0)");
+
+        {
+            ScopedEnv on{"BB_PRECOMPILE_MOTION_VARIANTS", "1"};
+            const auto mot_vs = Vulkan::ShaderV2::TryCompileCanonicalMotionStageSpirv(
+                *vs_fe, GcnV2::Spirv::Stage::Vertex, profile, ready, 0x1111ull, 64);
+            const auto mot_fs = Vulkan::ShaderV2::TryCompileCanonicalMotionStageSpirv(
+                *fs_fe, GcnV2::Spirv::Stage::Fragment, profile, ready, 0x2222ull, 64);
+            Expect(mot_vs.ok && mot_vs.vertex_info.has_value() && mot_vs.vertex_info->motion_vectors,
+                   "Task B: motion canonical VS compiles cleanly");
+            Expect(mot_fs.ok && mot_fs.fragment_info.has_value() &&
+                       mot_fs.fragment_info->motion_vectors,
+                   "Task B: motion canonical FS compiles cleanly");
+            ValidateSpirvModule(mot_vs.spirv, "TaskB_CanonicalMotion_VS");
+            ValidateSpirvModule(mot_fs.spirv, "TaskB_CanonicalMotion_FS");
+            Expect(BinePs4::StageHashUtil::VertexStageHash(*mot_vs.vertex_info) !=
+                       BinePs4::StageHashUtil::VertexStageHash(*base_vs.vertex_info),
+                   "Task B: motion VS stage hash differs from non-motion VS stage hash");
+        }
 
         {
             ScopedEnv off{"BB_PRECOMPILE_MOTION_VARIANTS", "0"};

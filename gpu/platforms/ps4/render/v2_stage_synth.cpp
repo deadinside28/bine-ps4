@@ -696,7 +696,7 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
 bool CanSynthesizeMotionVariant(const GcnV2::FrontEnd& front, GcnV2::Spirv::Stage stage,
                                 const GcnV2::Spirv::VertexStageInfo* canonical_vs,
                                 const GcnV2::Spirv::FragmentStageInfo* canonical_fs) noexcept {
-    if (bb_env_off("BB_PRECOMPILE_MOTION_VARIANTS") || !front.ok) {
+    if (!bb_env_on("BB_PRECOMPILE_MOTION_VARIANTS") || !front.ok) {
         return false;
     }
     if (stage == GcnV2::Spirv::Stage::Vertex) {

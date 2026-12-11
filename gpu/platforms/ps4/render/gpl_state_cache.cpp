@@ -267,7 +267,7 @@ u64 ComputeGplStateReadyFlags(const GcnV2::Spirv::ReadyInfo& ready,
     flags |= u64(!bb_env_off("BB_GPL_CANONICAL_COLOR_SPEC")) << 35;
     flags |= u64(!bb_env_off("BB_V2_CANONICAL_FS_INPUTS")) << 36;
     flags |= u64(!bb_env_off("BB_V2_CANONICAL_VERTEX_INPUT")) << 37;
-    flags |= u64(!bb_env_off("BB_PRECOMPILE_MOTION_VARIANTS")) << 38;
+    flags |= u64(bb_env_on("BB_PRECOMPILE_MOTION_VARIANTS")) << 38;
     return flags;
 }
 
