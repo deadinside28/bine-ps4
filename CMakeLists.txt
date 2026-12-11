@@ -897,6 +897,8 @@ if (_bine_ps4_full_engine)
     target_include_directories(task2-compact-regs-hook-direct-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
     target_link_libraries(task2-compact-regs-hook-direct-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME task2-compact-regs-hook-direct-test COMMAND task2-compact-regs-hook-direct-test)
+    set_tests_properties(task2-compact-regs-hook-direct-test PROPERTIES
+        ENVIRONMENT "BB_GAME_VK_DIRECT=1")
 
     add_executable(hook-direct-auto-fallback-test
         tests/test_hook_direct_auto_fallback.cpp
