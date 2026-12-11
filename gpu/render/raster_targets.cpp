@@ -423,7 +423,8 @@ bool Rasterizer::TryFastPassTargets(const GraphicsPipeline* bine_pipeline,
             auto& db_img = texture_cache.GetImage(bine_dbDesc.first);
             db_img.BindingState().is_target = 1u;
             if (bine_regs.depth_control.depth_write_enable ||
-                (db_img.info.props.has_stencil && bine_regs.depth_control.stencil_enable)) {
+                (db_img.info.props.has_stencil &&
+                 GameVkDirect::EffectiveStencilWrites(bine_regs))) {
                 V2Ready::NoteWrittenTarget(bine_dbDesc.first, db_img.image_uid);
             }
         }
@@ -1292,7 +1293,7 @@ void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPip
             ASSERT_MSG(!bine_image->BindingState().force_general,
                        "Having image both as storage and render target is unsupported");
             runtime.FlushBarriers();
-            if (V2Ready::DccBarrierFixEnabled() &&
+            if (V2Ready::BarrierFixEnabled() &&
                 instance.IsAttachmentFeedbackLoopLayoutSupported() &&
                 !(bine_image->usage_flags & vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT)) {
                 runtime.EnsureBackingUsage(bine_image,

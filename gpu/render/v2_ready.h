@@ -270,6 +270,9 @@ void NoteImageModified(VideoCore::ImageId image_id) noexcept;
 [[nodiscard]] bool IsMirrorSettledOrGpuModified(VAddr va, u64 size, u64 ready_tick) noexcept;
 [[nodiscard]] bool ResolveDccBarrierFixEnabled(const char* dcc_fix_env, bool dcc_rt_on) noexcept;
 [[nodiscard]] bool DccBarrierFixEnabled() noexcept;
+[[nodiscard]] bool ResolveBarrierFixEnabled(const char* barrier_fix_env,
+                                            bool dcc_barrier_fix_on) noexcept;
+[[nodiscard]] bool BarrierFixEnabled() noexcept;
 [[nodiscard]] bool PartialTexFixEnabled() noexcept;
 [[nodiscard]] u64 ImageRebindGeneration() noexcept;
 void BumpImageRebindGeneration() noexcept;

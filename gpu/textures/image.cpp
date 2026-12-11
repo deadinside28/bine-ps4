@@ -64,7 +64,7 @@ void EnsureImagePolicyConfigured(const BineGpuResourcesApi* api) {
     vk::AccessFlags2 write_bits = vk::AccessFlagBits2::eMemoryWrite |
                                   vk::AccessFlagBits2::eShaderWrite |
                                   vk::AccessFlagBits2::eTransferWrite;
-    if (Vulkan::V2Ready::DccBarrierFixEnabled()) {
+    if (Vulkan::V2Ready::BarrierFixEnabled()) {
         write_bits |= vk::AccessFlagBits2::eColorAttachmentWrite |
                       vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
     }

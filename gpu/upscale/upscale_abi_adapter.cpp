@@ -2759,7 +2759,7 @@ void TemporalUpscaler::RunScaled() {
         const bool custom_gen =
             BbSettings::IsFsr4(up) || up == BbSettings::UpscalerDlss ||
             up == BbSettings::UpscalerTaa || BbSettings::IsSpatial(up);
-        const auto read_layout = (!custom_gen && V2Ready::DccBarrierFixEnabled())
+        const auto read_layout = (!custom_gen && V2Ready::BarrierFixEnabled())
                                      ? vk::ImageLayout::eShaderReadOnlyOptimal
                                      : vk::ImageLayout::eGeneral;
         depth_view = CachedView(depth, depth.info.pixel_format, vk::ImageAspectFlagBits::eDepth);

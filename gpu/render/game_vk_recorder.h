@@ -789,6 +789,9 @@ void RecycleSecondary(GameThreadCtx* owner, vk::CommandBuffer cmd, u64 retire_ti
 /// letting the ring overwrite the secondary inside the GPU's IB2). With the flag off this is the
 /// old immediate retirement at CurrentTick(). `bine_atSubmission`: retire at the submission tick
 /// regardless (BB_GAME_VK_IDLE_FLUSH hands its spans over mid-DCB and cannot use a recording tick).
+[[nodiscard]] bool ResolveSubmitTickEnabled(const char* env_val) noexcept;
+[[nodiscard]] bool SubmitTickEnabled() noexcept;
+
 void DeferSpanRetire(Scheduler& scheduler, GameThreadCtx* owner, vk::CommandBuffer cmd,
                      std::span<const SlotChunk> chunks, bool bine_atSubmission = false,
                      std::span<const u32> occlusion_slots = {}) noexcept;

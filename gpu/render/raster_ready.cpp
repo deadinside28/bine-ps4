@@ -1173,7 +1173,7 @@ u32 Rasterizer::PublishReadyResources(bool republish_active_targets) {
         const bool depth_or_stencil_write =
             written_target && image.info.props.is_depth &&
             (Regs().depth_control.depth_write_enable ||
-             (image.info.props.has_stencil && Regs().depth_control.stencil_enable));
+             (image.info.props.has_stencil && GameVkDirect::EffectiveStencilWrites(Regs())));
         bool requeue_written_target = false;
         const vk::ImageView resolved_vk_view = *view.image_view;
         const VideoCore::ImageViewInfo* resolved_view_info = &view.info;
@@ -1339,7 +1339,7 @@ void Rasterizer::PublishReadySubmissionInOrder() {
                 self.scheduler.EndRendering();
             }
             self.PublishReadyResources();
-            const bool has_barriers = V2Ready::DccBarrierFixEnabled()
+            const bool has_barriers = V2Ready::BarrierFixEnabled()
                                           ? self.runtime.HasPendingWriteBarriers()
                                           : self.runtime.HasPendingWrites();
             if (V2Ready::Available() && has_barriers) {

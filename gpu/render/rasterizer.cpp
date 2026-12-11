@@ -716,11 +716,11 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
     // would transit to sampled layouts right before the pass's own secondaries use them.
     const auto prepare_ready_tables = [&batch, this] {
         const bool written_targets =
-            V2Ready::DccBarrierFixEnabled() && V2Ready::HasWrittenTargets();
+            V2Ready::BarrierFixEnabled() && V2Ready::HasWrittenTargets();
         if (!V2Ready::Available() ||
             !(V2Ready::HasPendingWork() || written_targets || V2Ready::NeedsEpochSync() ||
               !V2Ready::IsPublishedSeqCovered(batch.max_ready_req_seq))) {
-            if (V2Ready::DccBarrierFixEnabled() && runtime.HasPendingWriteBarriers()) {
+            if (V2Ready::BarrierFixEnabled() && runtime.HasPendingWriteBarriers()) {
                 if (scheduler.IsRendering()) {
                     scheduler.EndRendering();
                 }
@@ -1095,6 +1095,11 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         emit_mirror_barriers();
         execute_interleaved(false, batch.was_rendering_same_pass);
     }
+    if (V2ReadyCeRing::Enabled() && GameVkDirect::SubmitTickEnabled()) {
+        scheduler.DeferToSubmission([](u64 submit_tick) noexcept {
+            V2ReadyCeRing::TouchActiveSegments(submit_tick);
+        });
+    }
     if (!retired_on_primary_submit) {
         for (PendingGameVkSpan& span : batch.spans) {
             GameVkDirect::DeferSpanRetire(scheduler, span.owner, span.secondary_cmdbuf,
@@ -1249,9 +1254,43 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             span.recorded_target_scale == pending_game_vk.target_scale &&
             target_scale[0] == pending_game_vk.target_scale[0] &&
             target_scale[1] == pending_game_vk.target_scale[1] &&
-            (!v2_jitter_shader || !V2JitterShader::Enabled() ||
-             GameVkDirect::UpscalerEnabled() ||
-             span.jitter_ndc == pending_game_vk.jitter_ndc);
+            [&]() noexcept {
+                if (!v2_jitter_shader || !V2JitterShader::Enabled()) {
+                    return true;
+                }
+                if (!GameVkDirect::UpscalerEnabled()) {
+                    return span.jitter_ndc == pending_game_vk.jitter_ndc;
+                }
+                static const bool jitter_join_fix = !bb_env_off("BB_GAME_VK_JITTER_JOIN_FIX");
+                if (!jitter_join_fix || regs.IsClipDisabled()) {
+                    return true;
+                }
+                std::array<float, 2> join_pixel_jitter{};
+                if (inf_taa_fsr && FastInfTaaSceneJitterEnabled() && InOrder() &&
+                    b_scene_jitter.scene_pass) {
+                    join_pixel_jitter = inf_taa_fsr->JitterForPhase(b_scene_jitter.phase);
+                } else if (FastUpscalerEnabled()) {
+                    const bool span_binds_depth =
+                        (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
+                        (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
+                    const VideoCore::ImageId batch_depth = W().draw_bindings.db_desc.first;
+                    if (span_binds_depth && batch_depth && batch_depth == camera_motion->Depth()) {
+                        join_pixel_jitter = upscaler->Jitter();
+                    }
+                }
+                float jxscale = b_scene_jitter.gbuffer_vp_scale[0];
+                float jyscale = b_scene_jitter.gbuffer_vp_scale[1];
+                const auto& jctl = regs.viewport_control;
+                const auto& jvp = regs.viewports[0];
+                if (jctl.xscale_enable && jctl.yscale_enable &&
+                    jvp.xscale != 0.0f && jvp.yscale != 0.0f) {
+                    jxscale = jvp.xscale;
+                    jyscale = jvp.yscale;
+                }
+                const auto join_ndc = V2JitterShader::ComputeNdcJitter(
+                    join_pixel_jitter, jxscale, jyscale, target_scale);
+                return join_ndc == pending_game_vk.jitter_ndc;
+            }();
         const bool ok_ready =
             span.table_epoch == pending_game_vk.table_epoch &&
             span.table_masks == live_table_masks &&
@@ -1800,17 +1839,30 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                               span.table_epoch == V2Ready::PublishedEpoch() &&
                               span.table_masks == live_table_masks &&
                               span.set2 == V2Ready::Set();
+        static const bool jitter_join_fix_open = !bb_env_off("BB_GAME_VK_JITTER_JOIN_FIX");
+        const bool jitter_on_open =
+            v2_jitter_shader != nullptr && V2JitterShader::Enabled() &&
+            V2JitterShader::BufferAddress() != 0;
+        const std::array<float, 2> live_open_jitter_ndc =
+            GameVkDirect::UpscalerEnabled() ? pass_jitter_ndc : span.jitter_ndc;
+        const bool jitter_open_ok =
+            !jitter_join_fix_open || !jitter_on_open || regs.IsClipDisabled() ||
+            (jitter_pass_valid && jitter_pass_ndc == live_open_jitter_ndc);
         if (already_predispatched && span.dynamic_motion.empty() && span.ce_draws.empty() &&
             !span_has_inline_occ && !has_clear &&
             !span.has_ib_barrier && !span.has_vb_barrier && !span.has_indirect_barrier &&
             !ctx.needs_barrier &&
             !SpanPendingBarriers(runtime) &&
+            jitter_open_ok &&
             scheduler.CanAppendPreRecordedSecondaries(state) && set1_ok && ready_ok) {
             // The secondary executes inside the pass this inline stream keeps open: an active
             // occlusion scope of the primary may only be inherited, never entered by a secondary
             // that was recorded without inheritedQueries.
             ASSERT(!scheduler.HasCarriedScope() || span.inherited_queries);
             enqueue_batch(true, true);
+            if (jitter_join_fix_open && GameVkDirect::ScaleKeyEnabled()) {
+                PublishGameVkDrawEnv(ctx);
+            }
             GameVkDirect::NoteSpanInPass();
             if (!GameVkDirect::BatchEnabled()) {
                 FlushPendingGameVkSpans();
@@ -1843,18 +1895,20 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     // The prep rows the secondary's draws read are built by its own dispatch and a barrier,
     // neither of which a render pass instance may hold. Remember whether the primary already had
     // this exact pass open. A newly consumed color clear still needs a fresh begin.
+    const bool was_open_same_pass = !color_clear && scheduler.IsRenderingWith(state);
     const bool was_rendering_same_pass =
         !color_clear && (scheduler.IsRenderingWith(state) || scheduler.IsResumingWith(state));
     scheduler.EndRendering();
     // The written targets are still marked (`is_target`) here: the image table entries the
     // secondary's draws read have to be republished before its commands, and a pass instance
-    // cannot hold the prepare's dispatches. A span executing inside a pass that is still open
-    // for this exact state continues prepared attachments; re-running the written-target
-    // publication for the marks PrepareRenderState made for this draw is per-span overhead. The
-    // epoch re-check below still refuses the span when a real table publication moved.
+    // cannot hold the prepare's dispatches. Only a pass genuinely still open (IsRenderingWith)
+    // continues uninterrupted attachments; a suspended KeepOpen pass (IsResumingWith) was closed
+    // by an intervening Compute/Clear/Copy command that may have written textures sampled next.
+    const bool skip_written_targets_prep =
+        V2Ready::BarrierFixEnabled() ? was_open_same_pass : was_rendering_same_pass;
     if (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync() ||
         !V2Ready::IsPublishedSeqCovered(span.ready_req_seq) ||
-        (!was_rendering_same_pass && V2Ready::HasWrittenTargets())) {
+        (!skip_written_targets_prep && V2Ready::HasWrittenTargets())) {
         const GameVkDirect::DirectProfScope bine_prof_rp{GameVkDirect::DirectProf::ExecReadyPrep};
         // PreparePass returns whether it emitted a coarse barrier (or updated the page table),
         // not whether the tables are ready; a republished written target that needed no layout

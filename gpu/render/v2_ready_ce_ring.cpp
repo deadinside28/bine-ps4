@@ -222,6 +222,9 @@ void TouchActiveSegments(u64 touch_tick) noexcept {
     }
     std::scoped_lock lk{me->mutex};
     me->live_map.TouchActiveSegments(touch_tick);
+    if (me->ov_seg_slot > 0 && me->ov_seg < kOverrideSegments) {
+        me->ov_segment_tick[me->ov_seg] = std::max(me->ov_segment_tick[me->ov_seg], touch_tick);
+    }
 }
 
 u64 AllocOverrides(std::span<const OverrideEntry> entries, u64 touch_tick) {

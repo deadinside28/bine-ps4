@@ -621,7 +621,7 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
                 s.image_views[base + w] = view_handle;
                 TagImageLocked(s, base + w, image_id, image_uid);
                 NoteBucketDirty(s.dirty_image_buckets, bucket);
-                if (slot_changed && (PartialTexFixEnabled() || DccBarrierFixEnabled() ||
+                if (slot_changed && (PartialTexFixEnabled() || BarrierFixEnabled() ||
                                      GameVkDirect::ReadyStableSampledLayoutEnabled())) {
                     static const bool no_layout_rebind_bump =
                         !bb_env_off("BB_V2_READY_NO_LAYOUT_REBIND_BUMP");
@@ -1511,6 +1511,22 @@ bool DccBarrierFixEnabled() noexcept {
     return on;
 }
 
+bool ResolveBarrierFixEnabled(const char* barrier_fix_env, bool dcc_barrier_fix_on) noexcept {
+    if (barrier_fix_env != nullptr && barrier_fix_env[0] != '\0') {
+        if (barrier_fix_env[0] == '0' && barrier_fix_env[1] == '\0') {
+            return dcc_barrier_fix_on;
+        }
+        return barrier_fix_env[0] != '0';
+    }
+    return true;
+}
+
+bool BarrierFixEnabled() noexcept {
+    static const bool on =
+        ResolveBarrierFixEnabled(bb_env("BB_V2_READY_BARRIER_FIX"), DccBarrierFixEnabled());
+    return on;
+}
+
 bool PartialTexFixEnabled() noexcept {
     static const bool on = !bb_env_off("BB_V2_READY_PARTIAL_TEX_FIX");
     return on;
@@ -1533,8 +1549,8 @@ bool HasPendingWork() noexcept {
     const State& s = *state;
     const bool pending_rt =
         s.runtime != nullptr &&
-        (DccBarrierFixEnabled() ? s.runtime->HasPendingWriteBarriers()
-                                : s.runtime->HasPendingWrites());
+        (BarrierFixEnabled() ? s.runtime->HasPendingWriteBarriers()
+                             : s.runtime->HasPendingWrites());
     if (s.dirty_or_pending_flush.load(std::memory_order_acquire) ||
         s.has_pending_admissions.load(std::memory_order_acquire) ||
         s.modified_images_pending.load(std::memory_order_acquire) || pending_rt) {
@@ -1562,8 +1578,8 @@ u32 PendingWorkMask() noexcept {
         mask |= PendingWrittenTargets;
     }
     if (s.runtime != nullptr &&
-        (DccBarrierFixEnabled() ? s.runtime->HasPendingWriteBarriers()
-                                : s.runtime->HasPendingWrites())) {
+        (BarrierFixEnabled() ? s.runtime->HasPendingWriteBarriers()
+                             : s.runtime->HasPendingWrites())) {
         mask |= PendingRuntimeWrites;
     }
     if (s.buffer_cache != nullptr && s.buffer_cache->LayerHasReadyPageTablePending()) {
@@ -2488,7 +2504,7 @@ void NoteImageModified(VideoCore::ImageId image_id) noexcept {
     if (!image_id) {
         return;
     }
-    if (PartialTexFixEnabled() || DccBarrierFixEnabled()) {
+    if (PartialTexFixEnabled() || BarrierFixEnabled()) {
         BbResources::ReadyValues::NoteImageWritten(image_id.index);
     }
     if (!Available()) {
@@ -2643,8 +2659,8 @@ bool PreparePass(Rasterizer& rasterizer, bool republish_active_targets) {
     // The barrier is the coarse-coherence contract of Ready writes: a page-table upload or a
     // shader write through the table must be visible before the next draw reads it.
     const bool barrier =
-        updated || (DccBarrierFixEnabled() ? state->runtime->HasPendingWriteBarriers()
-                                           : state->runtime->HasPendingWrites());
+        updated || (BarrierFixEnabled() ? state->runtime->HasPendingWriteBarriers()
+                                        : state->runtime->HasPendingWrites());
     if (barrier) {
         state->runtime->FlushBarriers();
     }

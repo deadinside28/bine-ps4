@@ -1327,8 +1327,15 @@ inline bool SubmitCloseOthersEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_SUBMIT_CLOSE");
     return enabled;
 }
+inline bool ResolveSubmitTickEnabled(const char* env_val) noexcept {
+    if (env_val != nullptr && env_val[0] != '\0') {
+        return env_val[0] != '0';
+    }
+    return true;
+}
 inline bool SubmitTickEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_SUBMIT_TICK");
+    static const bool enabled =
+        ResolveSubmitTickEnabled(bb_env("BB_GAME_VK_DIRECT_SUBMIT_TICK"));
     return enabled;
 }
 inline bool TickCheckEnabled() noexcept {

@@ -982,7 +982,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                         ro_layout, vk::AccessFlagBits2::eShaderRead,
                         vk::PipelineStageFlagBits2::eAllCommands);
                     if (!state_ok || img_content.resident_level != 0 || img.scene_proxy ||
-                        (V2Ready::DccBarrierFixEnabled() && img.backing != cached.backing) ||
+                        (V2Ready::BarrierFixEnabled() && img.backing != cached.backing) ||
                         img_bind.force_general || img_bind.is_target ||
                         img.MaybePromptIcon() || img_content.prompt_atlas ||
                         img_content.prompt_icon || upscaler->RedirectsSampled(resolved_id) ||
