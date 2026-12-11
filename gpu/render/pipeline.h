@@ -662,7 +662,8 @@ private:
     bool BuildWithGpl(GplManager& gpl_manager,
                       std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                       const std::array<vk::ShaderModule, MaxShaderStages>& modules,
-                      SerializationSupport& serialization, vk::PipelineCache cache);
+                      SerializationSupport& serialization, vk::PipelineCache cache,
+                      bool defer_on_stage_miss = false, bool* out_would_miss = nullptr);
 
     struct GplLtoState {
         std::atomic<bool> alive{true};

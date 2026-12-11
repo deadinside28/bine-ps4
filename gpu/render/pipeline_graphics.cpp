@@ -388,10 +388,35 @@ GraphicsPipeline::GraphicsPipeline(
     std::copy_n(module_list.begin(), std::min<size_t>(module_list.size(), MaxShaderStages),
                 stage_modules.begin());
     // Try GPL fast-linking first for v2 Ready pipelines (including CatalogTwin / pulled).
-    // LinkFast takes < 0.15ms, so no deferred compile worker is needed.
-    if (!warm && gpl_manager != nullptr &&
-        BuildWithGpl(*gpl_manager, runtime_list, stage_modules, support, pcache)) {
-        return;
+    // LinkFast takes < 0.15ms when PreRaster & FS stage libraries are already cached.
+    // On a cold stage library miss (20-50ms in ACO/RADV), offload to the deferred compiler
+    // thread when BB_GPL_DEFER_STAGE_MISS=1 (default) so the main GPU thread never hitches.
+    if (!warm && gpl_manager != nullptr) {
+        const bool defer_miss = deferral != nullptr && !bb_env_off("BB_GPL_DEFER_STAGE_MISS");
+        bool gpl_stage_miss = false;
+        if (BuildWithGpl(*gpl_manager, runtime_list, stage_modules, support, pcache, defer_miss,
+                         &gpl_stage_miss)) {
+            return;
+        }
+        if (gpl_stage_miss && deferral != nullptr) {
+            BuildOrDefer(deferral, [this, gpl_manager, stage_runtime_infos, stage_modules, pcache,
+                                    on_compiled = std::move(on_compiled)] {
+                SerializationSupport deferred_data{};
+                if (!BuildWithGpl(*gpl_manager,
+                                  std::span<const Shader::RuntimeInfo, MaxShaderStages>{
+                                      stage_runtime_infos.data(), MaxShaderStages},
+                                  stage_modules, deferred_data, pcache, false, nullptr)) {
+                    Build(std::span<const Shader::RuntimeInfo, MaxShaderStages>{
+                              stage_runtime_infos.data(), MaxShaderStages},
+                          stage_modules, deferred_data, pcache, false);
+                }
+                if (on_compiled &&
+                    (pipeline || active_handle.load(std::memory_order_acquire))) {
+                    on_compiled(deferred_data);
+                }
+            });
+            return;
+        }
     }
     // Deferred only with dynamic vertex input: the static one reads the V#s through the stages'
     // user data, which the GPU command thread rewrites draw by draw.
@@ -648,7 +673,8 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
 bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
                                     std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                                     const std::array<vk::ShaderModule, MaxShaderStages>& modules,
-                                    SerializationSupport& sdata, vk::PipelineCache cache) {
+                                    SerializationSupport& sdata, vk::PipelineCache cache,
+                                    bool defer_on_stage_miss, bool* out_would_miss) {
     // BB_COMPILE_TRACE: why a Ready pipeline did not take the GPL path (the 44 of the entrance
     // that compile in every session). Only Ready keys: non-Ready ones never reach GPL by design.
     static const bool gpl_trace = bb_env_on("BB_COMPILE_TRACE");
@@ -824,6 +850,14 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         pick_modules = modules;
         driver_cache = cache;
         return true;
+    }
+
+    if (defer_on_stage_miss &&
+        (!gpl_manager.HasPreRaster(pr_key) || !gpl_manager.HasFragmentShader(fs_key))) {
+        if (out_would_miss != nullptr) {
+            *out_would_miss = true;
+        }
+        return false;
     }
 
     // Record unknown full pipeline state so the next precompile LTO-links it ahead of time.

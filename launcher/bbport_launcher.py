@@ -53,11 +53,9 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
         pages = [(section["id"], schema_text(section["title"]), SECTION_ICONS[section["id"]], page,
                   schema_text(section.get("description", {})))
                  for section, page in zip(LINUX_SECTIONS, self.build_settings_page())]
-        pages.append(("pc_games", tr("ПК-игры"), "applications-games-symbolic", self.build_pc_games_page(),
-                      tr("Профили универсального Vulkan-слоя для ПК-игр (~/.config/bine/games)")))
         pages.append(("trophies", tr("Трофеи"), "starred-symbolic", self.build_trophies_page(), ""))
-        pages.append(("about", tr("О программе"), "help-about-symbolic", self.build_about_page(), ""))
         pages.append(("log", tr("Журнал"), "utilities-terminal-symbolic", self.build_log_page(), ""))
+        pages.append(("about", tr("О программе"), "help-about-symbolic", self.build_about_page(), ""))
         for name, title, icon, page, description in pages:
             if description and isinstance(page, Adw.PreferencesPage):
                 page.set_description(description)
@@ -140,15 +138,15 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
 
     def build_about_page(self):
         page = Adw.PreferencesPage()
-        info = Adw.PreferencesGroup(title="bine")
+        info = Adw.PreferencesGroup(title="bbport")
         info.add(Adw.ActionRow(title=tr("Версия"), subtitle=APP_VERSION))
-        info.add(Adw.ActionRow(title=tr("Лицензия"), subtitle="LGPL-3.0-or-later + Mod Exception"))
+        info.add(Adw.ActionRow(title=tr("Лицензия"), subtitle="GPL-3.0-or-later + Mod Exception"))
         info.add(Adw.ActionRow(
             title=tr("Описание"),
-            subtitle=tr("Нативный запуск PS4-игр на ПК без эмуляции CPU (x86-64 + Vulkan)")))
-        link_row = Adw.ActionRow(title=tr("Проект"), subtitle="https://github.com/deadinside28/bine")
+            subtitle=tr("Нативный порт Bloodborne (CUSA03173, 1.09) для Linux и Windows")))
+        link_row = Adw.ActionRow(title=tr("Проект"), subtitle="https://github.com/deadinside28/bbport")
         link_btn = Gtk.Button(label=tr("Открыть"), valign=Gtk.Align.CENTER)
-        link_btn.connect("clicked", lambda *_: open_url("https://github.com/deadinside28/bine"))
+        link_btn.connect("clicked", lambda *_: open_url("https://github.com/deadinside28/bbport"))
         link_row.add_suffix(link_btn)
         link_row.set_activatable_widget(link_btn)
         info.add(link_row)

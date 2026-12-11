@@ -335,6 +335,12 @@ vk::Pipeline GplManager::GetOrCreatePreRaster(const GplPreRasterKey& key,
     if (out_miss != nullptr) {
         *out_miss = (miss != 0);
     }
+    if (raw != nullptr && !HasPreRaster(key)) {
+        const std::size_t idx = GplPreRasterKeyHash{}(key) & (NumShards - 1);
+        auto& shard = pr_known_shards_[idx];
+        std::unique_lock lock(shard.mutex);
+        shard.map.try_emplace(key, u8{1});
+    }
     return vk::Pipeline{reinterpret_cast<VkPipeline>(raw)};
 }
 
@@ -358,6 +364,12 @@ vk::Pipeline GplManager::GetOrCreateFragmentShader(const GplFragmentShaderKey& k
         out_miss != nullptr ? &miss : nullptr);
     if (out_miss != nullptr) {
         *out_miss = (miss != 0);
+    }
+    if (raw != nullptr && !HasFragmentShader(key)) {
+        const std::size_t idx = GplFragmentShaderKeyHash{}(key) & (NumShards - 1);
+        auto& shard = fs_known_shards_[idx];
+        std::unique_lock lock(shard.mutex);
+        shard.map.try_emplace(key, u8{1});
     }
     return vk::Pipeline{reinterpret_cast<VkPipeline>(raw)};
 }
@@ -413,6 +425,20 @@ vk::UniquePipeline GplManager::LinkOptimized(vk::Pipeline vi, vk::Pipeline pre_r
     }
     return vk::UniquePipeline{vk::Pipeline{reinterpret_cast<VkPipeline>(raw)},
                               instance_.GetDevice()};
+}
+
+bool GplManager::HasPreRaster(const GplPreRasterKey& key) const {
+    const std::size_t idx = GplPreRasterKeyHash{}(key) & (NumShards - 1);
+    const auto& shard = pr_known_shards_[idx];
+    std::shared_lock lock(shard.mutex);
+    return shard.map.contains(key);
+}
+
+bool GplManager::HasFragmentShader(const GplFragmentShaderKey& key) const {
+    const std::size_t idx = GplFragmentShaderKeyHash{}(key) & (NumShards - 1);
+    const auto& shard = fs_known_shards_[idx];
+    std::shared_lock lock(shard.mutex);
+    return shard.map.contains(key);
 }
 
 std::shared_ptr<vk::UniquePipeline> GplManager::FindOptimized(const GplFullPipelineKey& key) const {
@@ -485,6 +511,14 @@ void GplManager::Shutdown() {
         RenderAbi::RequireRenderApi()->gpl_manager_shutdown(handle_);
     }
     for (auto& shard : opt_shards_) {
+        std::unique_lock lock(shard.mutex);
+        shard.map.clear();
+    }
+    for (auto& shard : pr_known_shards_) {
+        std::unique_lock lock(shard.mutex);
+        shard.map.clear();
+    }
+    for (auto& shard : fs_known_shards_) {
         std::unique_lock lock(shard.mutex);
         shard.map.clear();
     }

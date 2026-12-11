@@ -179,7 +179,6 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CP_FASTPATH` | =0: off (default on): batched PM4 walk for register packets and padding; =verify: compare every register write with the regular path |
 | `BB_CP_FAST_LOOP_OPT` | =0/1 (default 1): hoist process-constant GameVkDirect/shadow/verify checks out of the inner PM4 packet loops in RunFastPackets and RunGraphics and skip RunCommands when the command queue is empty; =0 restores per-packet checks |
 | `BB_CP_RUSAGE_INTERVAL_US` | =us (default 50000 on PC, 500000 with BB_CPU_DECK_OPT=1): minimum interval in microseconds between CP getrusage(RUSAGE_THREAD) samples when BB_FRAME_STATS=1; =0 samples on every guest submission |
-| `BB_D1_ALLOW_REDUCED` | =0/1 (default 1): allow GameVkDirect D1 spans when SceneTargets::Reduced() is active (upscaler render resolution below native, e.g. FSR 3.1/FSR 4 Quality..UltraPerf), relying on SceneTargets::SetSize() invalidation of PrimaryPassSignatureDirectory on live resize; =0 falls back to inline draws whenever Reduced() is active |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
 | `BB_DEDUP_SET0` | =1 (default 0): compare non-empty set-0 push descriptor writes against the previous draw in the same render pass |
@@ -331,6 +330,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GNM_READY_LIB_TICKET_FAST` | =0/1 (default 1): batch g_lib_set_regs diagnostic counter updates in a 4-byte TLS counter on NoteLibSetReg hits to eliminate cross-core atomic cache-line ping-pong while preserving ticket visibility for ConsumeLibSetReg; =0 keeps per-hit global atomic increments |
 | `BB_GNM_SUBEOP_RECOVER` | =1 (default off): a constant slab flagged as wrapping faster than the GPU (copied for the rest of the session) learns again from the start ~600 submissions after the tick it was flagged at is done |
 | `BB_GPL_CANONICAL_COLOR_SPEC` | =0/1 (default 1): fill canonical identity color specialization constants for MRT slots not exported by the fragment shader so inactive target state does not cause cold-run GPL Fragment Shader stage misses; =0 hashes all 8 raw MRT slots |
+| `BB_GPL_DEFER_STAGE_MISS` | =1 / =0 (default 1): offload cold GPL PreRaster/Fragment stage library misses to the deferred pipeline compiler thread instead of stalling the main GPU thread (=0 compiles missing GPL stage libraries synchronously) |
 | `BB_GPUCOMM_SPAN_FAST` | =0/1 (default 1): enable TryExecuteSpan reg_gen static and dynamic hash memoization on PC and dGPU with PreambleGuard reg_gen tracking, memoize ExecuteGameVkSpan pass-register comparisons by reg_gen, reuse SlotChunk scratch storage without per-span heap allocations, cache GPU command thread identity, and coalesce Zero-CP ApplyRegSegment reg_gen bumps in the translation layer; =0 restores legacy per-span checks |
 | `BB_GPU_COMMAND_WRITES` | =0: GPU command writes not done in place |
 | `BB_GPU_DATA_CHECK` | =0: GPU-written data not checked before CPU reads (#122) |
@@ -1295,7 +1295,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (41)
+## Experimental (42)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1303,6 +1303,7 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 |---|---|
 | `BB_BARRIER_NARROW` | =0: off (default 1): narrow Runtime::FlushBarriers MemoryBarrier2 dstAccessMask (execution-only when pending_writes == 0; non-attachment accesses for compute-only shader writes) |
 | `BB_COPY_SHADER_BATCH_BARRIER` | =0: off (default 1): batch consecutive native copy shader dispatches with disjoint guest ranges behind one barrier |
+| `BB_D1_ALLOW_REDUCED` | =0/1 (default 0): allow GameVkDirect D1 spans when SceneTargets::Reduced() is active (live in-game upscaler preset change where size != native); default 0 falls back to inline draws during live proxy resize because V2Ready does not bind scene_proxy views, preventing dark G-buffer / GPU reset |
 | `BB_FSR4_LEAN` | =0 (default 1 since 2026-11-25): lean FSR 4.1.1 wrapper (fuse RCAS+sRGB encode directly into UI image, overlap motion+decode, merge border-clear barriers; =0 restores full barriers) |
 | `BB_GAME_VK_DIRECT_BATCH_READY` | =1: a span may join a pending same-pass run while V2Ready has pending table work or the invalidation epoch moved, as long as that run is not yet part of an open pass and the table epoch and masks still match (its flush re-prepares and re-dispatches); the default keeps the strict join so a run is never extended across a table epoch it did not dispatch under |
 | `BB_GAME_VK_DIRECT_CLEAR_KEEP` | =1: a game span rejected after its pass began puts the consumed colour clear bits back, so the inline fallback still executes the game's clear (default: off) |

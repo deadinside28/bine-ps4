@@ -1137,7 +1137,10 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     // The display pass is the frame boundary (V2Ready::OnFrameBoundary and the profiler run
     // there); the game's own recorded draws do not describe it.
     static const bool taa_resize_fix = !bb_env_off("BB_TAA_RESIZE_FIX");
-    static const bool d1_allow_reduced = !bb_env_off("BB_D1_ALLOW_REDUCED");
+    // V2Ready / GameVkDirect D1 does not sample SceneTargets scene_proxy images; when the user
+    // changes upscaler preset live in-game (size != native, both downscale and upscale), fall back
+    // to inline draws which properly handle scene_proxy/SampleProxy/NativeAccess.
+    static const bool d1_allow_reduced = bb_env_on("BB_D1_ALLOW_REDUCED");
     if (FastFrameCaptureActive() || !span.secondary_cmdbuf || published == nullptr ||
         published->pipeline == nullptr ||
         (taa_resize_fix && !d1_allow_reduced && scene_targets != nullptr &&
