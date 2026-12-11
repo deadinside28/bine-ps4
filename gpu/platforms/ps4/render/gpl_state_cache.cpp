@@ -262,6 +262,12 @@ u64 ComputeGplStateReadyFlags(const GcnV2::Spirv::ReadyInfo& ready,
     flags |= u64(ready.dynamic_scene_jitter) << 30;
     flags |= u64(Gcn::DynamicUserClipPlanes()) << 31;
     flags |= u64(BinePs4::StageHashUtil::CanonicalStateWanted()) << 32;
+    flags |= u64(!bb_env_off("BB_V2_GRAPHICS_DYNAMIC_BDA")) << 33;
+    flags |= u64(!bb_env_off("BB_V2_DYNAMIC_SAMPLER")) << 34;
+    flags |= u64(!bb_env_off("BB_GPL_CANONICAL_COLOR_SPEC")) << 35;
+    flags |= u64(!bb_env_off("BB_V2_CANONICAL_FS_INPUTS")) << 36;
+    flags |= u64(!bb_env_off("BB_V2_CANONICAL_VERTEX_INPUT")) << 37;
+    flags |= u64(!bb_env_off("BB_PRECOMPILE_MOTION_VARIANTS")) << 38;
     return flags;
 }
 

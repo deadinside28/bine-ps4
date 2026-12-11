@@ -1336,10 +1336,21 @@ if (TARGET bbgpu)
     target_include_directories(v2-ready-cache-and-dynamic-bda-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
     target_link_libraries(v2-ready-cache-and-dynamic-bda-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME v2-ready-cache-and-dynamic-bda-test COMMAND v2-ready-cache-and-dynamic-bda-test)
+    add_executable(v2-tasks-5-7-test
+        tests/test_v2_tasks_5_7.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(v2-tasks-5-7-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(v2-tasks-5-7-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(v2-tasks-5-7-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME v2-tasks-5-7-test COMMAND v2-tasks-5-7-test)
+
     set_tests_properties(
         v2-spirv-quality-test
         v2-aux-and-info-test
         v2-ready-cache-and-dynamic-bda-test
+        v2-tasks-5-7-test
         PROPERTIES ENVIRONMENT "BB_SHADER_V2_VALIDATE=1")
 
     add_executable(hle-reg-runs-and-obs-test

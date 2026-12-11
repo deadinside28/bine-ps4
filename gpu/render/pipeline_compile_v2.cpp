@@ -183,7 +183,8 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                                         &float_modes, injection, table, table_draw_id,
                                         ready ? std::optional<bool>{false} : std::nullopt,
                                         subgroup_size, tess, geometry,
-                                        ready ? false : multistage, ready ? &ready_info : nullptr);
+                                        ready ? false : multistage, ready ? &ready_info : nullptr,
+                                        std::nullopt, profile.sparse_page_shift);
     if (!generated.ok) {
         // The same reason per draw, for the pair summary: the module is compiled once per key.
         // BB_V2_READY_CENSUS: keep the detail too - ready_resource has one class per resource

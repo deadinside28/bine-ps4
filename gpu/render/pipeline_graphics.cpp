@@ -764,7 +764,12 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         .fs_module = modules[kFs],
         .fs_subgroup_size = resolve_subgroup(vk::ShaderStageFlagBits::eFragment, kFs),
     };
-    Shader::AbiV2::FillColorConstants(fs_desc.spec_values, key.color_buffers);
+    if (!bb_env_off("BB_GPL_CANONICAL_COLOR_SPEC")) {
+        Shader::AbiV2::FillCanonicalColorConstants(fs_desc.spec_values, key.color_buffers,
+                                                   u32(stages[kFs]->mrt_mask));
+    } else {
+        Shader::AbiV2::FillColorConstants(fs_desc.spec_values, key.color_buffers);
+    }
     const GplFragmentShaderKey fs_key{
         .fs_hash = fs_gpl_hash,
         .color_spec_hash = GplManager::HashColorSpecConstants(fs_desc.spec_values),

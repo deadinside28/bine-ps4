@@ -913,8 +913,9 @@ Sirit::Id Ps4SpirvContext::ReadyTypedLoad(const Ir::Inst& inst, const Ir::MemInf
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
-    const u32 slot = plan_.node_slots[inst.imm];
-    if (slot == Plan::NoSlot || slot >= plan_.resources.size()) {
+    const u32 slot =
+        inst.imm < plan_.node_slots.size() ? plan_.node_slots[inst.imm] : Plan::NoSlot;
+    if (!ready_->dynamic_bda && (slot == Plan::NoSlot || slot >= plan_.resources.size())) {
         Fail("ready_dynamic", "typed load has no V# plan slot");
         return {};
     }
@@ -951,7 +952,8 @@ Sirit::Id Ps4SpirvContext::ReadyTypedLoad(const Ir::Inst& inst, const Ir::MemInf
     // tag the untyped load checks; the size stays the instruction's own GCN bound.
     Sirit::Id flat_base{};
     Sirit::Id flat_size = size;
-    if (ready_->flat_roots) {
+    if (ready_->flat_roots && slot != Plan::NoSlot && slot < plan_.resources.size() &&
+        !(ready_->dynamic_bda && IsDynamicReadOnlyGraphicsPlanResource(plan_.resources[slot]))) {
         const int ordinal = ReadyBufferOrdinal(slot);
         if (ordinal >= 0) {
             Sirit::Id flat_max{};
@@ -969,8 +971,9 @@ Sirit::Id Ps4SpirvContext::ReadyFormattedLoad(const Ir::Inst& inst, const Ir::Me
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
-    const u32 slot = plan_.node_slots[inst.imm];
-    if (slot == Plan::NoSlot || slot >= plan_.resources.size()) {
+    const u32 slot =
+        inst.imm < plan_.node_slots.size() ? plan_.node_slots[inst.imm] : Plan::NoSlot;
+    if (!ready_->dynamic_bda && (slot == Plan::NoSlot || slot >= plan_.resources.size())) {
         Fail("ready_dynamic", "formatted load has no V# plan slot");
         return {};
     }
@@ -1083,7 +1086,8 @@ Sirit::Id Ps4SpirvContext::ReadyFormattedLoad(const Ir::Inst& inst, const Ir::Me
     // tag the typed load checks; the size stays the instruction's own GCN bound.
     Sirit::Id flat_base{};
     Sirit::Id flat_size = size;
-    if (ready_->flat_roots) {
+    if (ready_->flat_roots && slot != Plan::NoSlot && slot < plan_.resources.size() &&
+        !(ready_->dynamic_bda && IsDynamicReadOnlyGraphicsPlanResource(plan_.resources[slot]))) {
         const int ordinal = ReadyBufferOrdinal(slot);
         if (ordinal >= 0) {
             Sirit::Id flat_max{};

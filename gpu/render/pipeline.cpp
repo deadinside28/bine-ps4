@@ -410,20 +410,29 @@ void Pipeline::CreateLayouts(vk::ShaderStageFlags push_stages, const char* kind,
                     descriptor.kind == ShaderV2::DescriptorKind::StorageBuffer) {
                     continue; // set 2: the row's {address, size} entries, no descriptor
                 }
-                layout_bindings.push_back({
-                    .binding = descriptor.binding,
-                    .descriptorType =
-                        descriptor.kind == ShaderV2::DescriptorKind::Sampler
-                            ? vk::DescriptorType::eSampler
-                            : descriptor.kind == ShaderV2::DescriptorKind::SampledImage
-                                  ? vk::DescriptorType::eSampledImage
-                                  : descriptor.kind == ShaderV2::DescriptorKind::StorageImage
-                                        ? vk::DescriptorType::eStorageImage
-                                        : vk::DescriptorType::eStorageBuffer,
-                    .descriptorCount = 1,
-                    .stageFlags = vulkan_stage,
-                });
-                ++descriptor_count;
+                const auto existing = std::find_if(
+                    layout_bindings.begin(), layout_bindings.end(),
+                    [&](const vk::DescriptorSetLayoutBinding& b) {
+                        return b.binding == descriptor.binding;
+                    });
+                if (existing != layout_bindings.end()) {
+                    existing->stageFlags |= vulkan_stage;
+                } else {
+                    layout_bindings.push_back({
+                        .binding = descriptor.binding,
+                        .descriptorType =
+                            descriptor.kind == ShaderV2::DescriptorKind::Sampler
+                                ? vk::DescriptorType::eSampler
+                                : descriptor.kind == ShaderV2::DescriptorKind::SampledImage
+                                      ? vk::DescriptorType::eSampledImage
+                                      : descriptor.kind == ShaderV2::DescriptorKind::StorageImage
+                                            ? vk::DescriptorType::eStorageImage
+                                            : vk::DescriptorType::eStorageBuffer,
+                        .descriptorCount = 1,
+                        .stageFlags = vulkan_stage,
+                    });
+                    ++descriptor_count;
+                }
             }
             continue;
         }

@@ -131,20 +131,24 @@ std::unordered_map<u32, u8> AnalyzeEntryVgprUses(const GcnV2::Ps4Abi::IrProgram&
         }
     }
 
-    // One forward pass over blocks propagates Copy/Bitcast aliases.
+    // Propagate Copy/Bitcast aliases to fixpoint so multi-hop copies retain their Entry VGPR.
     const u32 block_count = ir.BlockCount();
-    for (u32 bi = 0; bi < block_count; ++bi) {
-        const u32 inst_count = ir.Block(bi).inst_count;
-        for (u32 ii = 0; ii < inst_count; ++ii) {
-            const auto inst = ir.Inst(bi, ii);
-            const auto args = ir.Args(inst);
-            if (inst.result == GcnV2::Ps4Abi::NoValue || args.empty()) {
-                continue;
-            }
-            if (inst.op == GcnV2::Ps4Abi::Op::Copy || inst.op == GcnV2::Ps4Abi::Op::Bitcast) {
-                if (const auto it = value_to_entry_vgpr.find(args[0]);
-                    it != value_to_entry_vgpr.end()) {
-                    value_to_entry_vgpr.emplace(inst.result, it->second);
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (u32 bi = 0; bi < block_count; ++bi) {
+            const u32 inst_count = ir.Block(bi).inst_count;
+            for (u32 ii = 0; ii < inst_count; ++ii) {
+                const auto inst = ir.Inst(bi, ii);
+                const auto args = ir.Args(inst);
+                if (inst.result == GcnV2::Ps4Abi::NoValue || args.empty()) {
+                    continue;
+                }
+                if (inst.op == GcnV2::Ps4Abi::Op::Copy || inst.op == GcnV2::Ps4Abi::Op::Bitcast) {
+                    if (const auto it = value_to_entry_vgpr.find(args[0]);
+                        it != value_to_entry_vgpr.end()) {
+                        changed |= value_to_entry_vgpr.emplace(inst.result, it->second).second;
+                    }
                 }
             }
         }
@@ -450,14 +454,28 @@ GcnV2::Spirv::VertexStageInfo SynthesizeCanonicalVertexStageInfo(const GcnV2::Fr
     GcnV2::Spirv::VertexStageInfo out{};
     out.max_viewport_width = profile.max_viewport_width;
     out.max_viewport_height = profile.max_viewport_height;
+    const bool canonical_vi = !bb_env_off("BB_V2_CANONICAL_VERTEX_INPUT");
     bool misc_export = !BinePs4::StageHashUtil::CanonicalStateWanted();
-    for (u32 id = 0; !misc_export && id < front.ir.MemCount(); ++id) {
+    std::array<u8, 3> pos_export_mask{};
+    for (u32 id = 0; id < front.ir.MemCount(); ++id) {
         const auto mem = front.ir.Mem(id);
-        misc_export = mem.kind == GcnV2::Ps4Abi::MemKind::Export &&
-                      mem.exp_target >= 13u && mem.exp_target <= 15u;
+        if (mem.kind == GcnV2::Ps4Abi::MemKind::Export &&
+            mem.exp_target >= 13u && mem.exp_target <= 15u) {
+            misc_export = true;
+            pos_export_mask[mem.exp_target - 13u] |= u8(mem.exp_en & 0xFu);
+        }
     }
     if (misc_export) {
         out.exports = GcnV2::Spirv::DefaultVertexExportMap();
+        if (canonical_vi && !profile.needs_clip_distance_emulation) {
+            for (u32 p = 0; p < 3u; ++p) {
+                for (u32 c = 0; c < 4u; ++c) {
+                    if (((pos_export_mask[p] >> c) & 1u) == 0u) {
+                        out.exports.position[p][c] = {};
+                    }
+                }
+            }
+        }
     }
     out.clip_distance_emulation = profile.needs_clip_distance_emulation;
 
@@ -468,7 +486,10 @@ GcnV2::Spirv::VertexStageInfo SynthesizeCanonicalVertexStageInfo(const GcnV2::Fr
     for (const auto& [vgpr, cls] : vgpr_uses) {
         (void)cls;
         if (vgpr < 4u) {
-            num_sys_vgprs = std::max(num_sys_vgprs, vgpr + 1u);
+            // VGPR_COMP_CNT is 0..3: v0 is always loaded when num_input_vgprs == 0, while
+            // v1..v3 require num_input_vgprs >= 1..3 respectively.
+            num_sys_vgprs =
+                std::max(num_sys_vgprs, canonical_vi ? vgpr : (vgpr + 1u));
         } else if (front.has_fetch_shader && !pulled) {
             attr_bases.push_back((vgpr / 4u) * 4u);
         }
@@ -670,6 +691,186 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
     return TryCompileCanonicalStageSpirv(*cached.front, cached.stage, profile, ready_info,
                                          cached.code_hash, cached.subgroup_size,
                                          compute_num_thread);
+}
+
+bool CanSynthesizeMotionVariant(const GcnV2::FrontEnd& front, GcnV2::Spirv::Stage stage,
+                                const GcnV2::Spirv::VertexStageInfo* canonical_vs,
+                                const GcnV2::Spirv::FragmentStageInfo* canonical_fs) noexcept {
+    if (bb_env_off("BB_PRECOMPILE_MOTION_VARIANTS") || !front.ok) {
+        return false;
+    }
+    if (stage == GcnV2::Spirv::Stage::Vertex) {
+        if (canonical_vs == nullptr || canonical_vs->clip_disabled ||
+            Shader::MotionVectors::params_address == 0 ||
+            Shader::MotionVectors::positions_address == 0) {
+            return false;
+        }
+        bool has_pos0 = false;
+        const u32 mem_count = front.ir.MemCount();
+        for (u32 mid = 0; mid < mem_count; ++mid) {
+            const auto mem = front.ir.Mem(mid);
+            if (mem.kind != GcnV2::Ps4Abi::MemKind::Export) {
+                continue;
+            }
+            if (mem.exp_target == 12u && mem.exp_en != 0u) {
+                has_pos0 = true;
+            }
+            if (mem.exp_target == 32u + Shader::MotionVectors::CurrentLocation ||
+                mem.exp_target == 32u + Shader::MotionVectors::PreviousLocation) {
+                return false;
+            }
+        }
+        if (!has_pos0) {
+            return false;
+        }
+        const auto hints = GcnV2::Plan::AnalyzeUpscale(
+            front.ir, front.plan, GcnV2::Spirv::Stage::Vertex, canonical_vs, nullptr);
+        return hints.vs_role == GcnV2::Ps4Abi::VsRole::Scene3D ||
+               hints.vs_role == GcnV2::Ps4Abi::VsRole::Unknown;
+    }
+    if (stage == GcnV2::Spirv::Stage::Fragment) {
+        if (canonical_fs == nullptr) {
+            return false;
+        }
+        if (bb_env_on("BB_V2_REFUSE_FS_MOTION") != 0) {
+            return false;
+        }
+        const u32 shift = canonical_fs->clip_distance_emulation ? 1u : 0u;
+        bool writes_color = false;
+        const u32 mem_count = front.ir.MemCount();
+        for (u32 mid = 0; mid < mem_count; ++mid) {
+            const auto mem = front.ir.Mem(mid);
+            if (mem.kind == GcnV2::Ps4Abi::MemKind::Export) {
+                if (mem.exp_target == Shader::MotionVectors::Output) {
+                    return false;
+                }
+                if (mem.exp_target < 8u && mem.exp_en != 0u) {
+                    writes_color = true;
+                }
+            } else if (mem.kind == GcnV2::Ps4Abi::MemKind::Interp && mem.attr < 32u) {
+                const u32 loc =
+                    (mem.attr < canonical_fs->num_inputs && !canonical_fs->inputs[mem.attr].is_default)
+                        ? (canonical_fs->inputs[mem.attr].location + shift)
+                        : (u32(mem.attr) + shift);
+                if (loc == Shader::MotionVectors::CurrentLocation ||
+                    loc == Shader::MotionVectors::PreviousLocation) {
+                    return false;
+                }
+            }
+        }
+        return writes_color;
+    }
+    return false;
+}
+
+CanonicalStageCompileResult TryCompileCanonicalMotionStageSpirv(
+    const GcnV2::FrontEnd& front, GcnV2::Spirv::Stage stage, const Shader::Profile& profile,
+    const GcnV2::Spirv::ReadyInfo& ready_info, u64 program_hash, u32 subgroup_size) {
+    CanonicalStageCompileResult res{};
+    res.stage = stage;
+    res.ready_info = ready_info;
+    if (!front.ok || (stage != GcnV2::Spirv::Stage::Vertex &&
+                      stage != GcnV2::Spirv::Stage::Fragment)) {
+        res.reason = !front.ok ? front.reason : "unsupported_motion_stage";
+        return res;
+    }
+    res.requires_wave64 = GcnV2::Plan::RequiresWave64(front.ir, front.plan, stage);
+    if (subgroup_size == 0u) {
+        const u32 profile_sg = profile.subgroup_size != 0u ? profile.subgroup_size : 64u;
+        const bool auto_w32 = bb_env_on("BB_V2_AUTO_WAVE32") != 0;
+        if (res.requires_wave64) {
+            subgroup_size = 64u;
+        } else if (auto_w32) {
+            subgroup_size = std::min(profile_sg, 32u);
+        } else {
+            subgroup_size = profile_sg;
+        }
+    }
+    res.subgroup_size = subgroup_size;
+
+    GcnV2::TranslateOptions options{};
+    options.subgroup_size = subgroup_size;
+    options.user_data_binding = GcnV2::Spirv::IsVertexClass(stage) ? kUserDataBindingVertex
+                                                                   : kUserDataBindingFragment;
+    options.user_data_vertex = GcnV2::Spirv::IsVertexClass(stage);
+    options.buffer_offsets = false;
+    options.program_hash = program_hash;
+    options.sparse_page_shift = profile.sparse_page_shift;
+    if (ready_info.dynamic_bda && ready_info.flat_only) {
+        u16 mask = 0;
+        std::array<uint32_t, 16> bytes{};
+        std::string root_reason;
+        std::vector<GcnV2::Plan::ReadyNestedSrtSpanRaw> nested;
+        bool has_unbounded = false;
+        if (GcnV2::Plan::AnalyzeReadyRootSpans(front.ir, mask, bytes, root_reason, &nested,
+                                               ready_info.nested_srt, true, &has_unbounded) &&
+            has_unbounded) {
+            res.ready_info.flat_only = false;
+        }
+    }
+    options.ready = &res.ready_info;
+
+    u32 ud_mask = 0;
+    const u32 val_count = front.ir.ValueCount();
+    for (u32 vid = 0; vid < val_count; ++vid) {
+        const auto val = front.ir.Value(vid);
+        if (val.kind == GcnV2::Ps4Abi::ValueKind::Entry && val.var != GcnV2::Ps4Abi::NoVar) {
+            const u16 v = u16(val.var);
+            if (GcnV2::Ir::GcnReg::IsSgpr(v) && GcnV2::Ir::GcnReg::SgprIndex(v) < 16u) {
+                ud_mask |= 1u << GcnV2::Ir::GcnReg::SgprIndex(v);
+            }
+        }
+    }
+    options.user_data_mask = ud_mask;
+    if (BinePs4::StageHashUtil::CanonicalStateWanted()) {
+        res.float_modes.denorm_flush32 = profile.support_fp32_denorm_flush;
+        res.float_modes.signed_zero_inf_nan32 = profile.support_fp32_signed_zero_inf_nan_preserve;
+        options.float_modes = &res.float_modes;
+    }
+
+    if (stage == GcnV2::Spirv::Stage::Vertex) {
+        res.vertex_info = SynthesizeCanonicalVertexStageInfo(front, profile, false);
+        res.vertex_info->scene_jitter = res.ready_info.dynamic_scene_jitter;
+        if (!CanSynthesizeMotionVariant(front, stage, &*res.vertex_info, nullptr)) {
+            res.reason = "motion_ineligible";
+            return res;
+        }
+        res.vertex_info->motion_vectors = true;
+        res.vertex_info->motion_params_address = Shader::MotionVectors::params_address;
+        res.vertex_info->motion_positions_address = Shader::MotionVectors::positions_address;
+        options.vertex = &*res.vertex_info;
+        options.exports = &res.vertex_info->exports;
+    } else {
+        res.fragment_info = SynthesizeCanonicalFragmentStageInfo(front, profile);
+        if (!CanSynthesizeMotionVariant(front, stage, nullptr, &*res.fragment_info)) {
+            res.reason = "motion_ineligible";
+            return res;
+        }
+        res.fragment_info->motion_vectors = true;
+        options.fragment = &*res.fragment_info;
+        options.bindless = false;
+    }
+
+    GcnV2::Translation tr = GcnV2::Translate(front, stage, options);
+    res.ok = tr.ok;
+    res.reason = tr.reason;
+    res.detail = tr.detail;
+    res.spirv = std::move(tr.spirv);
+    res.translation = std::move(tr);
+    return res;
+}
+
+CanonicalStageCompileResult TryCompileCanonicalMotionStageSpirv(
+    const CachedFrontEnd& cached, const Shader::Profile& profile,
+    const GcnV2::Spirv::ReadyInfo& ready_info) {
+    if (cached.front == nullptr) {
+        CanonicalStageCompileResult res{};
+        res.stage = cached.stage;
+        res.reason = "null_frontend";
+        return res;
+    }
+    return TryCompileCanonicalMotionStageSpirv(*cached.front, cached.stage, profile, ready_info,
+                                               cached.code_hash, cached.subgroup_size);
 }
 
 } // namespace Vulkan::ShaderV2

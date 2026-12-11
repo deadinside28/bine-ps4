@@ -41,6 +41,13 @@ static_assert(ColorSelfScaleSpecId(MaxColorBuffers - 1) < SpecConstantCount);
 void FillColorConstants(std::span<u32> values,
                         const std::array<PsColorBuffer, MaxColorBuffers>& color_buffers);
 
+/// Fills `values` from `color_buffers` for MRTs present in `active_mrt_mask` and substitutes
+/// canonical identity ABGR_32 values for unexported MRTs that the compiled SPIR-V never reads.
+void FillCanonicalColorConstants(
+    std::span<u32> values,
+    const std::array<PsColorBuffer, MaxColorBuffers>& color_buffers,
+    u32 active_mrt_mask);
+
 /// Zeroes the runtime info the specialization comparison and the cached metadata keep for the
 /// fields passed as specialization constants (the generator still sees their real values).
 void NormalizeRuntimeInfo(RuntimeInfo& runtime_info);

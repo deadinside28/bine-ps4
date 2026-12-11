@@ -77,6 +77,7 @@ struct TranslateOptions {
     bool table_writable = false;
     bool table_fmt_null = false;
     const Spirv::ReadyInfo* ready = nullptr;
+    u32 sparse_page_shift = 0;
 };
 
 struct Translation {

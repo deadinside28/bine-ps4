@@ -153,12 +153,19 @@ int Ps4SpirvContext::ReadyNestedSrtIndex(const Ir::Inst& inst, const Ir::MemInfo
 
 int Ps4SpirvContext::ReadyBufferOrdinal(u32 slot) const {
     if (slot >= plan_.resources.size() ||
-        plan_.resources[slot].kind != Plan::ResourceKind::Buffer) {
+        plan_.resources[slot].kind != Plan::ResourceKind::Buffer ||
+        (ready_ != nullptr && ready_->dynamic_bda &&
+         IsDynamicReadOnlyGraphicsPlanResource(plan_.resources[slot]))) {
         return -1;
     }
     u32 ordinal = 0;
     for (u32 i = 0; i < slot; ++i) {
         if (plan_.resources[i].kind == Plan::ResourceKind::Buffer) {
+            if (ready_ != nullptr && ready_->dynamic_bda &&
+                !IsLoweredStageBufferResource(program_, plan_, stage_, i) &&
+                IsDynamicReadOnlyGraphicsPlanResource(plan_.resources[i])) {
+                continue;
+            }
             ++ordinal;
         }
     }

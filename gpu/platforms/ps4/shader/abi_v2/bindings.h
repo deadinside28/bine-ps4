@@ -63,6 +63,11 @@ inline constexpr u32 ConstantTableBindingStride = 32;
 inline constexpr u32 BdaPageTableBinding = 16000;
 inline constexpr u32 UserClipPlanesBinding = 16001;
 inline constexpr u32 SceneJitterBinding = 16002;
+inline constexpr u32 DynamicSamplerBindingBase = 16016;
+
+[[nodiscard]] constexpr u32 DynamicSamplerBindingForSlot(u32 stage_slot) noexcept {
+    return DynamicSamplerBindingBase + stage_slot;
+}
 static_assert(BdaPageTableBinding >= 512,
               "the page table must not alias the resource bindings");
 static_assert(BdaPageTableBinding < ConstantTableBindingBase,
