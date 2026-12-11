@@ -510,6 +510,20 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::TakeReason());
         return;
     }
+    if (pipelined && FilterDrawPasses() && pipeline->UsesReady() && pipeline->UsesReadyImages() &&
+        scene_targets != nullptr && scene_targets->Reduced()) {
+        if (const GraphicsPipeline* const fb = pipeline->NonReadyFallback()) {
+            V2Ready::NoteRecordFallback();
+            ready_cpu.publish = false;
+            pipeline = fb;
+            used_prepared = nullptr;
+            for (auto* stage : pipeline->GetStages()) {
+                if (stage != nullptr) {
+                    const_cast<Shader::Info*>(stage)->RefreshFlatBuf();
+                }
+            }
+        }
+    }
     const u64 ready_inv_epoch = pipeline->UsesReady() ? ready_epoch_at_draw : 0;
     const u64 ready_req_seq =
         (pipeline->UsesReady() && gnm_ready_slot && gnm_ready_slot->active)

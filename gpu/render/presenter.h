@@ -151,6 +151,11 @@ private:
     std::mutex free_mutex;
     std::condition_variable free_cv;
     std::deque<u64> recent_frame_ticks; ///< BB_FRAMES_AHEAD bound (PrepareFrame)
+    struct ImagePresentTick {
+        vk::Image image{};
+        u64 tick = 0;
+    };
+    std::vector<ImagePresentTick> image_present_ticks_; ///< Present thread only
 
     /// Written by the present thread, read by the command processor thread.
     std::atomic<float> expected_ratio{16.0f / 9.0f};

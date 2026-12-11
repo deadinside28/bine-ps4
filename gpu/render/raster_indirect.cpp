@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <csetjmp>
 #include <cstdio>
 #include <cstring>
 #include <span>
@@ -134,6 +135,18 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     if (pipeline->V2Stages() != 0) {
         BbStats::v2_draws.fetch_add(1, std::memory_order_relaxed);
     }
+    if (pipelined && pipeline->UsesReady() && pipeline->UsesReadyImages() &&
+        scene_targets != nullptr && scene_targets->Reduced()) {
+        if (const GraphicsPipeline* const fb = pipeline->NonReadyFallback()) {
+            V2Ready::NoteRecordFallback();
+            pipeline = fb;
+            for (auto* stage : pipeline->GetStages()) {
+                if (stage != nullptr) {
+                    const_cast<Shader::Info*>(stage)->RefreshFlatBuf();
+                }
+            }
+        }
+    }
     const IndirectDraw indirect = {arg_address + offset, count_address, stride, max_count,
                                    vertex_sgpr_offset, u16(instance_sgpr_offset)};
     if (pipelined) {
@@ -184,7 +197,39 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                 return;
             }
             pipeline = fb;
-            if (!DrawPipe::OnStageB() && !DrawPipe::InPassWorker()) {
+            if (DrawPipe::OnStageB() || DrawPipe::InPassWorker()) {
+                for (u32 i = 0; i < Shader::Info::num_ud_snapshots; ++i) {
+                    auto& snap = Shader::Info::ud_snapshots[i];
+                    const auto* info = snap.info;
+                    if (info == nullptr) {
+                        continue;
+                    }
+                    const u32 flat_dw = info->srt_info.flattened_bufsize_dw;
+                    if (flat_dw == 0 || snap.flat_size >= flat_dw) {
+                        continue;
+                    }
+                    auto& dst = W().fallback_flat_ud[i];
+                    dst.assign(flat_dw, 0u);
+                    const u32 copy_dw = std::min(snap.user_data_size, flat_dw);
+                    if (copy_dw != 0 && snap.user_data != nullptr) {
+                        std::memcpy(dst.data(), snap.user_data, copy_dw * sizeof(u32));
+                    }
+                    if (info->srt_info.walker_func && snap.user_data != nullptr) {
+                        sigjmp_buf recover;
+                        if (sigsetjmp(recover, 0) == 0) {
+                            BineHost::SetFaultRecover(&recover);
+                            info->srt_info.walker_func(snap.user_data, dst.data());
+                            BineHost::SetFaultRecover(nullptr);
+                        } else {
+                            BineHost::SetFaultRecover(nullptr);
+                            std::fill(dst.begin() + copy_dw, dst.end(), 0u);
+                        }
+                    }
+                    snap.flat = dst.data();
+                    snap.flat_size = flat_dw;
+                }
+                ++Shader::Info::ud_snapshot_epoch;
+            } else {
                 for (auto* stage : pipeline->GetStages()) {
                     if (stage != nullptr) {
                         const_cast<Shader::Info*>(stage)->RefreshFlatBuf();

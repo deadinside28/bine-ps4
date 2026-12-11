@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (670)
+## Tuning (671)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -504,6 +504,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PREP_WORKERS` | =N (0-16): draw preparation threads (default 0: the draws are prepared on the game's own GX threads or on the GPU thread; a positive N starts the port's scanner and workers) |
 | `BB_PRESENT_DIRECT_PATH` | =1 (default 0, opt-in): combine present command-buffer submission and swapchain.Present under one Scheduler::submit_mutex lock, skip already-completed draw timeline waits on Present, and defer mod-pass scratch allocation until active; =0 keeps split submit/present locks |
 | `BB_PRESENT_MODE` | =Mailbox / Fifo / Immediate: swapchain present mode (default Mailbox) |
+| `BB_PRESENT_PACE_GPU` | =0/1/auto (default auto: 1 when BB_PRESENT_MODE is Mailbox, else 0): wait for the present command buffer's timeline tick on bb:Present before vkQueuePresentKHR so Wayland Mailbox at 100% GPU load commits an already-signaled present fence instead of overwriting unlatched pending buffers; =1 forces on, =0 disables |
 | `BB_PRESENT_THREAD` | =0: present on the vblank thread instead of its own |
 | `BB_PRIMARY_POOL_BATCHED` | =0/1 (default 1): allocate WorkerCommandStream slots in 32-stream PoolPages sharing a single transient VkCommandPool with epoch/tick-gated batched resets and O(1) lock-free retirement; =0 allocates 1 stream per pool page for A/B rollback |
 | `BB_PRIMARY_STREAM_COMPUTE` | =0/1 (default 0, opt-in): record cached DISPATCH_DIRECT compute dispatches from ComputeDispatchCache directly into WorkerCommandStream prologue_cb or between suspend/resume passes when BB_PRIMARY_WORKER_STREAMS=1; =0 falls back to the command processor |
