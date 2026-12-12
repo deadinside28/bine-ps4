@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (684)
+## Tuning (685)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -523,6 +523,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_READBACK_LINEAR` | =1: linear images read back to guest memory |
 | `BB_READBACK_QUEUE` | =0: no separate queue for readbacks |
 | `BB_READY_CE_DUMP_SCOPED_WAIT` | =0/1 (default 1, with BB_V2_READY and !UseDrawPipe()): a constant RAM dump waits only for the newest queued Ready draw whose recorded read ranges overlap the dumped bytes via WaitForInPlaceReadsOf (or Finish() when V2ReadyReads::RangesWanted() is off); =0 keeps the unconditional Finish() |
+| `BB_READY_INLINE_SHORT` | =0/1 (default 1): handle up to five draws inline when reduced Ready proxy views require a separate GPU prep dispatch |
 | `BB_READY_LATE_BLEND` | =0/1 (default 1): allow multi-draw blended proxy reads with full GPU prep inputs after flushing prior writes, =0 keeps them inline |
 | `BB_READY_PROXY_VIEWS` | =0/1 (default 1 on discrete GPUs, 0 on integrated GPUs): publish active SceneTargets proxy views directly in V2Ready PublishReadyResources during the reduced scene phase (and republish native views on ResolveAll); =0 keeps proxy-sampling draws on the non-Ready SampleProxy path |
 | `BB_READY_SELECTIVE_PROXY` | =0/1 (default 1): keep <5-MRT scene draws and D1 spans on V2Ready/D1 under reduced SceneTargets proxies unless a sampled image is marked as a SceneTargets proxy or written target in the translation layer; =0 falls back every <5-MRT Ready-image draw to the non-Ready SampleProxy path |

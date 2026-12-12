@@ -1271,10 +1271,16 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         !span.any_native_image_ops && !span.any_depth_write && !span.any_stencil_write &&
         !span.primary_stream && GameVkDirect::PreDispatchEnabled() &&
         !GameVkDirect::PreDispatchLookaheadEnabled();
-    if (ordered_blend) {
+    // A standalone prep dispatch and its barriers cost more than walking a
+    // short run inline. Keep host-prepared rows and long runs on D1.
+    static const bool inline_short = !bb_env_off("BB_READY_INLINE_SHORT");
+    const bool short_prep = inline_short && guard_scene_proxies &&
+                            ReadyProxyViewsEnabled(instance.IsIntegrated()) &&
+                            span.any_gpu_prep_needed && span.draws <= 5;
+    if (ordered_blend && !short_prep) {
         FlushPendingGameVkSpans();
     }
-    if ((translucent_scene && !ordered_blend) || FastFrameCaptureActive() ||
+    if (short_prep || (translucent_scene && !ordered_blend) || FastFrameCaptureActive() ||
         !span.secondary_cmdbuf || published == nullptr ||
         published->pipeline == nullptr || (guard_scene_proxies && span_uses_proxies) ||
         (regs.color_buffers[0] && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) ||
