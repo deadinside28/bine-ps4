@@ -2603,11 +2603,11 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
     if (reduced) {
         VideoCore::ImageViewInfo ci;
         ci.format = color.info.pixel_format;
-        source = scene_targets
-                     .Read(scene_color, ci, vk::PipelineStageFlagBits2::eTransfer,
-                           vk::AccessFlagBits2::eTransferRead)
-                     .image;
-        source_layout = vk::ImageLayout::eGeneral;
+        const auto proxy = scene_targets.Read(scene_color, ci, vk::PipelineStageFlagBits2::eCopy,
+                                               vk::AccessFlagBits2::eTransferRead);
+        if (!proxy.image) return;
+        source = proxy.image;
+        source_layout = proxy.layout;
     } else {
         runtime.Transit(&color, vk::ImageLayout::eTransferSrcOptimal,
                         vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
