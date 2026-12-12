@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (683)
+## Tuning (684)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -282,9 +282,9 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_RES_CACHE` | =0 (default 1): cache per-GX-thread T#/S# Ready registration results keyed by sharp words, spec key, memo stamp and target write generation (default: on) |
 | `BB_GAME_VK_DIRECT_SAFE_DEPTH_INHERITANCE` | =0/1 (default 1): require BB_GAME_VK_DIRECT secondary inheritance depth/stencil formats to match the pipeline key (disabling inactive depth/stencil masking unless BB_GAME_VK_DIRECT_DEPTH_MASK=1); =0 restores legacy depth-masking |
 | `BB_GAME_VK_DIRECT_SAFE_PASS_END` | =0/1 (default 0): close secondary render passes and dispatch prep chunks per flushed batch; =1 disables pre-dispatch unless BB_GAME_VK_DIRECT_PREDISPATCH=1 |
+| `BB_GAME_VK_DIRECT_SCALE_HISTORY` | =0/1 (default 1): predict native or scene scale from previously executed passes for the same pipeline, with live validation |
 | `BB_GAME_VK_DIRECT_SCALE_KEY` | =0 (default 1): resolve each recorded draw's effective target_scale and scene_size from its render targets and published UI redirect so UI/scene transitions do not bake a stale scale (default: on; =0 restores raw PassEnv) |
 | `BB_GAME_VK_DIRECT_SCALE_PREDICT` | =0/1 (default 1): predict 1:1 target scale and scene_size=0 in EffectivePassScale for off-scene/shadow targets whose extent differs from env.scene_size, eliminating late other (scale_or_scene) span rejections; =0 disables |
-| `BB_GAME_VK_DIRECT_SCALE_SLICED_MV` | =0/1 (default 1): predict configured scene scale for sliced motion-vector passes with inherited attachments |
 | `BB_GAME_VK_DIRECT_SEED_CACHE` | =0 (default 1 with BB_GAME_VK_DIRECT): a sliced DCB draw whose seed inputs did not change reuses the last template-seeded register file, the chosen pipeline variant and its state hashes instead of repeating Path B |
 | `BB_GAME_VK_DIRECT_SHADOW_1PASS` | =0/1 (default 1): fuse ApplyToShadow register updates, known-mask tracking, and open-span/preamble deltas into a single pass that marks dirty UD/state flags only when register values actually change; =0 keeps the multi-pass path |
 | `BB_GAME_VK_DIRECT_SPAN_FAST` | =0/1 (default 1): use a consteval 960-bit pass-range bitset with word-skipping scans in BreaksSpan/BreaksSpanForStream/InPassRange and merged unrolled memcpy spans in CaptureRegSnapshot/ApplyRegSnapshot; =0 keeps the linear range loops |
@@ -523,7 +523,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_READBACK_LINEAR` | =1: linear images read back to guest memory |
 | `BB_READBACK_QUEUE` | =0: no separate queue for readbacks |
 | `BB_READY_CE_DUMP_SCOPED_WAIT` | =0/1 (default 1, with BB_V2_READY and !UseDrawPipe()): a constant RAM dump waits only for the newest queued Ready draw whose recorded read ranges overlap the dumped bytes via WaitForInPlaceReadsOf (or Finish() when V2ReadyReads::RangesWanted() is off); =0 keeps the unconditional Finish() |
-| `BB_READY_PROXY_VIEWS` | =0/1 (default 0, experimental): publish active SceneTargets proxy views directly in V2Ready PublishReadyResources during the reduced scene phase (and republish native views on ResolveAll); =0 keeps proxy-sampling draws on the non-Ready SampleProxy path |
+| `BB_READY_LATE_BLEND` | =0/1 (default 1): allow multi-draw blended proxy reads with full GPU prep inputs after flushing prior writes, =0 keeps them inline |
+| `BB_READY_PROXY_VIEWS` | =0/1 (default 1 on discrete GPUs, 0 on integrated GPUs): publish active SceneTargets proxy views directly in V2Ready PublishReadyResources during the reduced scene phase (and republish native views on ResolveAll); =0 keeps proxy-sampling draws on the non-Ready SampleProxy path |
 | `BB_READY_SELECTIVE_PROXY` | =0/1 (default 1): keep <5-MRT scene draws and D1 spans on V2Ready/D1 under reduced SceneTargets proxies unless a sampled image is marked as a SceneTargets proxy or written target in the translation layer; =0 falls back every <5-MRT Ready-image draw to the non-Ready SampleProxy path |
 | `BB_READY_VALUE_REGISTRY` | =shadow (default off, with BB_V2_READY): the by-value T#/S# registry runs beside the command-processor admission scan and changes no decision; it derives each T#/S# Ready specialization from the resolved sharp words, caches it (growing, never evicting) together with the GPU registration memo keyed by table epoch/invalidation epoch/written-target generation/registration sequence, registers the CP's CB/DB render targets once per changed register signature, and prints hit rate, derivation mismatches, lookup cost and unique counts per window; off adds only cached-bool checks and no table work to the scan |
 | `BB_READY_WAIT_PIPE` | on by default since 2026-11-21, =0 disables (with BB_V2_READY_TRAP_TABLES): a trap write that finds the draw pipe busy (a draw committed but not recorded yet, so its reads are not in the table; this includes the case where the newest matching read found is an older draw the GPU already finished) asks the producer for an ordered flush task and waits for it before looking again and lifting the trap; =0 keeps the old early return that let the store land under a draw still being recorded |

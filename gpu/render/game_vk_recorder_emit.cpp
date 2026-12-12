@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "memory/chunk_epoch.h"
+#include "render/game_vk_scale_history.h"
 #include "render/game_vk_recorder_internal.h"
 #include "render/clip_planes.h"
 #include "render/v2_direct_bindless_row.h"
@@ -2767,13 +2768,17 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                            effective_scene_size);
     }
 
-    // A sliced motion-vector pass can inherit all attachment registers while the
-    // submission thread is still rendering UI. Execution validates the scale.
-    static const bool sliced_mv = !bb_env_off("BB_GAME_VK_DIRECT_SCALE_SLICED_MV");
-    if (sliced_mv && pub->motion_vectors && !stream.clear_state_seen && effective_scene_size == 0 &&
-        env.configured_scene_size != 0 && !stream.RangeKnown(0xA318u, 5u)) {
-        effective_scale = {env.configured_scene_scale[0], env.configured_scene_scale[1]};
-        effective_scene_size = env.configured_scene_size;
+    static const bool predict_scale = !bb_env_off("BB_GAME_VK_DIRECT_SCALE_HISTORY");
+    if (predict_scale && sess_scale_key && env.configured_scene_size != 0 && !reuse_pass_scale) {
+        const auto mode = ScaleHistory::Predict(pub->pipeline);
+        if (mode == ScaleHistory::Mode::Scene ||
+            (mode == ScaleHistory::Mode::Unknown && pub->motion_vectors)) {
+            effective_scale = {env.configured_scene_scale[0], env.configured_scene_scale[1]};
+            effective_scene_size = env.configured_scene_size;
+        } else if (mode == ScaleHistory::Mode::Native) {
+            effective_scale = {1.0f, 1.0f};
+            effective_scene_size = 0;
+        }
     }
 
     const Pipeline* const pre_draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;

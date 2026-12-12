@@ -1178,7 +1178,8 @@ u32 Rasterizer::PublishReadyResources(bool republish_active_targets) {
     const bool prompts_active = prompts && prompts->Active();
     const bool force_aniso = ForceAnisoWanted();
     const auto border_base = Regs().ta_bc_base;
-    static const bool ready_proxy_views = bb_env_on("BB_READY_PROXY_VIEWS");
+    static const bool ready_proxy_views =
+        VideoCore::DeviceClassEnvOn("BB_READY_PROXY_VIEWS", instance.IsIntegrated());
     const bool sample_proxies_active =
         ready_proxy_views && scene_targets != nullptr && scene_targets->Reduced() &&
         (!upscaler || !upscaler->Enabled() || upscaler->RasterScaling()) &&

@@ -34,6 +34,7 @@
 #include "render/v2_ready_reads.h"
 #include "render/v2_ready.h"
 #include "render/game_vk_execute.h"
+#include "render/game_vk_scale_history.h"
 #include "render/game_vk_recorder.h"
 #include "render/v2_direct_bindless_row.h"
 #include "render/compute_dispatch_cache.h"
@@ -1163,8 +1164,8 @@ static bool SelectiveReadyProxyEnabled() noexcept {
     return on;
 }
 
-static bool ReadyProxyViewsEnabled() noexcept {
-    static const bool on = bb_env_on("BB_READY_PROXY_VIEWS");
+static bool ReadyProxyViewsEnabled(bool integrated) noexcept {
+    static const bool on = VideoCore::DeviceClassEnvOn("BB_READY_PROXY_VIEWS", integrated);
     return on;
 }
 
@@ -1182,7 +1183,7 @@ bool Rasterizer::ScenePassUsesProxies(const GraphicsPipeline& pipeline) const no
     if (!D1GbufferProxiesEnabled()) {
         return true;
     }
-    if (ReadyProxyViewsEnabled() && !pipeline.UsesNativeImageOps()) {
+    if (ReadyProxyViewsEnabled(instance.IsIntegrated()) && !pipeline.UsesNativeImageOps()) {
         return false;
     }
     // >=5-MRT G-buffer writers write to reduced proxy attachments bound by BeginRendering and
@@ -1253,15 +1254,28 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             in_proxy_scene &&
             (!D1GbufferProxiesEnabled() ||
              (span_uses_ready_images && !is_gbuffer && span_may_sample_proxy &&
-              (!ReadyProxyViewsEnabled() || span_uses_native_image_ops)));
+              (!ReadyProxyViewsEnabled(instance.IsIntegrated()) || span_uses_native_image_ops)));
     }
-    // Translucent scene layers sample targets updated earlier in this frame.
-    // Bind their views in submission order, after the pending opaque batch.
+    // Keep blended reads in submission order. Only batch a run with complete
+    // prep inputs and deferred GPU lookup. PublishBuild excludes written targets
+    // from speculative dispatch, so these rows see the preceding batch's stores.
     const bool translucent_scene = (span.any_written_target_image || !SelectiveReadyProxyEnabled()) &&
                                    scene_started && !is_gbuffer && !FastUpscalerInUiPhase() &&
                                    span_uses_ready_images && regs.blend_control[0].enable &&
                                    !regs.depth_control.depth_write_enable;
-    if (translucent_scene || FastFrameCaptureActive() || !span.secondary_cmdbuf || published == nullptr ||
+    static const bool late_blend = !bb_env_off("BB_READY_LATE_BLEND");
+    const bool ordered_blend =
+        translucent_scene && late_blend && guard_scene_proxies && in_proxy_scene &&
+        ReadyProxyViewsEnabled(instance.IsIntegrated()) && span.any_written_target_image &&
+        span.draws > 1 && span.any_gpu_prep_needed && !span.inputs_omitted &&
+        !span.any_native_image_ops && !span.any_depth_write && !span.any_stencil_write &&
+        !span.primary_stream && GameVkDirect::PreDispatchEnabled() &&
+        !GameVkDirect::PreDispatchLookaheadEnabled();
+    if (ordered_blend) {
+        FlushPendingGameVkSpans();
+    }
+    if ((translucent_scene && !ordered_blend) || FastFrameCaptureActive() ||
+        !span.secondary_cmdbuf || published == nullptr ||
         published->pipeline == nullptr || (guard_scene_proxies && span_uses_proxies) ||
         (regs.color_buffers[0] && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) ||
         !FilterDrawPasses()) {
@@ -1735,6 +1749,15 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     // when the environment value moves (BB_GAME_VK_DIRECT_MOTION_KEY) instead.
     const bool can_patch_pass_bda =
         V2Ready::PassParamsBdaUsable() && !span.pass_param_slots.empty();
+    static const bool predict_scale = !bb_env_off("BB_GAME_VK_DIRECT_SCALE_HISTORY");
+    if (predict_scale && guard_scene_proxies && !FastUpscalerInUiPhase()) {
+        using History = GameVkDirect::ScaleHistory;
+        if (ctx.push_data.scene_size != 0) {
+            History::Observe(pipeline, History::Mode::Scene);
+        } else if (target_scale[0] == 1.0f && target_scale[1] == 1.0f) {
+            History::Observe(pipeline, History::Mode::Native);
+        }
+    }
     const bool scale_mismatch =
         target_scale[0] != span.recorded_target_scale[0] ||
         target_scale[1] != span.recorded_target_scale[1];
@@ -2511,7 +2534,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             // targets, page-table copies made by bind/vertex) is published by the dynamic-state
             // PreparePass in BeginDraw, which runs before this draw is recorded.
             // GateReadyIndex copies indices before BeginDraw. Publish proxy writes first.
-            const bool proxy_write = ReadyProxyViewsEnabled() && scene_targets &&
+            const bool proxy_write = !scheduler.IsRendering() && scene_targets &&
+                                     ReadyProxyViewsEnabled(instance.IsIntegrated()) &&
                                      scene_targets->Reduced() && pipeline->UsesReadyImages() &&
                                      V2Ready::HasWrittenTargets();
             const bool need = proxy_write || epoch || (pending && (!gate_defer ||
