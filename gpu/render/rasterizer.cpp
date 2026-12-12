@@ -1037,7 +1037,10 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
             auto& compute_chunks =
                 GpuCommSpanFastOn() ? scratch_compute_chunks_ : local_compute_chunks;
             compute_chunks.clear();
-            V2DirectBindless::FilterAndCoalesceComputeChunks(all_chunks, compute_chunks);
+            // Readiness and retirement metadata belong to individual prep arena chunks.
+            // PreDispatchReadyChunks merges the remaining work after checking each chunk.
+            V2DirectBindless::FilterAndCoalesceComputeChunks(all_chunks, compute_chunks, nullptr,
+                                                            false);
             GameVkDirect::PreDispatchResult pre{};
             if (!compute_chunks.empty()) {
                 pre = GameVkDirect::PreDispatchReadyChunks(
@@ -1383,7 +1386,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                      GpuCommSpanFastOn() ? scratch_compute_chunks_ : local_join_compute_chunks;
                  join_compute_chunks.clear();
                  V2DirectBindless::FilterAndCoalesceComputeChunks(span.slot_chunks,
-                                                                   join_compute_chunks);
+                                                                   join_compute_chunks, nullptr,
+                                                                   false);
                  return GameVkDirect::AreChunksPreDispatched(
                      join_compute_chunks, span.table_epoch, live_inv_epoch, span.set2);
              }())) &&
@@ -1902,7 +1906,7 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
                 GpuCommSpanFastOn() ? scratch_compute_chunks_ : local_open_compute_chunks;
             open_compute_chunks.clear();
             V2DirectBindless::FilterAndCoalesceComputeChunks(span.slot_chunks,
-                                                              open_compute_chunks);
+                                                              open_compute_chunks, nullptr, false);
             return GameVkDirect::AreChunksPreDispatched(
                 open_compute_chunks, span.table_epoch, live_inv_epoch, span.set2);
         }();
