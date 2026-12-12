@@ -422,7 +422,7 @@ void Main() {
     const uint64_t row_bda = PackUvec2(pc.rows_bda) + uint64_t(row_id) * uint64_t(row_stride);
     RowRef row = RowRef(row_bda);
 
-    // Clear the whole row: a stage the plan does not cover leaves zeros there, the graphics
+    // Clear the whole row: inactive stages leave zero roots and V#s, the graphics
     // module treats a zero root/V# as "page-table reader", and the verify comparison sees the
     // same zero bytes the CPU reference row was memset with.
     ClearWords(row, 0u, row_stride / 4u);
@@ -448,6 +448,22 @@ void Main() {
     for (uint i = 0u; i < 4u; ++i) {
         row.words[ps_image_ext + i] = 0xFFFFFFFFu;
         row.words[ps_sampler_ext + i] = 0xFFFFFFFFu;
+    }
+
+    // HostPrep preserves both raw register banks even on depth-only draws.
+    // Active stages copy their registers below. For an absent stage only copy
+    // raw UD, leaving roots, V#s and descriptor indices at their defaults.
+    if ((stage_mask & 1u) == 0u) {
+        const uint base = multistage ? RowMultiPsUd : RowSinglePsUd;
+        for (uint i = 0u; i < 16u; ++i) {
+            row.words[base + i] = in_rec.words[InPsUd + i];
+        }
+    }
+    if ((stage_mask & (1u << 3u)) == 0u) {
+        const uint base = multistage ? RowMultiVsUd : RowSingleVsUd;
+        for (uint i = 0u; i < 16u; ++i) {
+            row.words[base + i] = in_rec.words[InVsUd + i];
+        }
     }
 
     for (uint stage = 0u; stage < 5u; ++stage) {
