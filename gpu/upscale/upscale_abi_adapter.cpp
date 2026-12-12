@@ -33,6 +33,7 @@
 #include "render/runtime.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
+#include "render/v2_set_skip.h"
 #include "render/vk_frame_capture.h"
 #include "render/vk_gpu_profiler.h"
 #include "render/vk_submit_sync.h"
@@ -1606,6 +1607,15 @@ BineSceneNativeImageDesc PackNativeImage(const VideoCore::Image& img) noexcept {
     return d;
 }
 
+// Unlike a blit, the depth/stencil resampler records a graphics draw outside
+// the guest state tracker. Its pipeline, descriptors and dynamic state replace
+// the bindings that the next guest draw would otherwise be allowed to reuse.
+void InvalidateAfterSceneResample(Scheduler& scheduler) {
+    scheduler.GetDynamicState().Invalidate();
+    scheduler.InvalidateCommandDedup();
+    V2SetSkip::Invalidate();
+}
+
 void MarkSceneProxy(VideoCore::Image& img) {
     static const bool proxy_epoch_fix = !bb_env_off("BB_SCENE_PROXY_EPOCH_FIX");
     const bool was_proxy = img.scene_proxy;
@@ -1755,6 +1765,7 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
                                    : vk::AccessFlagBits2::eTransferRead);
         runtime.FlushBarriers();
         Api()->scene_targets_record_copy(backend_, &nd, info.range.base.level, 0);
+        if (shader_res) InvalidateAfterSceneResample(scheduler);
         copying = false;
         Api()->scene_targets_attachment(backend_, &nd, ps.width, ps.height, &vd, &needs_fill, &out);
     }
@@ -1797,6 +1808,7 @@ SceneTargets::Target SceneTargets::Read(VideoCore::ImageId id, const VideoCore::
                                    : vk::AccessFlagBits2::eTransferRead);
         runtime.FlushBarriers();
         Api()->scene_targets_record_copy(backend_, &nd, 0, 0);
+        if (shader_res) InvalidateAfterSceneResample(scheduler);
         copying = false;
         Api()->scene_targets_read(backend_, &nd, ps.width, ps.height, &vd,
                                   static_cast<uint64_t>(dst_stages),
@@ -1864,6 +1876,7 @@ void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access
                                 : vk::AccessFlagBits2::eTransferWrite);
             runtime.FlushBarriers();
             Api()->scene_targets_record_copy(backend_, &nd, lv, 1);
+            if (shader_res) InvalidateAfterSceneResample(scheduler);
             copying = false;
         }
         if (is_write) {
