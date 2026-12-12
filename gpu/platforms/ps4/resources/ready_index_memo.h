@@ -26,6 +26,7 @@ struct IndexAnswer {
     bool matched = false;
     u32 spec_key = 0;
     u32 index = Shader::AbiV2::ReadyNoIndex;
+    u32 image_id = ~0u;
 };
 
 enum class IndexMemoResult : u8 {

@@ -1616,12 +1616,18 @@ void InvalidateAfterSceneResample(Scheduler& scheduler) {
     V2SetSkip::Invalidate();
 }
 
-void MarkSceneProxy(VideoCore::Image& img) {
+void MarkSceneProxy(VideoCore::ImageId id, VideoCore::Image& img) {
     static const bool proxy_epoch_fix = !bb_env_off("BB_SCENE_PROXY_EPOCH_FIX");
     const bool was_proxy = img.scene_proxy;
     img.scene_proxy = true;
+    if (id) {
+        V2Ready::NoteImageTagSceneProxy(id.index + 1u);
+    }
     if (!proxy_epoch_fix || !was_proxy) {
         VideoCore::BumpImageStateEpoch();
+    }
+    if (!was_proxy) {
+        V2Ready::BumpImageRebindGeneration();
     }
 }
 
@@ -1770,7 +1776,7 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
         Api()->scene_targets_attachment(backend_, &nd, ps.width, ps.height, &vd, &needs_fill, &out);
     }
     if (out.image) {
-        MarkSceneProxy(native_img);
+        MarkSceneProxy(id, native_img);
         pending_native_resolve = true;
     }
     return {vk::Image{reinterpret_cast<VkImage>(out.image)},
@@ -1814,7 +1820,7 @@ SceneTargets::Target SceneTargets::Read(VideoCore::ImageId id, const VideoCore::
                                   static_cast<uint64_t>(dst_stages),
                                   static_cast<uint64_t>(dst_access), &needs_fill, &out);
     }
-    if (out.image) MarkSceneProxy(native_img);
+    if (out.image) MarkSceneProxy(id, native_img);
     return {vk::Image{reinterpret_cast<VkImage>(out.image)},
             vk::ImageView{reinterpret_cast<VkImageView>(out.view)},
             static_cast<vk::ImageLayout>(out.layout), vk::ImageUsageFlags{out.usage}};
@@ -1886,9 +1892,10 @@ void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access
 }
 
 std::optional<SceneTargets::Target> SceneTargets::SampleProxy(
-    const VideoCore::Image& image, const VideoCore::ImageViewInfo& info) {
+    const VideoCore::Image& image, const VideoCore::ImageViewInfo& info, bool no_transit) {
     if (!backend_ || !Reduced()) return std::nullopt;
-    const auto nd = PackNativeImage(image);
+    auto nd = PackNativeImage(image);
+    if (no_transit) nd.flags |= BINE_SCENE_IMAGE_NO_TRANSIT;
     const auto vd = PackSceneView(info);
     static const bool sample_depth = !bb_env_off("BB_SCENE_SAMPLE_DEPTH");
     BineSceneTargetOut out{};
@@ -1934,7 +1941,8 @@ bool SceneTargets::CopyProxy(VideoCore::ImageId src_id, VideoCore::ImageId dst_i
                                          debug ? 1 : 0)) {
         return false;
     }
-    MarkSceneProxy(*dst);
+    MarkSceneProxy(dst_id, *dst);
+    V2Ready::NoteImageModified(dst_id);
     pending_native_resolve = true;
     return true;
 }
@@ -1959,11 +1967,11 @@ void SceneTargets::ResolveAll() {
             // Otherwise a later attachment can LOAD a previous frame's proxy.
             if (dirty) {
                 NativeAccess(*img, vk::AccessFlagBits2::eMemoryRead);
-                V2Ready::NoteImageModified(it->second);
             }
             for (u32 level = 0; level < img->info.resources.levels; ++level) {
                 Api()->scene_targets_note_native_write(backend_, uid, level);
             }
+            V2Ready::NoteImageModified(it->second);
         }
     }
 }

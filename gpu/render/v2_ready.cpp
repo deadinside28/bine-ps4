@@ -355,6 +355,7 @@ void ReclaimRetiredLocked(State& s) {
 constexpr u32 kMaxTrackedImageTags = 1u << 16;
 std::array<std::atomic<u32>, kMaxTrackedImageTags> g_image_last_used_sec{};
 std::array<std::atomic<u64>, kMaxTrackedImageTags / 64u> g_ever_written_target_tags{};
+std::array<std::atomic<u64>, kMaxTrackedImageTags / 64u> g_scene_proxy_tags{};
 
 inline void SetEverWrittenTargetTag(u32 image_tag, bool written) noexcept {
     if (image_tag == 0 || image_tag >= kMaxTrackedImageTags) {
@@ -364,6 +365,22 @@ inline void SetEverWrittenTargetTag(u32 image_tag, bool written) noexcept {
     const u64 bit = 1ull << (image_tag & 63u);
     auto& slot = g_ever_written_target_tags[word];
     if (written) {
+        if ((slot.load(std::memory_order_relaxed) & bit) == 0ull) {
+            slot.fetch_or(bit, std::memory_order_release);
+        }
+    } else if ((slot.load(std::memory_order_relaxed) & bit) != 0ull) {
+        slot.fetch_and(~bit, std::memory_order_release);
+    }
+}
+
+inline void SetSceneProxyTag(u32 image_tag, bool is_proxy) noexcept {
+    if (image_tag == 0 || image_tag >= kMaxTrackedImageTags) {
+        return;
+    }
+    const u32 word = image_tag >> 6;
+    const u64 bit = 1ull << (image_tag & 63u);
+    auto& slot = g_scene_proxy_tags[word];
+    if (is_proxy) {
         if ((slot.load(std::memory_order_relaxed) & bit) == 0ull) {
             slot.fetch_or(bit, std::memory_order_release);
         }
@@ -2410,6 +2427,7 @@ void NoteImageDeleted(VideoCore::ImageId image_id, bool idle_gc) {
         if (tag < kMaxTrackedImageTags) {
             g_image_last_used_sec[tag].store(0, std::memory_order_relaxed);
             SetEverWrittenTargetTag(tag, false);
+            SetSceneProxyTag(tag, false);
         }
     }
     if (!Available() || !image_id) {
@@ -2495,6 +2513,18 @@ bool IsImageTagEverWrittenTarget(u32 image_tag) noexcept {
         return false;
     }
     const u64 word = g_ever_written_target_tags[image_tag >> 6].load(std::memory_order_acquire);
+    return (word & (1ull << (image_tag & 63u))) != 0ull;
+}
+
+void NoteImageTagSceneProxy(u32 image_tag) noexcept {
+    SetSceneProxyTag(image_tag, true);
+}
+
+bool IsImageTagSceneProxy(u32 image_tag) noexcept {
+    if (image_tag == 0 || image_tag >= kMaxTrackedImageTags) {
+        return false;
+    }
+    const u64 word = g_scene_proxy_tags[image_tag >> 6].load(std::memory_order_acquire);
     return (word & (1ull << (image_tag & 63u))) != 0ull;
 }
 
@@ -3304,6 +3334,9 @@ void PrintSummary(bool final) {
 void InitializeForUnitTest() noexcept {
     Shutdown();
     for (auto& w : g_ever_written_target_tags) {
+        w.store(0, std::memory_order_relaxed);
+    }
+    for (auto& w : g_scene_proxy_tags) {
         w.store(0, std::memory_order_relaxed);
     }
     auto created = std::make_unique<State>();

@@ -356,6 +356,16 @@ GraphicsPipeline::GraphicsPipeline(
                     return descriptor.kind == ShaderV2::DescriptorKind::SampledImage ||
                            descriptor.kind == ShaderV2::DescriptorKind::Sampler;
                 });
+            constexpr u32 kNativeImageUsageMask = u32(
+                GcnV2::Plan::UsageLoad | GcnV2::Plan::UsageStore | GcnV2::Plan::UsageAtomic |
+                GcnV2::Plan::UsageQuery | GcnV2::Plan::UsageGatherLevelZero);
+            if (std::ranges::any_of(v2_descriptors[stage], [](const auto& descriptor) {
+                    return descriptor.kind == ShaderV2::DescriptorKind::StorageImage ||
+                           (descriptor.kind == ShaderV2::DescriptorKind::SampledImage &&
+                            (descriptor.usage & kNativeImageUsageMask) != 0);
+                })) {
+                uses_native_image_ops = true;
+            }
         }
         if (v2_motion_[stage] != nullptr) {
             v2_motion[stage] = *v2_motion_[stage];

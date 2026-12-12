@@ -2785,19 +2785,26 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             }
         }
     }
+    bool draw_samples_scene_proxy = false;
     const bool draw_samples_written_target = [&]() noexcept {
         if (active_host_indices->has_storage_image) {
             return true;
         }
         if (active_res_tags == nullptr || active_res_tags->overflow) {
+            draw_samples_scene_proxy = true;
             return true;
         }
+        bool written = false;
         for (u8 ti = 0; ti < active_res_tags->count; ++ti) {
-            if (V2Ready::IsImageTagEverWrittenTarget(active_res_tags->tags[ti])) {
-                return true;
+            const u32 tag = active_res_tags->tags[ti];
+            if (V2Ready::IsImageTagSceneProxy(tag)) {
+                draw_samples_scene_proxy = true;
+                written = true;
+            } else if (V2Ready::IsImageTagEverWrittenTarget(tag)) {
+                written = true;
             }
         }
-        return false;
+        return written;
     }();
     bool reuse_direct_row = false;
     if (!draw_samples_written_target && !dynamic_clip_planes && !sess_multi_draw &&
@@ -3142,7 +3149,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     const bool verify_prep = ShaderV2::ReadyGpuFlatPrepVerify();
     const bool host_ord8_fail = !sess_host_prep_v2 && active_host_indices->ordinal_overflow;
     const bool host_eligible =
-        sess_host_prep && (!pub->multistage || sess_host_prep_multi) &&
+        sess_host_prep && !draw_samples_scene_proxy &&
+        (!pub->multistage || sess_host_prep_multi) &&
         g_buffer_cache != nullptr &&
         active_host_indices->CanHostPrep(sess_host_prep_v2) && draw_pipeline != nullptr;
     const u64 cur_snapshot = host_eligible ? V2Ready::ResolveSnapshot(*g_buffer_cache) : 0;
@@ -4388,6 +4396,12 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     }
     if (pub->pipeline != nullptr && pub->pipeline->UsesReadyImages()) {
         span.any_ready_images = true;
+        if (draw_samples_written_target) {
+            span.any_written_target_image = true;
+        }
+        if (pub->pipeline->UsesNativeImageOps()) {
+            span.any_native_image_ops = true;
+        }
     }
     ++span.draws;
     if (sess_report || (sess_shadow_skip && !sess_verify)) {

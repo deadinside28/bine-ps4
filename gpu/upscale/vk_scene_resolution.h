@@ -72,7 +72,8 @@ public:
     /// native image is current). Transitions only after other use (attachment, copy).
     /// Mipmapped targets have one proxy per level: views of one level only.
     std::optional<Target> SampleProxy(const VideoCore::Image& image,
-                                      const VideoCore::ImageViewInfo& info);
+                                      const VideoCore::ImageViewInfo& info,
+                                      bool no_transit = false);
     /// Whether SampleProxy would return the proxy of `image` for these levels.
     [[nodiscard]] bool ProxyCurrent(const VideoCore::Image& image, u32 level = 0,
                                     u32 levels = 1) const;

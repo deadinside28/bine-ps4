@@ -572,6 +572,8 @@ struct RecordedSpan {
     bool any_stencil_test = false;
     bool any_stencil_write = false;
     bool any_ready_images = false;
+    bool any_written_target_image = false;
+    bool any_native_image_ops = false;
     bool occlusion_covers_all_draws = false;
     bool occlusion_open_at_end = false;
     std::vector<u32> occlusion_query_slots{};
@@ -699,6 +701,8 @@ struct RecordedSpan {
         any_stencil_test = false;
         any_stencil_write = false;
         any_ready_images = false;
+        any_written_target_image = false;
+        any_native_image_ops = false;
         occlusion_covers_all_draws = false;
         occlusion_open_at_end = false;
         occlusion_query_slots.clear();

@@ -118,7 +118,7 @@ void NoteSamplerIndex(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindle
 }
 
 bool LookupImageIndex(const std::array<u32, 8>& tsharp, u32 spec_key, u32 epoch,
-                      u32& out_index) {
+                      u32& out_index, u32* out_image_id) {
     Tables& t = Get();
     std::scoped_lock lock{t.mutex};
     const auto it = t.images.find(ImageKey{.sharp = tsharp, .spec_key = spec_key});
@@ -126,6 +126,9 @@ bool LookupImageIndex(const std::array<u32, 8>& tsharp, u32 spec_key, u32 epoch,
         return false;
     }
     out_index = it->second.index;
+    if (out_image_id != nullptr) {
+        *out_image_id = it->second.image;
+    }
     return true;
 }
 

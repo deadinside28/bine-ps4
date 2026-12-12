@@ -20,7 +20,7 @@ void NoteSamplerIndex(const std::array<u32, 4>& ssharp, u32 spec_key, u32 bindle
                       u32 epoch);
 /// False when the key was not registered under `epoch`: the shader then runs the hash lookup.
 [[nodiscard]] bool LookupImageIndex(const std::array<u32, 8>& tsharp, u32 spec_key, u32 epoch,
-                                    u32& out_index);
+                                    u32& out_index, u32* out_image_id = nullptr);
 [[nodiscard]] bool LookupSamplerIndex(const std::array<u32, 4>& ssharp, u32 spec_key, u32 epoch,
                                       u32& out_index);
 /// NoteImageDeleted: the image table entries of the image are cleared without an epoch change,

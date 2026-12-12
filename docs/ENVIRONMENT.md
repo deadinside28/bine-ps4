@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (680)
+## Tuning (682)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -522,6 +522,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_READBACK_LINEAR` | =1: linear images read back to guest memory |
 | `BB_READBACK_QUEUE` | =0: no separate queue for readbacks |
 | `BB_READY_CE_DUMP_SCOPED_WAIT` | =0/1 (default 1, with BB_V2_READY and !UseDrawPipe()): a constant RAM dump waits only for the newest queued Ready draw whose recorded read ranges overlap the dumped bytes via WaitForInPlaceReadsOf (or Finish() when V2ReadyReads::RangesWanted() is off); =0 keeps the unconditional Finish() |
+| `BB_READY_PROXY_VIEWS` | =0/1 (default 0, experimental): publish active SceneTargets proxy views directly in V2Ready PublishReadyResources during the reduced scene phase (and republish native views on ResolveAll); =0 keeps proxy-sampling draws on the non-Ready SampleProxy path |
+| `BB_READY_SELECTIVE_PROXY` | =0/1 (default 1): keep <5-MRT scene draws and D1 spans on V2Ready/D1 under reduced SceneTargets proxies unless a sampled image is marked as a SceneTargets proxy or written target in the translation layer; =0 falls back every <5-MRT Ready-image draw to the non-Ready SampleProxy path |
 | `BB_READY_VALUE_REGISTRY` | =shadow (default off, with BB_V2_READY): the by-value T#/S# registry runs beside the command-processor admission scan and changes no decision; it derives each T#/S# Ready specialization from the resolved sharp words, caches it (growing, never evicting) together with the GPU registration memo keyed by table epoch/invalidation epoch/written-target generation/registration sequence, registers the CP's CB/DB render targets once per changed register signature, and prints hit rate, derivation mismatches, lookup cost and unique counts per window; off adds only cached-bool checks and no table work to the scan |
 | `BB_READY_WAIT_PIPE` | on by default since 2026-11-21, =0 disables (with BB_V2_READY_TRAP_TABLES): a trap write that finds the draw pipe busy (a draw committed but not recorded yet, so its reads are not in the table; this includes the case where the newest matching read found is an older draw the GPU already finished) asks the producer for an ordered flush task and waits for it before looking again and lifting the trap; =0 keeps the old early return that let the store land under a draw still being recorded |
 | `BB_RECORDER_SESSION_PACK` | =0/1 (default 1): consolidate per-draw GameVkDirect recorder toggles into GameThreadCtx u64 session_flags and skip redundant open-span FillPassTransform/ReadyCompactPassPush memcmp in the translation layer; =0 restores per-call checks |

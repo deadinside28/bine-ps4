@@ -1565,7 +1565,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 if (!descriptor.needs_native && !storage && !image.BindingState().force_general &&
                     !image.BindingState().is_target &&
                     !BbToggle::Disabled(BbToggle::SampleSceneProxies) &&
-                    sample_proxies_active) {
+                    sample_proxies_active && image.scene_proxy) {
                     if (const auto proxy =
                             scene_targets->SampleProxy(image, *resolved_view_info)) {
                         image.Content().usage.texture = 1u;

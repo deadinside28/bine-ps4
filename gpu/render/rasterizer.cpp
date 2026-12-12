@@ -1158,6 +1158,16 @@ static bool D1GbufferProxiesEnabled() noexcept {
     return on;
 }
 
+static bool SelectiveReadyProxyEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_READY_SELECTIVE_PROXY");
+    return on;
+}
+
+static bool ReadyProxyViewsEnabled() noexcept {
+    static const bool on = bb_env_on("BB_READY_PROXY_VIEWS");
+    return on;
+}
+
 bool Rasterizer::ScenePassUsesProxies(const GraphicsPipeline& pipeline) const noexcept {
     // Include the G-buffer opener before BeginRenderingFull sets scene_started; exclude the
     // post-upscale UI phase (scene_started stays true until display_pass, while RunScaled has
@@ -1171,6 +1181,9 @@ bool Rasterizer::ScenePassUsesProxies(const GraphicsPipeline& pipeline) const no
     }
     if (!D1GbufferProxiesEnabled()) {
         return true;
+    }
+    if (ReadyProxyViewsEnabled() && !pipeline.UsesNativeImageOps()) {
+        return false;
     }
     // >=5-MRT G-buffer writers write to reduced proxy attachments bound by BeginRendering and
     // sample static material textures (excluded from SceneTargets::Eligible); draws without
@@ -1232,8 +1245,15 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             std::popcount(published->pipeline->GetGraphicsKey().mrt_mask & 0x7fu) >= 5;
         in_proxy_scene = upscaler != nullptr && upscaler->RasterScaling() &&
                          !FastUpscalerInUiPhase() && (scene_started || is_gbuffer);
+        const bool span_may_sample_proxy =
+            !SelectiveReadyProxyEnabled() || span.any_written_target_image;
+        const bool span_uses_native_image_ops =
+            span.any_native_image_ops || published->pipeline->UsesNativeImageOps();
         span_uses_proxies =
-            in_proxy_scene && (!D1GbufferProxiesEnabled() || (span_uses_ready_images && !is_gbuffer));
+            in_proxy_scene &&
+            (!D1GbufferProxiesEnabled() ||
+             (span_uses_ready_images && !is_gbuffer && span_may_sample_proxy &&
+              (!ReadyProxyViewsEnabled() || span_uses_native_image_ops)));
     }
     // Translucent scene layers sample targets updated earlier in this frame.
     // Bind their views in submission order, after the pending opaque batch.
@@ -2444,13 +2464,21 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     };
     // Ready's table contains native views. Preserve Ready publication outside the part of
     // the frame that needs proxy sampling, including for a newly compiled native pipeline.
+    // Under BB_READY_SELECTIVE_PROXY (default 1), <5-MRT scene draws stay on Ready unless
+    // GateReadyIndex observes a sampled image marked as a SceneTargets proxy.
+    bool reject_scene_proxy = false;
     if (!PrepareNativeReadyImages(*pipeline)) {
-        V2Ready::NoteRecordFallback();
-        if (!use_non_ready_twin()) {
-            scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::NonReady);
-            DiscardAbortedDrawBindings(ctx);
-            SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::Reason::AsyncPending);
-            return;
+        if (SelectiveReadyProxyEnabled() && InOrder() && D1GbufferProxiesEnabled() &&
+            ScenePassUsesProxies(*pipeline)) {
+            reject_scene_proxy = true;
+        } else {
+            V2Ready::NoteRecordFallback();
+            if (!use_non_ready_twin()) {
+                scheduler.RefuseSecondary(VkGameSecondaries::AbortReason::NonReady);
+                DiscardAbortedDrawBindings(ctx);
+                SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::Reason::AsyncPending);
+                return;
+            }
         }
     }
     // Avoid mutating V2Ready::shadow_images (and bumping global image_rebind_gen twice per frame)
@@ -2523,8 +2551,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // in a batch before the pass opened. A row dispatched under a table epoch the GPU no longer
     // holds is stale: fall back to the ordinary gate (which prepares a fresh row or a host row)
     // instead of letting the shader use indices resolved against the old tables.
-    const bool pre_gpu = pre_dispatched != nullptr && pre_dispatched->enabled &&
-                         pre_dispatched->gpu && pipeline->UsesReady() &&
+    const bool pre_gpu = !reject_scene_proxy && pre_dispatched != nullptr &&
+                         pre_dispatched->enabled && pre_dispatched->gpu && pipeline->UsesReady() &&
                          pre_dispatched->table_epoch == Vulkan::V2Ready::PublishedEpoch();
     ctx.gpu_prep = {};
     if (pre_gpu) {
@@ -2535,8 +2563,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         // batch dispatch; the packet's admission block is kept for it when still current.
         ctx.ready_flat_row = {};
         ctx.ready_aux_index = {};
-    } else if (pipeline->UsesReady() && !GateReadyIndex(*pipeline, ctx)) {
-        V2ReadyCensus::NoteRecordFallback("index_missing");
+    } else if (pipeline->UsesReady() && !GateReadyIndex(*pipeline, ctx, reject_scene_proxy)) {
+        V2ReadyCensus::NoteRecordFallback(reject_scene_proxy ? "scene_proxy" : "index_missing");
         if (use_non_ready_twin()) {
             V2Ready::NoteRecordFallback();
         }
