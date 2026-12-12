@@ -828,12 +828,19 @@ void Main() {
                 // Only the first mismatch writes the details: concurrent draws must not
                 // interleave row/id words that then describe no single row.
                 const uint first = atomicAdd(prep_control.words[0], 1u);
+                const uint ps2 = (multistage ? RowMultiPsUd : RowSinglePsUd) + 2u;
+                if (mismatch == 1u && first_word == ps2) {
+                    atomicAdd(prep_control.words[11], 1u);
+                }
                 atomicAdd(prep_control.words[1], 1u);
                 if (first == 0u) {
                     prep_control.words[2] = row_id;
                     prep_control.words[3] = first_word;
                     prep_control.words[4] = expected_word;
                     prep_control.words[5] = actual_word;
+                    prep_control.words[8] = stage_mask;
+                    prep_control.words[9] = row_stride;
+                    prep_control.words[10] = in_rec.words[InPsUd + 2u];
                 }
             } else {
                 atomicAdd(prep_control.words[1], 1u);

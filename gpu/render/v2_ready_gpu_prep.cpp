@@ -1189,11 +1189,14 @@ void GpuPrepFrameBoundaryReport() {
     if (control->mismatch_count != last_mismatch || now >= next) {
         last_mismatch = control->mismatch_count;
         next = now + std::chrono::seconds(30);
-        std::printf("gpu_flat_mismatch = %u (checked %u, seen %u/%u, skipped %u, last row %u "
-                    "word %u: %08x vs %08x), gpu rows %u, host rows %u\n",
+        std::printf("gpu_flat_mismatch = %u (checked %u, seen %u/%u, skipped %u, first row %u "
+                    "word %u: %08x vs %08x, stages=%x stride=%u "
+                    "input_ps2=%08x ps2_only=%u), gpu rows %u, host rows %u\n",
                     control->mismatch_count, control->checked_count, control->reserved[1],
                     control->reserved[0], me->verify_skipped.load(std::memory_order_relaxed),
                     control->last_row_id, control->last_word, control->expected, control->actual,
+                    control->first_stage_mask, control->first_row_stride, control->first_input_ps2,
+                    control->ps2_only_count,
                     me->gpu_draws.load(std::memory_order_relaxed),
                     me->host_draws.load(std::memory_order_relaxed));
     }
@@ -1211,12 +1214,15 @@ void GpuPrepPrintSummary(bool final) {
         me->control->mapped_data.data());
     me->control->Invalidate(0, sizeof(Shader::AbiV2::ReadyGpuPrepControl));
     std::printf("GPU flat prep: gpu_flat_mismatch = %u (checked %u, seen %u/%u, skipped "
-                "(state moved) %u, last row %u word %u: %08x vs %08x), gpu rows %u, host "
+                "(state moved) %u, first row %u word %u: %08x vs %08x, stages=%x stride=%u "
+                    "input_ps2=%08x ps2_only=%u), gpu rows %u, host "
                 "rows %u, prepare fails %u (plan_full=%u, input_ring_full=%u), dispatch fails %u "
                 "(unsafe=%u, row_ring_full=%u)\n",
                 control->mismatch_count, control->checked_count, control->reserved[1],
                 control->reserved[0], me->verify_skipped.load(std::memory_order_relaxed),
                 control->last_row_id, control->last_word, control->expected, control->actual,
+                control->first_stage_mask, control->first_row_stride, control->first_input_ps2,
+                control->ps2_only_count,
                 me->gpu_draws.load(std::memory_order_relaxed),
                 me->host_draws.load(std::memory_order_relaxed),
                 me->prepare_failures.load(std::memory_order_relaxed),
