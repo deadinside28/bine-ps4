@@ -65,8 +65,6 @@ public:
     void BeginClear(VideoCore::Image& image, const VideoCore::SubresourceRange& range);
     void EndClear(VideoCore::Image& image, const VideoCore::SubresourceRange& range,
                   const vk::ClearColorValue& color);
-    /// Drops dirty proxy tracking before a full-frame native overwrite (HDR upscale output).
-    void DiscardDirtyForOverwrite(VideoCore::Image& image, u32 level = 0, u32 levels = 1);
     /// `caller`: for BB_SCENE_DEBUG, where the native image is accessed.
     void NativeAccess(VideoCore::Image&, vk::AccessFlags2,
                       std::source_location caller = std::source_location::current());

@@ -1235,7 +1235,12 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         span_uses_proxies =
             in_proxy_scene && (!D1GbufferProxiesEnabled() || (span_uses_ready_images && !is_gbuffer));
     }
-    if (FastFrameCaptureActive() || !span.secondary_cmdbuf || published == nullptr ||
+    // Translucent scene layers sample targets updated earlier in this frame.
+    // Bind their views in submission order, after the pending opaque batch.
+    const bool translucent_scene = scene_started && !is_gbuffer && !FastUpscalerInUiPhase() &&
+                                   span_uses_ready_images && regs.blend_control[0].enable &&
+                                   !regs.depth_control.depth_write_enable;
+    if (translucent_scene || FastFrameCaptureActive() || !span.secondary_cmdbuf || published == nullptr ||
         published->pipeline == nullptr || (guard_scene_proxies && span_uses_proxies) ||
         (regs.color_buffers[0] && FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) ||
         !FilterDrawPasses()) {

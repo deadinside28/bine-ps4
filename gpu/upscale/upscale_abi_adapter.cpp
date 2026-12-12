@@ -1823,14 +1823,6 @@ void SceneTargets::EndClear(VideoCore::Image& image, const VideoCore::Subresourc
     }
 }
 
-void SceneTargets::DiscardDirtyForOverwrite(VideoCore::Image& image, u32 level, u32 levels) {
-    if (!backend_ || !image.scene_proxy) return;
-    Api()->scene_targets_begin_clear(backend_, image.image_uid, level, levels);
-    for (u32 lv = level; lv < level + levels; ++lv) {
-        Api()->scene_targets_note_native_write(backend_, image.image_uid, lv);
-    }
-}
-
 void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access,
                                 std::source_location caller) {
     if (copying || !backend_ || !image.scene_proxy || !Tracks(image.image_uid)) return;
@@ -1949,10 +1941,16 @@ void SceneTargets::ResolveAll() {
             for (u32 level = 0; level < img->info.resources.levels && !dirty; ++level) {
                 dirty = Api()->scene_targets_is_dirty(backend_, uid, level) != 0;
             }
-            if (!dirty) continue;
-            NativeAccess(*img, vk::AccessFlagBits2::eMemoryRead);
-            // A resolve writes the native backing in a transfer/attachment layout.
-            V2Ready::NoteImageModified(it->second);
+            // Ready can write native views without a per-image Runtime::Transit.
+            // End proxy ownership at this handoff, even for already resolved levels.
+            // Otherwise a later attachment can LOAD a previous frame's proxy.
+            if (dirty) {
+                NativeAccess(*img, vk::AccessFlagBits2::eMemoryRead);
+                V2Ready::NoteImageModified(it->second);
+            }
+            for (u32 level = 0; level < img->info.resources.levels; ++level) {
+                Api()->scene_targets_note_native_write(backend_, uid, level);
+            }
         }
     }
 }
@@ -2726,6 +2724,9 @@ void TemporalUpscaler::Run() {
     vk::Image in_c = color.GetImage(), in_d = depth.GetImage();
     vk::ImageView in_cv = color_view, in_dv{};
     if (reduced) {
+        // The HDR merge preserves guest alpha. Resolve before Read restores the proxy
+        // to the compute layout, then let the native write invalidate the proxy.
+        scene_targets.NativeAccess(color, vk::AccessFlagBits2::eMemoryRead);
         VideoCore::ImageViewInfo ci;
         ci.format = color.info.pixel_format;
         const auto c = scene_targets.Read(scene_color, ci);
@@ -2736,7 +2737,6 @@ void TemporalUpscaler::Run() {
         in_d = d.image;
         in_cv = c.view;
         in_dv = d.view;
-        scene_targets.DiscardDirtyForOverwrite(color);
         runtime.Transit(&color, vk::ImageLayout::eGeneral,
                         vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
