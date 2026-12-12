@@ -44,7 +44,7 @@ enum class ReadyRegStatus : u32 {
 
 [[nodiscard]] bool ReadyMipBiasWanted() {
     static const bool on = [] {
-        return BinePs4::Ready()->ready_wanted() != 0 && bb_env_on("BB_V2_READY_MIP_BIAS");
+        return BinePs4::Ready()->ready_wanted() != 0 && !bb_env_off("BB_V2_READY_MIP_BIAS");
     }();
     return on;
 }

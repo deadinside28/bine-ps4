@@ -768,21 +768,26 @@ bool ComputeStageResourceWitness(const ProgramWitness& witness, std::span<const 
                 use_expected_spec ? resource.bindless_kind : lookup.value.bindless_kind;
             hash = WitnessMix(hash, u64(spec) | (u64(kind) << 32));
         } else if (resource.kind == u8(ShaderV2::DescriptorKind::Sampler)) {
+            // Strip bit 8 (apply_scene_mip_bias) from the per-program draw witness: one
+            // ProgramWitness is shared by both the native (bias=0) and upscaled (bias=1)
+            // pipelines of a program, and SaltWitnessForSceneMipBias distinguishes them.
+            constexpr u32 kSamplerMipBiasBit = 1u << 8;
             const std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
             ResCache::SamplerKey cache_key{raw4, 0, resource.sampler_edits, resource.usage,
-                                           resource.apply_scene_mip_bias};
+                                           false};
             if (res_cache != nullptr) {
                 u32 cached_spec = 0;
                 if (res_cache->LookupSamplerSpec(cache_key, res_epoch, cached_spec)) {
-                    const u32 spec = use_expected_spec ? resource.expected_spec_key : cached_spec;
+                    const u32 spec =
+                        (use_expected_spec ? resource.expected_spec_key : cached_spec) &
+                        ~kSamplerMipBiasBit;
                     hash = WitnessMix(hash, u64(spec) | (u64(resource.sampler_edits) << 32));
                     continue;
                 }
             }
             const BbResources::ReadyValues::SamplerLookup lookup =
                 BbResources::ReadyValues::LookupSampler(raw4, resource.usage,
-                                                        resource.sampler_edits,
-                                                        resource.apply_scene_mip_bias);
+                                                        resource.sampler_edits, false);
             if (!lookup.value.matched) {
                 return false;
             }
@@ -793,7 +798,9 @@ bool ComputeStageResourceWitness(const ProgramWitness& witness, std::span<const 
                 cache_key.spec_key = lookup.value.spec_key;
                 res_cache->StoreSampler(cache_key, res_epoch, lookup.value.memo.required_seq);
             }
-            const u32 spec = use_expected_spec ? resource.expected_spec_key : lookup.value.spec_key;
+            const u32 spec =
+                (use_expected_spec ? resource.expected_spec_key : lookup.value.spec_key) &
+                ~kSamplerMipBiasBit;
             hash = WitnessMix(hash, u64(spec) | (u64(resource.sampler_edits) << 32));
         }
     }
@@ -941,11 +948,12 @@ WitnessCheck CheckOneStageResources(const ProgramWitness& witness,
                                       lookup.value.memo.table_slot);
             }
         } else if (resource.kind == u8(ShaderV2::DescriptorKind::Sampler)) {
+            const bool apply_scene_mip_bias = (expected_spec_key & (1u << 8)) != 0u;
             const std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
             ResCache::SamplerKey cache_key{};
             if (res_cache != nullptr) {
                 cache_key = {raw4, expected_spec_key, resource.sampler_edits,
-                             resource.usage, resource.apply_scene_mip_bias};
+                             resource.usage, apply_scene_mip_bias};
                 u64 dummy_seq = 0;
                 if (res_cache->LookupSampler(cache_key, res_epoch, dummy_seq)) {
                     continue;
@@ -954,7 +962,7 @@ WitnessCheck CheckOneStageResources(const ProgramWitness& witness,
             const BbResources::ReadyValues::SamplerLookup lookup =
                 BbResources::ReadyValues::LookupSampler(raw4, resource.usage,
                                                         resource.sampler_edits,
-                                                        resource.apply_scene_mip_bias);
+                                                        apply_scene_mip_bias);
             if (!lookup.value.matched) {
                 return WitnessCheck::Unresolved;
             }
@@ -1229,11 +1237,12 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
             res_key_hash = WitnessMix(res_key_hash, u64(spec_key) |
                                                       (u64(lookup.value.bindless_kind) << 32));
         } else if (resource.kind == u8(ShaderV2::DescriptorKind::Sampler)) {
+            const bool apply_scene_mip_bias = (expected_spec_key & (1u << 8)) != 0u;
             const std::array<u32, 4> raw4{dwords[0], dwords[1], dwords[2], dwords[3]};
             ResCache::SamplerKey cache_key{};
             if (res_cache != nullptr) {
                 cache_key = {raw4, expected_spec_key, resource.sampler_edits,
-                             resource.usage, resource.apply_scene_mip_bias};
+                             resource.usage, apply_scene_mip_bias};
                 u64 cached_seq = 0;
                 u16 cached_slot = Shader::AbiV2::ReadyNoIndex;
                 if (res_cache->LookupSampler(cache_key, res_epoch, cached_seq,
@@ -1256,7 +1265,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
             const BbResources::ReadyValues::SamplerLookup lookup =
                 BbResources::ReadyValues::LookupSampler(raw4, resource.usage,
                                                         resource.sampler_edits,
-                                                        resource.apply_scene_mip_bias);
+                                                        apply_scene_mip_bias);
             if (!lookup.value.matched) {
                 return WitnessCheck::Unresolved;
             }
@@ -1297,7 +1306,7 @@ WitnessCheck RegisterOneStageResources(const ProgramWitness& witness,
                     fill.epoch = epoch;
                     (void)BbResources::ReadyValues::NoteSamplerMemo(
                         raw4, resource.usage, resource.sampler_edits, fill,
-                        resource.apply_scene_mip_bias);
+                        apply_scene_mip_bias);
                 }
                 if (result.status != V2Ready::RegStatus::PublishedEligible &&
                     result.status != V2Ready::RegStatus::Pending) {

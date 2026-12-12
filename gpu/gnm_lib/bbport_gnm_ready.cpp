@@ -1480,7 +1480,7 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
     const auto evaluate_variant = [&](const PublishedVariant& v,
                                       std::span<const u32> ud_span,
                                       u16 ud_lib_mask, u16 valid_ud_mask) {
-        static const bool mip_bias_wanted = bb_env_on("BB_V2_READY_MIP_BIAS");
+        static const bool mip_bias_wanted = !bb_env_off("BB_V2_READY_MIP_BIAS");
         if (v.sw_stage == u32(Shader::SwStage::Fragment) &&
             std::popcount(v.mrt_mask & 0xffu) >= 5 &&
             mip_bias_wanted &&
