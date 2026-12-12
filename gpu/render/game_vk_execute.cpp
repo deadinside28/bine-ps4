@@ -349,6 +349,7 @@ bool TryReprepOmittedSpan(RecordedSpan& span, VideoCore::BufferCache& buffer_cac
     static const bool omitted_reprep = !bb_env_off("BB_GAME_VK_DIRECT_OMITTED_REPREP");
     if (!omitted_reprep || VerifyMode() || !PrepArenaAvailable() || !span.inputs_omitted ||
         !span.ce_draws.empty() || span.ready_reads.empty() || span.slot_chunks.empty() ||
+        span.any_gpu_prep_needed ||
         live_inv != span.host_inv_epoch ||
         V2Ready::ImageRebindGeneration() != span.host_rebind_gen) {
         return false;
@@ -392,7 +393,10 @@ bool TryReprepOmittedSpan(RecordedSpan& span, VideoCore::BufferCache& buffer_cac
             (void)V2Ready::BuildFlatRow(buffer_cache, *read.pipeline, read.vs_ud, read.ps_ud,
                                         dst_row->flat, pull, false, ext);
         }
-        MarkChunkHostPrepped(chunk.first_slot, span.table_epoch, live_inv, span.set2, live_snap);
+        // Rebuilding host rows does not materialize GPU inputs. A later snapshot
+        // change must never dispatch the prep shader over these unwritten slots.
+        MarkChunkHostPrepped(chunk.first_slot, span.table_epoch, live_inv, span.set2, live_snap,
+                              /*inputs_omitted=*/true);
     }
     span.host_resolve_snapshot = live_snap;
     return true;

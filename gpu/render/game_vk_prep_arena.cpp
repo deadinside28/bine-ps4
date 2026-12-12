@@ -1129,6 +1129,7 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         slot.vram_synced_seq.store(0, std::memory_order_relaxed);
         slot.host_inputs_omitted.store(false, std::memory_order_relaxed);
         slot.host_prepped.store(false, std::memory_order_relaxed);
+        slot.host_resolve_snapshot = resolve_snapshot;
         slot.dispatched_table_epoch = table_epoch;
         slot.dispatched_invalidation_epoch = invalidation_epoch;
         slot.dispatched_ready_set = ready_set;

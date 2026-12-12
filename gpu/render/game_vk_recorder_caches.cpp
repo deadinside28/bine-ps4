@@ -1430,7 +1430,8 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         // Queue the prep chunks now that every slot of them is flushed: the GPU thread may
         // dispatch them ahead of the next pass instead of inside the batch flush.
         if (PreDispatchEnabled() && (!HostPrepEnabled() || span.any_gpu_prep_needed) &&
-            span.dynamic_motion.empty() && span.ce_draws.empty()) {
+            span.dynamic_motion.empty() && span.ce_draws.empty() &&
+            !span.any_written_target_image) {
             // The live invalidation epoch, not the span's recording one: a bump between
             // recording and publication stales the rows, and dispatching them now against the
             // current tables makes them ready for the pass that is about to open.

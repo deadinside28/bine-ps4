@@ -256,6 +256,8 @@ struct PrepChunkPool {
                    slot.dispatched_ready_set != ready_set ||
                    slot.host_resolve_snapshot != resolve_snapshot;
         }
+        // Compute rows also embed addresses from the mirror mapping at dispatch.
+        if (slot.host_resolve_snapshot != resolve_snapshot) return true;
         return slot.dispatched_tick.load(std::memory_order_relaxed) == 0 ||
                slot.dispatched_table_epoch != table_epoch ||
                slot.dispatched_invalidation_epoch != invalidation_epoch ||

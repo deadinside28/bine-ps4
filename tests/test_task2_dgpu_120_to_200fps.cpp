@@ -117,6 +117,15 @@ void TestHostPrepVramSyncSeqlock() {
     assert(!PrepChunkPool::TryMatchHostPreppedLockFree(slot, 7, 3, vk::DescriptorSet{}, 0xABCDull,
                                                        true));
 
+    // The table epoch stays fixed while a mirror moves. GPU-prepared rows
+    // need a new dispatch, but rows without inputs must stay on the host.
+    slot.host_inputs_omitted.store(true);
+    assert(!PrepChunkPool::NeedsDispatchLocked(slot, 7, 3, {}, 0xABCEull));
+    slot.host_inputs_omitted.store(false);
+    slot.host_prepped.store(false);
+    assert(!PrepChunkPool::NeedsDispatchLocked(slot, 7, 3, {}, 0xABCDull));
+    assert(PrepChunkPool::NeedsDispatchLocked(slot, 7, 3, {}, 0xABCEull));
+
     // Discard parks the chunk on dispatched_tick=42 until RetireUpTo(42) finishes on GPU.
     pool.Discard(first_slot, 16);
     assert(slot.tick.load() == 42);
