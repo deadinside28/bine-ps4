@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (682)
+## Tuning (683)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -284,6 +284,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_SAFE_PASS_END` | =0/1 (default 0): close secondary render passes and dispatch prep chunks per flushed batch; =1 disables pre-dispatch unless BB_GAME_VK_DIRECT_PREDISPATCH=1 |
 | `BB_GAME_VK_DIRECT_SCALE_KEY` | =0 (default 1): resolve each recorded draw's effective target_scale and scene_size from its render targets and published UI redirect so UI/scene transitions do not bake a stale scale (default: on; =0 restores raw PassEnv) |
 | `BB_GAME_VK_DIRECT_SCALE_PREDICT` | =0/1 (default 1): predict 1:1 target scale and scene_size=0 in EffectivePassScale for off-scene/shadow targets whose extent differs from env.scene_size, eliminating late other (scale_or_scene) span rejections; =0 disables |
+| `BB_GAME_VK_DIRECT_SCALE_SLICED_MV` | =0/1 (default 1): predict configured scene scale for sliced motion-vector passes with inherited attachments |
 | `BB_GAME_VK_DIRECT_SEED_CACHE` | =0 (default 1 with BB_GAME_VK_DIRECT): a sliced DCB draw whose seed inputs did not change reuses the last template-seeded register file, the chosen pipeline variant and its state hashes instead of repeating Path B |
 | `BB_GAME_VK_DIRECT_SHADOW_1PASS` | =0/1 (default 1): fuse ApplyToShadow register updates, known-mask tracking, and open-span/preamble deltas into a single pass that marks dirty UD/state flags only when register values actually change; =0 keeps the multi-pass path |
 | `BB_GAME_VK_DIRECT_SPAN_FAST` | =0/1 (default 1): use a consteval 960-bit pass-range bitset with word-skipping scans in BreaksSpan/BreaksSpanForStream/InPassRange and merged unrolled memcpy spans in CaptureRegSnapshot/ApplyRegSnapshot; =0 keeps the linear range loops |

@@ -2767,6 +2767,15 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                            effective_scene_size);
     }
 
+    // A sliced motion-vector pass can inherit all attachment registers while the
+    // submission thread is still rendering UI. Execution validates the scale.
+    static const bool sliced_mv = !bb_env_off("BB_GAME_VK_DIRECT_SCALE_SLICED_MV");
+    if (sliced_mv && pub->motion_vectors && !stream.clear_state_seen && effective_scene_size == 0 &&
+        env.configured_scene_size != 0 && !stream.RangeKnown(0xA318u, 5u)) {
+        effective_scale = {env.configured_scene_scale[0], env.configured_scene_scale[1]};
+        effective_scene_size = env.configured_scene_size;
+    }
+
     const Pipeline* const pre_draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
     const bool dynamic_clip_planes = HasDynamicClipPlanes(*effective);
     if (dynamic_clip_planes && !stream.clear_state_seen) {

@@ -1257,7 +1257,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     }
     // Translucent scene layers sample targets updated earlier in this frame.
     // Bind their views in submission order, after the pending opaque batch.
-    const bool translucent_scene = scene_started && !is_gbuffer && !FastUpscalerInUiPhase() &&
+    const bool translucent_scene = (span.any_written_target_image || !SelectiveReadyProxyEnabled()) &&
+                                   scene_started && !is_gbuffer && !FastUpscalerInUiPhase() &&
                                    span_uses_ready_images && regs.blend_control[0].enable &&
                                    !regs.depth_control.depth_write_enable;
     if (translucent_scene || FastFrameCaptureActive() || !span.secondary_cmdbuf || published == nullptr ||
@@ -2509,7 +2510,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             // snapshot matches. Everything else (barriers, entries of later draws, modified
             // targets, page-table copies made by bind/vertex) is published by the dynamic-state
             // PreparePass in BeginDraw, which runs before this draw is recorded.
-            const bool need = epoch || (pending && (!gate_defer ||
+            // GateReadyIndex copies indices before BeginDraw. Publish proxy writes first.
+            const bool proxy_write = ReadyProxyViewsEnabled() && scene_targets &&
+                                     scene_targets->Reduced() && pipeline->UsesReadyImages() &&
+                                     V2Ready::HasWrittenTargets();
+            const bool need = proxy_write || epoch || (pending && (!gate_defer ||
                                                      !V2Ready::IsPublishedSeqCovered(ready_req_seq)));
             if (need) {
                 const bool ended = scheduler.IsRendering();
