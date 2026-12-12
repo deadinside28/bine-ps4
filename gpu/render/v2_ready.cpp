@@ -354,6 +354,23 @@ void ReclaimRetiredLocked(State& s) {
 
 constexpr u32 kMaxTrackedImageTags = 1u << 16;
 std::array<std::atomic<u32>, kMaxTrackedImageTags> g_image_last_used_sec{};
+std::array<std::atomic<u64>, kMaxTrackedImageTags / 64u> g_ever_written_target_tags{};
+
+inline void SetEverWrittenTargetTag(u32 image_tag, bool written) noexcept {
+    if (image_tag == 0 || image_tag >= kMaxTrackedImageTags) {
+        return;
+    }
+    const u32 word = image_tag >> 6;
+    const u64 bit = 1ull << (image_tag & 63u);
+    auto& slot = g_ever_written_target_tags[word];
+    if (written) {
+        if ((slot.load(std::memory_order_relaxed) & bit) == 0ull) {
+            slot.fetch_or(bit, std::memory_order_release);
+        }
+    } else if ((slot.load(std::memory_order_relaxed) & bit) != 0ull) {
+        slot.fetch_and(~bit, std::memory_order_release);
+    }
+}
 
 void EnsureEpochLocked(State& s) {
     const u32 bindless_ep = s.scheduler != nullptr ? u32(BindlessEpochForReady()) : 0u;
@@ -593,6 +610,9 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
     if (s.context_unavailable) {
         return false;
     }
+    if (written_target && image_id) {
+        SetEverWrittenTargetTag(image_id.index + 1u, true);
+    }
     const u32 new_flags = ReadyEntryValid | (written_target ? ReadyEntryWrittenTarget : 0u);
     const u32 cur_epoch = s.current_epoch.load(std::memory_order_relaxed);
     for (;;) {
@@ -631,6 +651,7 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
                     // A host-prepared D1 row embeds the slot, so a change must invalidate it
                     // even if both descriptors name the same VkImageView.
                     const bool suppress_legacy_relayout =
+                        !GameVkDirect::HostPrepEnabled() &&
                         !GameVkDirect::ReadyStableSampledLayoutEnabled() &&
                         no_layout_rebind_bump && old_bindless != 0u && bindless_index != 0u &&
                         view_handle != 0ull && old_view == view_handle &&
@@ -698,6 +719,8 @@ bool InsertSamplerLocked(State& s, const std::array<u32, 4>& ssharp, u32 spec_ke
                 }
                 e.bindless_index = bindless_index;
                 NoteBucketDirty(s.dirty_sampler_buckets, bucket);
+                BbResources::ReadyValues::NoteMemoEpoch();
+                s.image_rebind_gen.fetch_add(1u, std::memory_order_release);
                 s.dirty_any = true;
                 UpdatePendingFlushFlagLocked(s);
                 return true;
@@ -2386,6 +2409,7 @@ void NoteImageDeleted(VideoCore::ImageId image_id, bool idle_gc) {
         const u32 tag = image_id.index + 1u;
         if (tag < kMaxTrackedImageTags) {
             g_image_last_used_sec[tag].store(0, std::memory_order_relaxed);
+            SetEverWrittenTargetTag(tag, false);
         }
     }
     if (!Available() || !image_id) {
@@ -2438,6 +2462,8 @@ void NoteImageDeleted(VideoCore::ImageId image_id, bool idle_gc) {
     if (!(idle_gc && SurgicalReleaseEnabled())) {
         s.warmup_epoch.fetch_add(1, std::memory_order_release);
         NoteTableInvalidated(s);
+    } else {
+        s.image_rebind_gen.fetch_add(1u, std::memory_order_release);
     }
     UpdatePendingFlushFlagLocked(s);
 }
@@ -2464,7 +2490,18 @@ bool IsProgramUnready(u64 program_hash) {
     return state->unready_programs.contains(program_hash);
 }
 
+bool IsImageTagEverWrittenTarget(u32 image_tag) noexcept {
+    if (image_tag == 0 || image_tag >= kMaxTrackedImageTags) {
+        return false;
+    }
+    const u64 word = g_ever_written_target_tags[image_tag >> 6].load(std::memory_order_acquire);
+    return (word & (1ull << (image_tag & 63u))) != 0ull;
+}
+
 void NoteWrittenTarget(VideoCore::ImageId image_id, u64 image_uid) noexcept {
+    if (image_id) {
+        SetEverWrittenTargetTag(image_id.index + 1u, true);
+    }
     if (!Available() || !image_id) {
         return;
     }
@@ -3266,6 +3303,9 @@ void PrintSummary(bool final) {
 
 void InitializeForUnitTest() noexcept {
     Shutdown();
+    for (auto& w : g_ever_written_target_tags) {
+        w.store(0, std::memory_order_relaxed);
+    }
     auto created = std::make_unique<State>();
     created->current_epoch.store(1, std::memory_order_relaxed);
     created->published_epoch.store(1, std::memory_order_relaxed);

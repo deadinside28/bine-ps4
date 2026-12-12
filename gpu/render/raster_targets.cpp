@@ -508,7 +508,7 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
         GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported();
     const u64 reg_gen = texture_cache.RegistryGeneration();
     const bool upscaler_on = FastUpscalerEnabled();
-    const bool raster_scale = FastUpscalerRasterScaling();
+    const bool raster_scale = upscaler != nullptr && upscaler->RasterScaling();
     const u64 up_state = upscaler->RedirectState();
     const u64 taa_state = inf_taa_fsr->RedirectState();
     const u8 cam_mode = static_cast<u8>(V2Camera::GetMode());
@@ -584,7 +584,7 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
             continue;
         }
         const VideoCore::Image* img = texture_cache.TryGetImage(id, match->cb_uids[bine_cb]);
-        if (img == nullptr || img->backing != match->cb_backings[bine_cb] ||
+        if (img == nullptr || img->backing != match->cb_backings[bine_cb] || img->scene_proxy ||
             img->HasReplacement() || img->BindingState().is_bound ||
             img->BindingState().needs_rebind ||
             (u32(img->Content().flags) & u32(VideoCore::ImageFlagBits::Dirty)) != 0) {
@@ -607,7 +607,7 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
     if (match->db_id) {
         const VideoCore::Image* db_img =
             texture_cache.TryGetImage(match->db_id, match->db_uid);
-        if (db_img == nullptr || db_img->backing != match->db_backing ||
+        if (db_img == nullptr || db_img->backing != match->db_backing || db_img->scene_proxy ||
             db_img->HasReplacement() || db_img->BindingState().is_bound ||
             db_img->BindingState().needs_rebind ||
             (u32(db_img->Content().flags) & u32(VideoCore::ImageFlagBits::Dirty)) != 0) {
@@ -1004,6 +1004,7 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* bine_pipel
             }
             VideoCore::Image* img = texture_cache.TryGetImage(id, hit->cb_uids[cb]);
             hit_usable = img != nullptr && img->backing == hit->cb_backings[cb] &&
+                         !img->scene_proxy &&
                          !img->HasReplacement() && !img->BindingState().is_bound &&
                          !img->BindingState().needs_rebind &&
                          (u32(img->Content().flags) & u32(VideoCore::ImageFlagBits::Dirty)) == 0 &&
@@ -1013,6 +1014,7 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* bine_pipel
         if (hit_usable && hit->db_id) {
             VideoCore::Image* db_img = texture_cache.TryGetImage(hit->db_id, hit->db_uid);
             hit_usable = db_img != nullptr && db_img->backing == hit->db_backing &&
+                         !db_img->scene_proxy &&
                          !db_img->HasReplacement() && !db_img->BindingState().is_bound &&
                          !db_img->BindingState().needs_rebind &&
                          (u32(db_img->Content().flags) & u32(VideoCore::ImageFlagBits::Dirty)) == 0 &&

@@ -446,7 +446,8 @@ void FlushMultiVerifyRows(u32 first_slot, u32 count) noexcept {
 }
 
 void MarkChunkHostPrepped(u32 first_slot, u64 table_epoch, u64 invalidation_epoch,
-                          vk::DescriptorSet ready_set, u64 resolve_snapshot) noexcept {
+                          vk::DescriptorSet ready_set, u64 resolve_snapshot,
+                          bool inputs_omitted) noexcept {
     if (!PrepArenaAvailable() || !HostPrepEnabled() || first_slot >= kPrepCapacity) {
         return;
     }
@@ -473,6 +474,7 @@ void MarkChunkHostPrepped(u32 first_slot, u64 table_epoch, u64 invalidation_epoc
         slot.dispatched_ready_set = ready_set;
         slot.host_resolve_snapshot = resolve_snapshot;
         slot.vram_synced_seq.store(0, std::memory_order_relaxed);
+        slot.host_inputs_omitted.store(inputs_omitted, std::memory_order_relaxed);
         slot.host_prepped.store(true, std::memory_order_relaxed);
         slot.host_prep_seq.store(s + 2, std::memory_order_release);
         if (me->dgpu_vram_rows) {
@@ -597,6 +599,7 @@ void WriteInputCeOverride(u32 slot, u64 ce_override_bda) noexcept {
     const u32 c = slot / kPrepChunkSlots;
     std::scoped_lock lk{me->pool.LockFor(c)};
     me->pool.chunks[c].vram_synced_seq.store(0, std::memory_order_relaxed);
+    me->pool.chunks[c].host_inputs_omitted.store(false, std::memory_order_relaxed);
     me->pool.chunks[c].host_prepped.store(false, std::memory_order_release);
     me->pool.chunks[c].dispatched_tick.store(0, std::memory_order_relaxed);
 }
@@ -1102,12 +1105,29 @@ PreDispatchResult PreDispatchReadyChunks(Scheduler& scheduler, vk::DescriptorSet
         // chunk on the dispatch tick instead of letting the ring rewrite the inputs under it, and
         // a re-dispatch with a different epoch can no longer be skipped as "already dispatched".
         // The hint never shrinks: an earlier tick of a later wave keeps the older, later tick.
+        const bool was_host_prepped = slot.host_prepped.load(std::memory_order_relaxed);
+        const bool snapshot_moved = was_host_prepped && slot.host_resolve_snapshot != resolve_snapshot;
+        if (snapshot_moved) {
+            for (std::size_t k = i; k < j; ++k) {
+                const Target& target = targets[k];
+                if (!target.is_required && target.expect_gen != current_gen) {
+                    continue;
+                }
+                for (u32 off = 0; off < target.count; ++off) {
+                    if (auto* inp = InputPtr(target.first_slot + off); inp != nullptr) {
+                        inp->flags &= ~Shader::AbiV2::ReadyGpuPrepInputVerify;
+                    }
+                }
+                FlushInputs(target.first_slot, target.count);
+            }
+        }
         const u64 mark_tick = tick != 0 ? tick : 1;
         const u64 existing = slot.dispatched_tick.load(std::memory_order_relaxed);
         const u32 s = slot.host_prep_seq.load(std::memory_order_relaxed);
         slot.host_prep_seq.store(s + 1, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acq_rel);
         slot.vram_synced_seq.store(0, std::memory_order_relaxed);
+        slot.host_inputs_omitted.store(false, std::memory_order_relaxed);
         slot.host_prepped.store(false, std::memory_order_relaxed);
         slot.dispatched_table_epoch = table_epoch;
         slot.dispatched_invalidation_epoch = invalidation_epoch;

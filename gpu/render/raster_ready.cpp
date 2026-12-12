@@ -1237,14 +1237,13 @@ u32 Rasterizer::PublishReadyResources(bool republish_active_targets) {
                        inf_taa_fsr->RedirectSampled(image_id, *resolved_view_info, v, l);
             },
             [&](vk::ImageView& v, vk::ImageLayout& l) {
-                return upscaler && upscaler->Enabled() &&
+                static const bool display_redirect_no_rebind =
+                    !bb_env_off("BB_DISPLAY_REDIRECT_NO_REBIND_BUMP");
+                return !display_redirect_no_rebind && upscaler && upscaler->Enabled() &&
                        upscaler->RedirectSampled(image_id, *resolved_view_info, v, l);
             });
 
-        static const bool display_redirect_no_rebind =
-            !bb_env_off("BB_DISPLAY_REDIRECT_NO_REBIND_BUMP");
-        const bool suppress_rebind_gen =
-            display_redirect_no_rebind && upscaler != nullptr && upscaler->IsUiColor(image_id);
+        const bool suppress_rebind_gen = false;
         const bool external_view = choice.overridden;
         const VideoCore::ImageViewId bound_view_id =
             (!view_memo.view_id && V2Ready::PartialTexFixEnabled()) ? view.self_id

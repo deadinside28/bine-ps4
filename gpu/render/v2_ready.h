@@ -259,6 +259,8 @@ void MarkProgramUnready(u64 program_hash);
 
 /// Records a render-target or depth-target image written by the current draw/pass.
 void NoteWrittenTarget(VideoCore::ImageId image_id, u64 image_uid = 0) noexcept;
+/// True when `image_tag` (`image_id.index + 1`) has been bound as a written render/depth target.
+[[nodiscard]] bool IsImageTagEverWrittenTarget(u32 image_tag) noexcept;
 
 /// Records CPU/GPU modifications to an image in TextureCache.
 void NoteImageModified(VideoCore::ImageId image_id) noexcept;

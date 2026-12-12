@@ -709,7 +709,8 @@ u64 ResolveSnapshot(VideoCore::BufferCache& buffer_cache) noexcept {
     h ^= key.source * 0xBF58476D1CE4E5B9ull;
     h ^= key.inv * 0x94D049BB133111EBull;
     if (PartialTexFixEnabled() || BarrierFixEnabled() ||
-        GameVkDirect::ReadyStableSampledLayoutEnabled()) {
+        GameVkDirect::ReadyStableSampledLayoutEnabled() ||
+        !bb_env_off("BB_GAME_VK_DIRECT_HOST_PREP")) {
         h ^= ImageRebindGeneration() * 0xD6E8FEB86659FD93ull;
     }
     return h ^ (h >> 31);

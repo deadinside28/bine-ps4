@@ -993,6 +993,7 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
         const bool ready_clean =
             !V2Ready::Available() ||
             (!V2Ready::HasPendingWork() && !V2Ready::NeedsEpochSync() &&
+             !V2Ready::HasWrittenTargets() &&
              V2Ready::IsPublishedSeqCovered(batch.max_ready_req_seq));
         static const bool per_slot_vram_sync = !bb_env_off("BB_DGPU_DIRECT_ROW_VRAM_SYNC_FIX");
         const bool pending_db_host =
@@ -1000,9 +1001,8 @@ void Rasterizer::FlushPendingGameVkSpans(bool retire_at_submission) {
              (V2DirectBindless::HasPendingHostRowWrites() ||
               (per_slot_vram_sync && GameVkDirect::DgpuHostPrepVramRowsActive() &&
                V2DirectBindless::HasAnyDirectVramDirty(all_chunks)))) ||
-            (GameVkDirect::DgpuHostPrepVramRowsActive() &&
-             !GameVkDirect::AreChunksPreDispatched(all_chunks, batch.table_epoch, live_inv_epoch,
-                                                   batch.set2));
+            !GameVkDirect::AreChunksPreDispatched(all_chunks, batch.table_epoch, live_inv_epoch,
+                                                  batch.set2);
         if (!batch_is_primary && batch.in_open_pass && !pending_db_host &&
             batch.invalidation_epoch == live_inv_epoch && ready_clean &&
             jitter_open_matches && scheduler.CanAppendPreRecordedSecondaries(batch.state)) {
@@ -1378,6 +1378,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
             span.set1 == pending_game_vk.set1 && span.set2 == pending_game_vk.set2 &&
             (!span.inputs_omitted ||
              (span.host_inv_epoch == live_inv_epoch &&
+              !V2Ready::HasPendingWork() && !V2Ready::NeedsEpochSync() &&
+              !V2Ready::HasWrittenTargets() &&
               span.host_resolve_snapshot == V2Ready::ResolveSnapshot(buffer_cache))) &&
             (!pending_game_vk.in_open_pass ||
              (span.dynamic_motion.empty() && span.ce_draws.empty() && [&]() noexcept {
@@ -1650,8 +1652,9 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
         if (GameVkDirect::UpscalerEnabled()) {
             CaptureSceneCameraConstants(*pipeline);
         }
-        if ((__atomic_load_n(&frame_fast_flags_, __ATOMIC_RELAXED) & kRasterFastInfTaaActive) != 0u &&
-            inf_taa_fsr != nullptr && !inf_taa_fsr->Active()) {
+        if (((__atomic_load_n(&frame_fast_flags_, __ATOMIC_RELAXED) & kRasterFastInfTaaActive) != 0u &&
+             inf_taa_fsr != nullptr && !inf_taa_fsr->Active()) ||
+            (FastUpscalerRasterScaling() != (upscaler != nullptr && upscaler->RasterScaling()))) {
             RefreshFrameFastFlags();
         }
     }
@@ -1984,7 +1987,8 @@ bool Rasterizer::ExecuteGameVkSpan(GameVkDirect::RecordedSpan& span) {
     // continues uninterrupted attachments; a suspended KeepOpen pass (IsResumingWith) was closed
     // by an intervening Compute/Clear/Copy command that may have written textures sampled next.
     const bool skip_written_targets_prep =
-        V2Ready::BarrierFixEnabled() ? was_open_same_pass : was_rendering_same_pass;
+        !span.inputs_omitted &&
+        (V2Ready::BarrierFixEnabled() ? was_open_same_pass : was_rendering_same_pass);
     if (V2Ready::HasPendingWork() || V2Ready::NeedsEpochSync() ||
         !V2Ready::IsPublishedSeqCovered(span.ready_req_seq) ||
         (!skip_written_targets_prep && V2Ready::HasWrittenTargets())) {
@@ -2148,6 +2152,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     }
                 }
                 if (display_pass) {
+                    if (self->upscaler) {
+                        self->upscaler->OnDisplayPassEnd();
+                    }
                     self->OnFrameStart(/*after_display_pass=*/true);
                 }
             }
@@ -2676,9 +2683,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 light_targets_resolved = !W().fast_pass_hit;
             }
             begun_state = BeginRendering(pipeline, ctx);
-            if ((__atomic_load_n(&frame_fast_flags_, __ATOMIC_RELAXED) &
-                 kRasterFastInfTaaActive) != 0u &&
-                inf_taa_fsr != nullptr && !inf_taa_fsr->Active()) {
+            if (((__atomic_load_n(&frame_fast_flags_, __ATOMIC_RELAXED) &
+                  kRasterFastInfTaaActive) != 0u &&
+                 inf_taa_fsr != nullptr && !inf_taa_fsr->Active()) ||
+                (FastUpscalerRasterScaling() != (upscaler != nullptr && upscaler->RasterScaling()))) {
                 RefreshFrameFastFlags();
             }
             // BB_VK_GAME_SECONDARIES: the pass beginning refused the capture (its targets belong
@@ -3189,7 +3197,11 @@ void Rasterizer::OnFrameStart(bool after_display_pass) {
     std::array<float, 2> frame_pixel_jitter{};
     std::array<float, 2> frame_ndc_jitter{};
     std::array<float, 2> scene_scale{1.0f, 1.0f};
-    if (FastUpscalerRasterScaling() && scene_targets != nullptr) {
+    const bool live_raster_scaling = upscaler != nullptr && upscaler->RasterScaling();
+    if (FastUpscalerRasterScaling() != live_raster_scaling) {
+        RefreshFrameFastFlags();
+    }
+    if (live_raster_scaling && scene_targets != nullptr) {
         const auto sz = scene_targets->Size();
         const auto nat = scene_targets->Native();
         if (nat.width != 0 && nat.height != 0) {
@@ -3228,7 +3240,7 @@ void Rasterizer::OnFrameStart(bool after_display_pass) {
     suppress_ui_phase_for_frame_start_ = !after_display_pass;
 
     PublishGameVkDrawEnv(ctx);
-    if (FastUpscalerRasterScaling() && scene_targets != nullptr && scene_targets->Reduced()) {
+    if (live_raster_scaling && scene_targets != nullptr && scene_targets->Reduced()) {
         const auto sh_sz = scene_targets->ShaderSceneSize();
         const auto nat = scene_targets->Native();
         if (sh_sz.width != 0 && sh_sz.height != 0 && nat.width != 0 && nat.height != 0) {

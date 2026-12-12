@@ -1046,11 +1046,9 @@ bool BatchAcrossReadyWork() noexcept {
 }
 
 bool PreDispatchEnabled() noexcept {
-    // Pre-dispatch also keeps the secondary render pass open past the flushed batch.
-    // Use closed batch boundaries by default for Ready image publication and prep.
     static const bool enabled =
         bb_env_on("BB_GAME_VK_DIRECT_PREDISPATCH") ||
-        (bb_env_off("BB_GAME_VK_DIRECT_SAFE_PASS_END") &&
+        (!bb_env_on("BB_GAME_VK_DIRECT_SAFE_PASS_END") &&
          !bb_env_off("BB_GAME_VK_DIRECT_PREDISPATCH"));
     return enabled;
 }

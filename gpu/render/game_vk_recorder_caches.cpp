@@ -1358,7 +1358,8 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                         }
                         MarkChunkHostPrepped(build.slots.first, build.slots.host_table_epoch,
                                              build.slots.host_inv_epoch, build.slots.host_ready_set,
-                                             build.slots.host_resolve_snapshot);
+                                             build.slots.host_resolve_snapshot,
+                                             build.chunk_inputs_omitted);
                     } else {
                         if (V2DirectBindless::FastEnabled()) {
                             FlushRows(build.slots.first, build.slots.used);

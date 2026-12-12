@@ -875,10 +875,12 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
     // table is a separate field of the material key (it is a 48-bit address, not a flag).
     const bool bind_force_aniso = ForceAnisoWanted();
     const VAddr bind_border_base = Regs().ta_bc_base.Address<VAddr>();
+    const bool sample_proxies_active =
+        scene_targets->Reduced() && (!upscaler->Enabled() || upscaler->RasterScaling());
     const u64 bind_state_sig =
         u64(std::bit_cast<u32>(ctx.sampler_lod_bias)) | (u64(bind_force_aniso) << 32) |
         (u64(UpscalerHints::SmartMipBias()) << 33) | (u64(upscaler->Enabled()) << 34) |
-        (u64(inf_taa_fsr->Enabled()) << 35) | (u64(scene_targets->Reduced()) << 36) |
+        (u64(inf_taa_fsr->Enabled()) << 35) | (u64(sample_proxies_active) << 36) |
         (u64(stage_has_bindless) << 37) | (u64(!BbToggle::Disabled(BbToggle::SampleSceneProxies))
                                           << 39) |
         (u64(stage_index & 7u) << 41);
@@ -1563,7 +1565,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
                 if (!descriptor.needs_native && !storage && !image.BindingState().force_general &&
                     !image.BindingState().is_target &&
                     !BbToggle::Disabled(BbToggle::SampleSceneProxies) &&
-                    scene_targets->Reduced()) {
+                    sample_proxies_active) {
                     if (const auto proxy =
                             scene_targets->SampleProxy(image, *resolved_view_info)) {
                         image.Content().usage.texture = 1u;

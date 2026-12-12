@@ -1823,6 +1823,14 @@ void SceneTargets::EndClear(VideoCore::Image& image, const VideoCore::Subresourc
     }
 }
 
+void SceneTargets::DiscardDirtyForOverwrite(VideoCore::Image& image, u32 level, u32 levels) {
+    if (!backend_ || !image.scene_proxy) return;
+    Api()->scene_targets_begin_clear(backend_, image.image_uid, level, levels);
+    for (u32 lv = level; lv < level + levels; ++lv) {
+        Api()->scene_targets_note_native_write(backend_, image.image_uid, lv);
+    }
+}
+
 void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access,
                                 std::source_location caller) {
     if (copying || !backend_ || !image.scene_proxy || !Tracks(image.image_uid)) return;
@@ -2555,6 +2563,7 @@ bool TemporalUpscaler::OnFrameStart() {
     display_redirect = ui_phase;
     ui_phase = false;
     done_this_frame = false;
+    hdr_upscaled_this_frame = false;
     smaa_done = false;
     ldr_target = {};
     scene_color = {};
@@ -2576,6 +2585,23 @@ bool TemporalUpscaler::OnFrameStart() {
     jitter_index = jitter_index % phases + 1;
     jitter = {halton(jitter_index, 2) - 0.5f, halton(jitter_index, 3) - 0.5f};
     return changed;
+}
+
+void TemporalUpscaler::OnDisplayPassEnd() noexcept {
+    if (display_redirect) {
+        display_redirect = false;
+        SyncFastState();
+    }
+}
+
+bool TemporalUpscaler::CanRunHdrBeforePost() const noexcept {
+    const int up = BbSettings::Get().upscaler.load(std::memory_order_relaxed);
+    if (BbSettings::IsSpatial(up)) return false;
+    if (!Scaled()) return true;
+    if (!ProxiesOn() || !scene_targets.Reduced() || !scene_color) return false;
+    const auto& color = texture_cache.GetImage(scene_color);
+    return color.info.size.width >= target_width && color.info.size.width < target_width + 8 &&
+           color.info.size.height >= target_height && color.info.size.height < target_height + 8;
 }
 
 vk::ImageView TemporalUpscaler::CachedView(const VideoCore::Image& image, vk::Format format,
@@ -2613,9 +2639,11 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
                         vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
         runtime.FlushBarriers();
     }
+    const bool hdr_path = CanRunHdrBeforePost();
     Api()->upscaler_record_opaque_snapshot(
-        backend_, w, h, Scaled() ? target_width : ow, Scaled() ? target_height : oh,
-        !Scaled() ? 1 : 0, reinterpret_cast<BineGpuVkImage>(static_cast<VkImage>(source)),
+        backend_, w, h, hdr_path ? ow : (Scaled() ? target_width : ow),
+        hdr_path ? oh : (Scaled() ? target_height : oh), hdr_path ? 1 : 0,
+        reinterpret_cast<BineGpuVkImage>(static_cast<VkImage>(source)),
         static_cast<int32_t>(source_layout));
     SyncStatusFromBackend();
 }
@@ -2653,14 +2681,26 @@ void TemporalUpscaler::OnSceneComposite() {
 }
 
 void TemporalUpscaler::OnDispatch(u64 cs_hash) {
-    if (cs_hash != trigger_hash || done_this_frame || failed || Scaled()) return;
+    if (cs_hash != trigger_hash || done_this_frame || failed || !CanRunHdrBeforePost()) return;
+    const bool was_raster_scaling = RasterScaling();
     done_this_frame = true;
     SyncFastState();
     if (!scene_color || !camera_motion.Ready() || !ComputeActiveNow()) {
+        if (Scaled()) {
+            done_this_frame = false;
+            SyncFastState();
+        } else if (was_raster_scaling) {
+            GameVkDirect::InvalidateScenePassEnv();
+        }
         NoteReset(!scene_color ? 2 : !camera_motion.Ready() ? 3 : 4);
         return;
     }
     Run();
+    if (Scaled() && !hdr_upscaled_this_frame) {
+        done_this_frame = false;
+    } else if (was_raster_scaling) {
+        GameVkDirect::InvalidateScenePassEnv();
+    }
     SyncFastState();
 }
 
@@ -2676,32 +2716,40 @@ void TemporalUpscaler::Run() {
         depth.info.size.height != oh) {
         return;
     }
-    if (!reduced && !(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
+    if (!(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
         runtime.EnsureBackingUsage(&color, vk::ImageUsageFlagBits::eStorage);
         if (!(color.usage_flags & vk::ImageUsageFlagBits::eStorage)) return;
     }
-    const auto depth_view = CachedView(depth, depth.info.pixel_format, vk::ImageAspectFlagBits::eDepth);
+    scheduler.EndRendering();
     const auto color_view =
         CachedView(color, vk::Format::eR16G16B16A16Sfloat, vk::ImageAspectFlagBits::eColor);
-    scheduler.EndRendering();
-    runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderRead);
-    runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
-    runtime.FlushBarriers();
-
     vk::Image in_c = color.GetImage(), in_d = depth.GetImage();
-    vk::ImageView in_cv = color_view, in_dv = depth_view;
+    vk::ImageView in_cv = color_view, in_dv{};
     if (reduced) {
         VideoCore::ImageViewInfo ci;
         ci.format = color.info.pixel_format;
         const auto c = scene_targets.Read(scene_color, ci);
         ci.format = depth.info.pixel_format;
         const auto d = scene_targets.Read(camera_motion.Depth(), ci);
+        if (!c.image || !c.view || !d.image || !d.view) return;
         in_c = c.image;
         in_d = d.image;
         in_cv = c.view;
         in_dv = d.view;
+        scene_targets.DiscardDirtyForOverwrite(color);
+        runtime.Transit(&color, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
+        runtime.FlushBarriers();
+    } else {
+        in_dv = CachedView(depth, depth.info.pixel_format, vk::ImageAspectFlagBits::eDepth);
+        runtime.Transit(&depth, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.Transit(&color, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
+        runtime.FlushBarriers();
     }
     camera_motion.CommitForUpscaler();
     BineUpscalerHdrRunDesc hd{};
@@ -2735,6 +2783,8 @@ void TemporalUpscaler::Run() {
     if (Api()->upscaler_run_hdr(backend_, &hd, &cur_cam, &prev_cam, jitter.data(), prev_j.data(),
                                 camera_motion.CameraCut() ? 1 : 0)) {
         dispatched_last_frame = true;
+        hdr_upscaled_this_frame = true;
+        V2Ready::NoteImageModified(scene_color);
     }
     SyncStatusFromBackend();
 }
@@ -2921,8 +2971,8 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
             dimg.info.size.height);
     }
 
-    const bool proxy_scene = ProxiesOn() && camera_motion.Depth() && scene_targets.Reduced() &&
-                             scene_targets.EligibleScene(color);
+    const bool proxy_scene = !hdr_upscaled_this_frame && ProxiesOn() && camera_motion.Depth() &&
+                             scene_targets.Reduced() && scene_targets.EligibleScene(color);
     const vk::Image smoothed =
         (color_id == ldr_target && SmaaWanted()) ? RunSmaa(color_id, proxy_scene) : vk::Image{};
     if (smoothed) {
@@ -3033,7 +3083,7 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color, VideoCore::
         RenderTarget(image.info.size.width, image.info.size.height) &&
         !FrameCapture::IsDisplayBuffer(image.info.guest_address);
     switch (UiComposition::Choose(Scaled(), ui_draw, camera_motion.Ready() && ldr_target == color,
-                                  Active() && !failed)) {
+                                  Active() && !failed && !hdr_upscaled_this_frame)) {
     case UiComposition::Background::None:
         return;
     case UiComposition::Background::Temporal:
@@ -3126,7 +3176,7 @@ void TemporalUpscaler::OnDisplayPassStart(VAddr address) {
     }
     static const bool finish_without_ui = !bb_env_off("BB_SCENE_WITHOUT_UI");
     if (finish_without_ui && Scaled() && !ui_phase && ldr_target && camera_motion.Ready()) {
-        if (Active() && !failed) RunScaled();
+        if (Active() && !failed && !hdr_upscaled_this_frame) RunScaled();
         if (!ui_phase) RunUiOnly(ldr_target, camera_motion.Depth());
     }
     if (frame_generation && ui_phase && ui_image_handle_) {

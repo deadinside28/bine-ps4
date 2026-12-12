@@ -621,7 +621,8 @@ bool ReserveSlot(GameThreadCtx& ctx, u32& out_slot) noexcept {
                         FlushMultiRows(slots.first, slots.used);
                     }
                     MarkChunkHostPrepped(slots.first, slots.host_table_epoch, slots.host_inv_epoch,
-                                         slots.host_ready_set, slots.host_resolve_snapshot);
+                                         slots.host_ready_set, slots.host_resolve_snapshot,
+                                         ctx.build.chunk_inputs_omitted);
                 } else {
                     if (rs_direct_bindless) {
                         FlushRows(slots.first, slots.used);
@@ -671,7 +672,8 @@ bool SplitHostPrepChunk(GameThreadCtx& ctx, u32& out_slot) noexcept {
             FlushMultiRows(slots.first, slots.used);
         }
         MarkChunkHostPrepped(slots.first, slots.host_table_epoch, slots.host_inv_epoch,
-                             slots.host_ready_set, slots.host_resolve_snapshot);
+                             slots.host_ready_set, slots.host_resolve_snapshot,
+                             ctx.build.chunk_inputs_omitted);
     } else {
         if (sp_direct_bindless) {
             FlushRows(slots.first, slots.used);
@@ -1263,6 +1265,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     HostRowIndices host_indices{};
     const HostRowIndices* active_host_indices = &host_indices;
     DrawResTags draw_res_tags{};
+    const DrawResTags* active_res_tags = &draw_res_tags;
     bool draw_cache_hit = false;
     bool draw_cache_key_ready = false;
     DrawCache::Key draw_cache_key{};
@@ -1418,7 +1421,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             const RecordProfScope bine_reg{ctx, RecordProf::RegisterRes};
             const WitnessCheck registered = RegisterDrawReadyResources(
                 *spec_pub, vs_ud, ps_ud, hs_ud, ds_ud, gs_ud, draw_ready_req_seq, nullptr,
-                res_cache, sess_draw_cache ? &draw_res_tags : nullptr,
+                res_cache, (sess_draw_cache || sess_host_prep) ? &draw_res_tags : nullptr,
                 sess_host_prep ? &host_indices : nullptr);
             if (registered == WitnessCheck::Match) {
                 fp_registered_ready = true;
@@ -1480,6 +1483,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     BB_GVK_INC(ctx, draw_cache_hits);
                 }
                 const DrawResTags& hit_tags = fp.res_tags;
+                active_res_tags = &hit_tags;
                 for (u8 i = 0; i < hit_tags.count; ++i) {
                     V2Ready::NoteImageTagUsed(hit_tags.tags[i]);
                 }
@@ -1973,6 +1977,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         if (draw_cache_hit) {
             if (draw_cache_slot != nullptr) {
                 const DrawResTags& hit_tags = draw_cache_slot->res_tags;
+                active_res_tags = &hit_tags;
                 for (u8 i = 0; i < hit_tags.count; ++i) {
                     V2Ready::NoteImageTagUsed(hit_tags.tags[i]);
                 }
@@ -2524,7 +2529,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         if (const WitnessCheck registered = RegisterDrawReadyResources(
                 *pub, vs_ud, ps_ud, hs_ud, ds_ud, gs_ud, draw_ready_req_seq,
                 sess_verify ? &verify_draw : nullptr, res_cache,
-                sess_draw_cache ? &draw_res_tags : nullptr,
+                (sess_draw_cache || sess_host_prep) ? &draw_res_tags : nullptr,
                 sess_host_prep ? &host_indices : nullptr);
             registered != WitnessCheck::Match) {
             NoteWitnessMiss(false);
@@ -2780,8 +2785,23 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             }
         }
     }
+    const bool draw_samples_written_target = [&]() noexcept {
+        if (active_host_indices->has_storage_image) {
+            return true;
+        }
+        if (active_res_tags == nullptr || active_res_tags->overflow) {
+            return true;
+        }
+        for (u8 ti = 0; ti < active_res_tags->count; ++ti) {
+            if (V2Ready::IsImageTagEverWrittenTarget(active_res_tags->tags[ti])) {
+                return true;
+            }
+        }
+        return false;
+    }();
     bool reuse_direct_row = false;
-    if (!dynamic_clip_planes && !sess_multi_draw && fp_dec.same_ud && fp.has_last_direct_row && ctx.build.open &&
+    if (!draw_samples_written_target && !dynamic_clip_planes && !sess_multi_draw &&
+        fp_dec.same_ud && fp.has_last_direct_row && ctx.build.open &&
         ctx.build.cmdbuf &&
         sess_direct_bindless && sess_host_prep && sess_host_prep_v2 && !pub->multistage &&
         !sess_verify && !ShaderV2::ReadyGpuFlatPrepVerify() && sess_pre_dispatch &&
@@ -3156,14 +3176,15 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         sess_motion_dyn && effective_motion_class == MotionClass::Dynamic &&
         pub->pipeline != nullptr;
     const bool direct_bindless_eligible =
-        direct_bindless_on && !dynamic_clip_planes && sess_host_prep && sess_host_prep_v2 &&
-        !pub->multistage &&
+        direct_bindless_on && !draw_samples_written_target && !dynamic_clip_planes &&
+        sess_host_prep && sess_host_prep_v2 && !pub->multistage &&
         !verify_prep && !sess_verify && sess_pre_dispatch && host_eligible &&
         !need_dyn_motion_input && !draw_touches_ce;
     const bool want_skip_input =
         direct_bindless_eligible ||
-        (sess_skip_input && sess_host_prep && sess_host_prep_v2 && !verify_prep &&
-         sess_pre_dispatch && host_eligible && !need_dyn_motion_input && !draw_touches_ce);
+        (sess_skip_input && !draw_samples_written_target && sess_host_prep && sess_host_prep_v2 &&
+         !verify_prep && sess_pre_dispatch && host_eligible && !need_dyn_motion_input &&
+         !draw_touches_ce);
     const bool need_chunk_split =
         (sess_host_prep_v2 && !verify_prep &&
          ctx.build.slots.NeedsHostPrepSplit(host_eligible, cur_snapshot, cur_inv, env.table_epoch,
@@ -3505,29 +3526,34 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         return diff;
                     };
                     auto& tpl = ctx.prep_row_template;
+                    const bool tpl_tables_safe =
+                        (!draw_pipeline->VertexPulled() &&
+                         draw_pipeline->ReadyRootMask(0) == 0u &&
+                         draw_pipeline->ReadyRootMask(1) == 0u) ||
+                        (last_token_hit && ctx.last_draw_token.srt_valid);
                     const bool tpl_base_ok =
-                        sess_prep_template && !verify_prep && tpl.valid &&
+                        sess_prep_template && !verify_prep && tpl.valid && tpl_tables_safe &&
                         tpl.pipeline == draw_pipeline && tpl.stream_serial == stream.serial &&
+                        tpl.resolve_snapshot == cur_snapshot &&
+                        tpl.inv_epoch == cur_inv &&
+                        tpl.table_epoch == env.table_epoch &&
+                        tpl.cpu_change_epoch == cur_cpu_epoch &&
+                        tpl.gpu_written_ver == cur_gpu_ver &&
+                        (stream.dirty_flags &
+                         (DirtyFlags::kPrograms | DirtyFlags::kAuxUd)) == 0u &&
                         (tpl_ext_on
                              ? (tpl.has_typed_hw == typed_hw &&
-                                tpl.has_ext == (ext != nullptr) &&
-                                tpl.resolve_snapshot == cur_snapshot &&
-                                tpl.inv_epoch == cur_inv &&
-                                tpl.table_epoch == env.table_epoch &&
-                                tpl.cpu_change_epoch == cur_cpu_epoch &&
-                                tpl.gpu_written_ver == cur_gpu_ver &&
-                                (stream.dirty_flags &
-                                 (DirtyFlags::kPrograms | DirtyFlags::kAuxUd)) == 0u)
+                                tpl.has_ext == (ext != nullptr))
                              : (!typed_hw && ext == nullptr &&
-                                (stream.dirty_flags &
-                                 (DirtyFlags::kPrograms | DirtyFlags::kAuxUd)) == 0u &&
                                 stream.dirty_vs_ud_slots == 0u &&
                                 stream.dirty_ps_ud_slots == 0u));
                     u16 diff_vs = 0;
                     u16 diff_ps = 0;
-                    if (tpl_base_ok && tpl_ext_on) {
-                        diff_vs = diff_ud_mask(vs_ud, tpl.vs_ud, tpl.used_vs_mask);
-                        diff_ps = diff_ud_mask(ps_ud, tpl.ps_ud, tpl.used_ps_mask);
+                    if (tpl_base_ok) {
+                        diff_vs = diff_ud_mask(vs_ud, tpl.vs_ud,
+                                               tpl_ext_on ? tpl.used_vs_mask : u16(0xFFFFu));
+                        diff_ps = diff_ud_mask(ps_ud, tpl.ps_ud,
+                                               tpl_ext_on ? tpl.used_ps_mask : u16(0xFFFFu));
                     }
                     const auto& read_plan = draw_pipeline->GetReadyReadPlan();
                     const u32 flat_sb_cap = ext != nullptr ? 16u : 8u;
@@ -3549,8 +3575,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     const bool tpl_chunks_ready =
                         !can_flat_chunks || (tpl.chunk_span_seq == ctx.build.span_seq);
                     const bool can_reuse_template =
-                        tpl_base_ok && tpl_chunks_ready &&
-                        (!tpl_ext_on || (diff_vs == 0u && diff_ps == 0u));
+                        tpl_base_ok && tpl_chunks_ready && diff_vs == 0u && diff_ps == 0u;
                     const bool can_delta_template =
                         !can_reuse_template && tpl_base_ok && tpl_chunks_ready && tpl_ext_on &&
                         sess_row_delta && tpl.dep_map != nullptr && tpl.dep_map->valid;
@@ -3631,18 +3656,21 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                                 }
                                 tpl.has_typed_hw = typed_hw;
                                 tpl.has_ext = (ext != nullptr);
-                                tpl.resolve_snapshot = cur_snapshot;
-                                tpl.inv_epoch = cur_inv;
-                                tpl.table_epoch = env.table_epoch;
-                                tpl.cpu_change_epoch = cur_cpu_epoch;
-                                tpl.gpu_written_ver = cur_gpu_ver;
-                                tpl.vs_ud.fill(0u);
-                                tpl.ps_ud.fill(0u);
-                                std::copy_n(vs_ud.begin(), std::min(vs_ud.size(), tpl.vs_ud.size()),
-                                            tpl.vs_ud.begin());
-                                std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), tpl.ps_ud.size()),
-                                            tpl.ps_ud.begin());
+                            } else {
+                                tpl.has_typed_hw = false;
+                                tpl.has_ext = false;
                             }
+                            tpl.resolve_snapshot = cur_snapshot;
+                            tpl.inv_epoch = cur_inv;
+                            tpl.table_epoch = env.table_epoch;
+                            tpl.cpu_change_epoch = cur_cpu_epoch;
+                            tpl.gpu_written_ver = cur_gpu_ver;
+                            tpl.vs_ud.fill(0u);
+                            tpl.ps_ud.fill(0u);
+                            std::copy_n(vs_ud.begin(), std::min(vs_ud.size(), tpl.vs_ud.size()),
+                                        tpl.vs_ud.begin());
+                            std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), tpl.ps_ud.size()),
+                                        tpl.ps_ud.begin());
                             tpl.pipeline = draw_pipeline;
                             tpl.stream_serial = stream.serial;
                             tpl.chunk_span_seq = can_flat_chunks ? ctx.build.span_seq : 0ull;
