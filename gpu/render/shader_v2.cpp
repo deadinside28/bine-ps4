@@ -1658,7 +1658,7 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
     }
     const bool allow_dynamic_bda =
         (ready != nullptr && ready->dynamic_bda) ||
-        (ready == nullptr && !bb_env_off("BB_V2_GRAPHICS_DYNAMIC_BDA"));
+        (ready == nullptr && bb_env_on("BB_V2_GRAPHICS_DYNAMIC_BDA") != 0);
     const bool allow_dynamic_sampler =
         !bb_env_off("BB_V2_DYNAMIC_SAMPLER") && (ready == nullptr || ready->allow_images);
     if (!BindablePlan(translation.plan, buffer_offsets, stage, writable_on, result.reason,

@@ -1205,7 +1205,7 @@ std::vector<BineShaderResourceBinding> ConvertResources(
 
         const bool dyn_graphics_bda =
             stage != Stage::Compute && ready == nullptr &&
-            !bb_env_off("BB_V2_GRAPHICS_DYNAMIC_BDA");
+            bb_env_on("BB_V2_GRAPHICS_DYNAMIC_BDA") != 0;
         if (res.kind == Plan::ResourceKind::Constant && ready == nullptr &&
             ((stage == Stage::Compute && IsDynamicComputePlanResource(res)) ||
              (dyn_graphics_bda && IsDynamicReadOnlyGraphicsPlanResource(res)))) {
@@ -1956,7 +1956,7 @@ Ps4SpirvContext::Ps4SpirvContext(
             }
         }
     } else if (stage_ != Stage::Compute && ready_ == nullptr &&
-               !bb_env_off("BB_V2_GRAPHICS_DYNAMIC_BDA")) {
+               bb_env_on("BB_V2_GRAPHICS_DYNAMIC_BDA") != 0) {
         for (const auto& dyn : plan.dynamic) {
             if (dyn.kind == Plan::ResourceKind::Constant ||
                 dyn.kind == Plan::ResourceKind::Buffer) {
