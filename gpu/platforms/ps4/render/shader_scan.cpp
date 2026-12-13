@@ -587,6 +587,24 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                         }
                         meta.input_semantics[i] = {sem, vgpr, elems, rsv};
                     }
+                    const size_t exp_off = sem_end;
+                    const size_t exp_end = exp_off + size_t(num_exp_sem) * 4u;
+                    if (num_exp_sem > 0u && exp_end <= program.code_offset) {
+                        bool exp_ok = true;
+                        for (u32 i = 0; i < num_exp_sem; ++i) {
+                            const size_t p = exp_off + size_t(i) * 4u;
+                            const u8 sem = data[p + 0u];
+                            const u8 out_idx = data[p + 1u] & 0x1Fu;
+                            if (out_idx >= 32u) {
+                                exp_ok = false;
+                                break;
+                            }
+                            meta.export_semantics[i] = {sem, out_idx};
+                        }
+                        if (exp_ok) {
+                            meta.num_export_semantics = num_exp_sem;
+                        }
+                    }
                     program.vs_meta = meta;
                     program.has_vs_meta = true;
                     return true;
@@ -657,6 +675,23 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                     meta.spi_baryc_cntl = ps_regs[9];
                     meta.db_shader_control = ps_regs[10];
                     meta.cb_shader_mask = ps_regs[11];
+                    const u8 num_in_sem = data[common_pos + common_size + 48u];
+                    const size_t sem_off = common_pos + fixed_size + size_t(num_usage_slots) * 4u;
+                    const size_t sem_end = sem_off + size_t(num_in_sem) * 4u;
+                    if (num_in_sem > 0u && num_in_sem <= 32u && sem_end <= program.code_offset) {
+                        meta.num_input_semantics = num_in_sem;
+                        for (u32 i = 0; i < num_in_sem; ++i) {
+                            const size_t p = sem_off + size_t(i) * 4u;
+                            const u8 sem = data[p + 0u];
+                            const u8 flags = data[p + 1u];
+                            meta.input_semantics[i] = {
+                                .semantic = sem,
+                                .default_value = u8(flags & 0x3u),
+                                .is_flat = (flags & (1u << 2)) != 0u,
+                                .is_custom = (flags & (1u << 4)) != 0u,
+                            };
+                        }
+                    }
                     program.ps_meta = meta;
                     program.has_ps_meta = true;
                     return true;

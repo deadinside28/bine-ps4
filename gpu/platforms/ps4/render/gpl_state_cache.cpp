@@ -272,6 +272,7 @@ u64 ComputeGplStateReadyFlags(const GcnV2::Spirv::ReadyInfo& ready,
     flags |= u64(!bb_env_off("BB_GPL_UNIFY_SYNTH")) << 40;
     flags |= u64(!bb_env_off("BB_GPL_EDS3")) << 41;
     flags |= u64(ready.gpu_flat_prep.MultiDrawActive()) << 42;
+    flags |= u64(!bb_env_off("BB_GPL_SCAN_PS_SEMANTICS")) << 43;
     return flags;
 }
 

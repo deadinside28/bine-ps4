@@ -2962,7 +2962,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             (hw_vfetch || DrawPipe::OnStageB()) ? pipeline : pipeline_cache.CatalogTwin(pipeline);
         if (catalog != nullptr) {
             GameVkDirect::NotePublishPipeline(*catalog, *catalog, regs, pipeline->Handle());
-            if (hw_vfetch && !DrawPipe::OnStageB() &&
+            static const bool skip_sync_pulled_twin =
+                !bb_env_off("BB_GPL_NO_SYNC_PULLED_TWIN") && bb_gpl_precompile_enabled();
+            if (hw_vfetch && !DrawPipe::OnStageB() && !skip_sync_pulled_twin &&
                 GameVkDirect::NeedsPulledTwin(*pipeline, regs)) {
                 if (const GraphicsPipeline* const twin = pipeline_cache.CatalogTwin(pipeline);
                     twin != nullptr) {

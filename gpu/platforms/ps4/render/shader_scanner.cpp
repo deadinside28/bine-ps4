@@ -989,6 +989,30 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                 std::memory_order_relaxed);
 
     const bool trace = bb_env_on("BB_COMPILE_TRACE");
+    const bool scan_ps_semantics =
+        !bb_env_off("BB_GPL_UNIFY_SYNTH") && !bb_env_off("BB_GPL_SCAN_PS_SEMANTICS");
+    // Collect unique Gnmx VS export semantic -> PARAM out_index maps from game files so PS
+    // shaders can precompile shifted interpolant location layouts without runtime discovery.
+    std::vector<std::array<u8, 256>> unique_vs_exports;
+    if (scan_ps_semantics) {
+        std::unordered_set<u64> seen_export_maps;
+        for (const ScannedProgram& sp : scanned_programs) {
+            if (!sp.has_vs_meta || sp.vs_meta.num_export_semantics == 0u) {
+                continue;
+            }
+            std::array<u8, 256> map{};
+            map.fill(0xFFu);
+            u64 h = 0xcbf29ce484222325ull;
+            for (u32 i = 0; i < sp.vs_meta.num_export_semantics; ++i) {
+                const auto& e = sp.vs_meta.export_semantics[i];
+                map[e.semantic] = e.out_index;
+                h = SplitMix64(h ^ (u64(e.semantic) | (u64(e.out_index) << 8) | (u64(i) << 16)));
+            }
+            if (seen_export_maps.insert(h).second) {
+                unique_vs_exports.push_back(map);
+            }
+        }
+    }
     auto worker = [&] {
         LowerWorkerThreadPriority();
         std::vector<SpirvCacheItem> local_spirv;
@@ -1282,6 +1306,88 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                     } else if (prog.stage == GcnV2::Spirv::Stage::Fragment &&
                                res.fragment_info.has_value()) {
                         has_canonical = emit_fs_result(res, ready_info, canonical_sh, canonical_sg);
+                        // Precompile shifted interpolant location layouts derived from Gnmx VS
+                        // export semantics + PS input semantics in the game files.
+                        if (scan_ps_semantics && ps_meta_ptr != nullptr &&
+                            ps_meta_ptr->num_input_semantics > 0u &&
+                            res.fragment_info->num_inputs > 0u && !unique_vs_exports.empty()) {
+                            const u64 canon_fhash =
+                                BinePs4::StageHashUtil::FragmentStageHash(*res.fragment_info);
+                            std::array<u64, 8> emitted_fhashes{};
+                            u32 emitted_count = 0;
+                            const u32 ud_mask = ComputeEntryUserDataMask(*cached->front);
+                            for (const auto& vs_map : unique_vs_exports) {
+                                if (emitted_count >= emitted_fhashes.size()) {
+                                    break;
+                                }
+                                GcnV2::Spirv::FragmentStageInfo shifted = *res.fragment_info;
+                                bool compatible = true;
+                                bool changed = false;
+                                const u32 n = std::min<u32>(shifted.num_inputs,
+                                                            ps_meta_ptr->num_input_semantics);
+                                for (u32 i = 0; i < n; ++i) {
+                                    const u8 sem = ps_meta_ptr->input_semantics[i].semantic;
+                                    const u8 out_idx = vs_map[sem];
+                                    if (out_idx == 0xFFu) {
+                                        compatible = false;
+                                        break;
+                                    }
+                                    if (shifted.inputs[i].location != out_idx) {
+                                        shifted.inputs[i].location = out_idx;
+                                        changed = true;
+                                    }
+                                }
+                                if (!compatible || !changed) {
+                                    continue;
+                                }
+                                const u64 fhash =
+                                    BinePs4::StageHashUtil::FragmentStageHash(shifted);
+                                if (fhash == canon_fhash) {
+                                    continue;
+                                }
+                                bool dup = false;
+                                for (u32 k = 0; k < emitted_count; ++k) {
+                                    if (emitted_fhashes[k] == fhash) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (dup) {
+                                    continue;
+                                }
+                                emitted_fhashes[emitted_count++] = fhash;
+                                GcnV2::TranslateOptions s_opts{};
+                                s_opts.subgroup_size = res.subgroup_size;
+                                s_opts.user_data_binding = kUserDataBindingFragment;
+                                s_opts.user_data_vertex = false;
+                                s_opts.buffer_offsets = false;
+                                s_opts.program_hash = prog.hash;
+                                s_opts.sparse_page_shift = profile.sparse_page_shift;
+                                s_opts.ready = &res.ready_info;
+                                s_opts.user_data_mask = ud_mask;
+                                if (BinePs4::StageHashUtil::CanonicalStateWanted()) {
+                                    s_opts.float_modes = &res.float_modes;
+                                }
+                                s_opts.fragment = &shifted;
+                                s_opts.bindless = false;
+                                GcnV2::Translation tr = GcnV2::Translate(
+                                    *cached->front, GcnV2::Spirv::Stage::Fragment, s_opts);
+                                if (tr.ok && !tr.spirv.empty()) {
+                                    CanonicalStageCompileResult sres{};
+                                    sres.ok = true;
+                                    sres.stage = GcnV2::Spirv::Stage::Fragment;
+                                    sres.subgroup_size = res.subgroup_size;
+                                    sres.ready_info = res.ready_info;
+                                    sres.float_modes = res.float_modes;
+                                    sres.fragment_info = shifted;
+                                    sres.spirv = std::move(tr.spirv);
+                                    sres.translation = std::move(tr);
+                                    u64 ssh = 0;
+                                    u32 ssg = 0;
+                                    (void)emit_fs_result(sres, ready_info, ssh, ssg);
+                                }
+                            }
+                        }
                         // 5+ MRT G-buffer fragment shaders switch to scene_mip_bias=true once an
                         // upscaled scene target activates during gameplay.
                         if (unify_synth && std::popcount(active_mrt_mask) >= 5 &&

@@ -462,7 +462,7 @@ std::unordered_map<u32, u8> AnalyzeEntryVgprUses(const GcnV2::Ps4Abi::IrProgram&
 
 bool IsCubeIdSelectPattern(const GcnV2::Ps4Abi::IrProgram& ir, u32 value_id, bool unify,
                            u32 depth = 0) {
-    if (depth > 10 || value_id == GcnV2::Ps4Abi::NoValue || value_id >= ir.ValueCount()) {
+    if (depth > 16 || value_id == GcnV2::Ps4Abi::NoValue || value_id >= ir.ValueCount()) {
         return false;
     }
     const auto val = ir.Value(value_id);
@@ -485,7 +485,10 @@ bool IsCubeIdSelectPattern(const GcnV2::Ps4Abi::IrProgram& ir, u32 value_id, boo
     if (inst.op == Op::Copy || inst.op == Op::Bitcast) {
         return !args.empty() && IsCubeIdSelectPattern(ir, args[0], unify, depth + 1);
     }
-    if (unify && (inst.op == Op::FAdd || inst.op == Op::FFma)) {
+    if (unify && (inst.op == Op::FAdd || inst.op == Op::FSub || inst.op == Op::FMul ||
+                  inst.op == Op::FFma || inst.op == Op::FMin || inst.op == Op::FMax ||
+                  inst.op == Op::FFloor || inst.op == Op::FTrunc ||
+                  inst.op == Op::FAbs || inst.op == Op::FNeg)) {
         for (const u32 arg : args) {
             if (IsCubeIdSelectPattern(ir, arg, unify, depth + 1)) {
                 return true;
@@ -536,6 +539,38 @@ void SynthesizeImageAndSamplerSpecs(
     std::vector<bool> slot_cube(plan.resources.size(), false);
     std::vector<bool> slot_3d(plan.resources.size(), false);
 
+    auto is_cube_uv_bias = [&](u32 value_id) -> bool {
+        if (!unify || value_id == GcnV2::Ps4Abi::NoValue || value_id >= ir.ValueCount()) {
+            return false;
+        }
+        const auto val = ir.Value(value_id);
+        if (val.kind != GcnV2::Ps4Abi::ValueKind::Inst || val.block == GcnV2::Ps4Abi::NoBlock) {
+            return false;
+        }
+        const auto ci = ir.Inst(val.block, val.index);
+        using Op = GcnV2::Ps4Abi::Op;
+        if (ci.op != Op::FFma && ci.op != Op::FAdd) {
+            return false;
+        }
+        for (const u32 a : ir.Args(ci)) {
+            if (a == GcnV2::Ps4Abi::NoValue || a >= ir.ValueCount()) {
+                continue;
+            }
+            const auto av = ir.Value(a);
+            if (av.kind == GcnV2::Ps4Abi::ValueKind::Inst && av.block != GcnV2::Ps4Abi::NoBlock) {
+                const auto ai = ir.Inst(av.block, av.index);
+                if (ai.op == Op::Const) {
+                    float f = 0.0f;
+                    std::memcpy(&f, &ai.imm, sizeof(f));
+                    if (f == 1.5f) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
     const u32 block_count = ir.BlockCount();
     const u32 mem_count = ir.MemCount();
     for (u32 bi = 0; bi < block_count; ++bi) {
@@ -563,15 +598,21 @@ void SynthesizeImageAndSamplerSpecs(
             }
             const u32 coord_words = mem.address_words - mod_words;
             const auto args = ir.Args(inst);
+            const u32 u_coord_idx = mem.address_arg + mod_words;
+            const u32 v_coord_idx = mem.address_arg + mod_words + 1u;
             const u32 third_coord_idx = mem.address_arg + mod_words + 2u;
             if (unify) {
                 // mem/image.cpp sets address_words = 4 + mod_words for ImageSample/ImageGather,
-                // so check the 3rd coordinate operand directly for V_CUBEID_F32 patterns.
-                if (third_coord_idx < args.size() &&
-                    IsCubeIdSelectPattern(ir, args[third_coord_idx], true)) {
+                // so check the 3rd coordinate operand directly for V_CUBEID_F32 patterns, and
+                // also catch V_CUBESC/V_CUBETC (+1.5f bias) with DA=1.
+                const bool is_arrayed = (plan.resources[slot].usage & GcnV2::Plan::UsageArray) != 0;
+                if ((third_coord_idx < args.size() &&
+                     IsCubeIdSelectPattern(ir, args[third_coord_idx], true)) ||
+                    (is_arrayed &&
+                     ((u_coord_idx < args.size() && is_cube_uv_bias(args[u_coord_idx])) ||
+                      (v_coord_idx < args.size() && is_cube_uv_bias(args[v_coord_idx]))))) {
                     slot_cube[slot] = true;
-                } else if (coord_words == 3 &&
-                           (plan.resources[slot].usage & GcnV2::Plan::UsageArray) == 0) {
+                } else if (coord_words == 3 && !is_arrayed) {
                     slot_3d[slot] = true;
                 }
             } else if (coord_words == 3) {
