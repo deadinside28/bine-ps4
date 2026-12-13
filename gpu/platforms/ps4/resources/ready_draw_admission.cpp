@@ -450,10 +450,13 @@ void EvaluateVariant(void* ctx, const PublishedStageView& v) {
     if (pass.profile) {
         BbGnmShadow::CountAdmit(BbGnmShadow::kAdmitVariants);
     }
+    static const bool unified_mip_bias = !bb_env_off("BB_V2_READY_UNIFIED_MIP_BIAS");
+    const bool active_bias = BinePs4::Ready()->scene_mip_bias_active() != 0;
+    const bool mip_bias_mismatch =
+        active_bias ? !v.uses_scene_mip_bias : (!unified_mip_bias && v.uses_scene_mip_bias);
     if (v.sw_stage == u32(Shader::SwStage::Fragment) &&
         std::popcount(v.mrt_mask & 0xffu) >= 5 &&
-        ReadyMipBiasWanted() &&
-        v.uses_scene_mip_bias != (BinePs4::Ready()->scene_mip_bias_active() != 0)) {
+        ReadyMipBiasWanted() && mip_bias_mismatch) {
         NoteReject(pass, AdmitReason::Resolve);
         return;
     }
