@@ -107,6 +107,31 @@ void RefreshSessionFlags(GameThreadCtx& c, const PassEnv& e) noexcept {
 /// Global lock-free per-effective_regs dirty-page tracker (zero TLS footprint in libbbgpu.so,
 /// zero layout change in GameThreadCtx). Each GameThreadCtx serializes access to its own
 /// `effective_regs` under `ctx_mutex`.
+struct alignas(64) RecorderEds3Slot {
+    std::atomic<const GameThreadCtx*> owner{nullptr};
+    u64 span_seq{0};
+    VkCommandBuffer raw_cmd{VK_NULL_HANDLE};
+    vk::PolygonMode poly{vk::PolygonMode::eFill};
+    vk::ProvokingVertexModeEXT prov{vk::ProvokingVertexModeEXT::eFirstVertex};
+    bool clip{true}, neg_one{false}, clamp{false}, valid{false};
+};
+std::array<RecorderEds3Slot, 128> g_rec_eds3_slots{};
+
+RecorderEds3Slot* LookupRecEds3Slot(const GameThreadCtx& ctx) noexcept {
+    const std::size_t b = (reinterpret_cast<std::uintptr_t>(&ctx) >> 6) & 127u;
+    for (std::size_t i = 0; i < 128u; ++i) {
+        auto& s = g_rec_eds3_slots[(b + i) & 127u];
+        const GameThreadCtx* cur = s.owner.load(std::memory_order_acquire);
+        if (cur == &ctx) return &s;
+        if (cur == nullptr &&
+            (s.owner.compare_exchange_strong(cur, &ctx, std::memory_order_acq_rel,
+                                             std::memory_order_acquire) || cur == &ctx)) {
+            return &s;
+        }
+    }
+    return nullptr;
+}
+
 struct SeedDirtyPageSlot {
     std::atomic<Gcn::Regs*> owner{nullptr};
     u64 base_epoch = ~u64{0};
@@ -4018,11 +4043,13 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             }
             ctx.build.last_cpass = cur_cpass;
         }
+        bool core_dyn = false;
         if (sess_dyn_diff) {
             if (!ctx.build.dyn_state.valid || ctx.build.last_dynamic_hash != dynamic_hash) {
                 FlushPendingMultiDraw(ctx.build);
                 EmitDynamicStateDiff(cmd, *effective, effective_scale.data(), env.caps,
                                      live_write_masks.data(), emit_empty_vi, ctx.build.dyn_state);
+                core_dyn = true;
                 ctx.build.last_dynamic_hash = dynamic_hash;
                 if (emit_empty_vi) {
                     ctx.build.has_last_resolved_hw_vb = false;
@@ -4051,6 +4078,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             FlushPendingMultiDraw(ctx.build);
             EmitDynamicState(cmd, *effective, effective_scale.data(), env.caps,
                              live_write_masks.data(), emit_empty_vi);
+            core_dyn = true;
             ctx.build.last_dynamic_hash = dynamic_hash;
             ctx.build.last_write_masks = live_write_masks;
             ctx.build.has_last_write_masks = true;
@@ -4073,6 +4101,55 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 cmd.setVertexInputEXT({}, {});
                 ctx.build.has_last_vertex_input = false;
                 ctx.build.has_last_resolved_hw_vb = false;
+            }
+        }
+        if (Toggles::GplEds3Enabled() && g_instance != nullptr && g_instance->IsGplEds3Supported()) {
+            const vk::PolygonMode poly = GcnToVk::PolygonMode(effective->polygon_control.PolyMode());
+            const vk::ProvokingVertexModeEXT prov =
+                effective->polygon_control.provoking_vtx_last ==
+                        Gcn::ProvokingVtxLast::Last
+                    ? vk::ProvokingVertexModeEXT::eLastVertex
+                    : vk::ProvokingVertexModeEXT::eFirstVertex;
+            const bool clip = effective->clipper_control.ZclipEnable();
+            const bool neg_one = (effective->clipper_control.clip_space == Gcn::ClipSpace::MinusWToW);
+            const bool clamp = !effective->depth_render_override.disable_viewport_clamp &&
+                               (!clip || env.caps.depth_clip_enable);
+            RecorderEds3Slot* const s = LookupRecEds3Slot(ctx);
+            const VkCommandBuffer raw_cmd = static_cast<VkCommandBuffer>(cmd);
+            const bool full = (s == nullptr) || !s->valid || !ctx.build.any_draw ||
+                              (s->span_seq != ctx.build.span_seq) || (s->raw_cmd != raw_cmd);
+            const bool core_depth = core_dyn && StaticsExtEnabled();
+            if (full || poly != s->poly) {
+                FlushPendingMultiDraw(ctx.build);
+                cmd.setPolygonModeEXT(poly);
+            }
+            if (full || prov != s->prov) {
+                FlushPendingMultiDraw(ctx.build);
+                cmd.setProvokingVertexModeEXT(prov);
+            }
+            if (!core_depth) {
+                if (full || clip != s->clip) {
+                    FlushPendingMultiDraw(ctx.build);
+                    cmd.setDepthClipEnableEXT(clip);
+                }
+                if (full || neg_one != s->neg_one) {
+                    FlushPendingMultiDraw(ctx.build);
+                    cmd.setDepthClipNegativeOneToOneEXT(neg_one);
+                }
+                if (full || clamp != s->clamp) {
+                    FlushPendingMultiDraw(ctx.build);
+                    cmd.setDepthClampEnableEXT(clamp);
+                }
+            }
+            if (s != nullptr) {
+                s->span_seq = ctx.build.span_seq;
+                s->raw_cmd = raw_cmd;
+                s->poly = poly;
+                s->prov = prov;
+                s->clip = clip;
+                s->neg_one = neg_one;
+                s->clamp = clamp;
+                s->valid = true;
             }
         }
         if (use_hw_vi && !skip_hw_vb_rebind && hw_vi.count > 0) {

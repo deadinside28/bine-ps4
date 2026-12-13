@@ -22,7 +22,9 @@
 
 #include "platform/ps4_core_api.h"
 #include "platform/ps4_host_bridge.h"
+#include <unordered_set>
 #include "render/gpl_state_cache.h"
+#include "shim/bbport_toggles.h"
 #include "render/shader_scan.h"
 #include "render/stage_state_hash.h"
 #include "render/stage_info_serdes.h"
@@ -151,11 +153,21 @@ u32 ComputeEntryUserDataMask(const GcnV2::FrontEnd& front) noexcept {
 constexpr u32 kUserDataBindingVertex = 65534u;
 constexpr u32 kUserDataBindingFragment = 65535u;
 
+struct PreRasterDedupTracker {
+    std::mutex mutex;
+    std::unordered_set<u64> seen;
+    bool TryInsert(u64 vs_hash, u32 sg) {
+        std::lock_guard lk{mutex};
+        return seen.insert(SplitMix64(vs_hash ^ (u64(sg) * 0x9e3779b97f4a7c15ULL))).second;
+    }
+};
+
 bool CompileGplStageLibrary(const PrecompileOptions& opts, u64 pgm_hash,
                             GcnV2::Spirv::Stage stage, u64 stage_state_hash, u32 subgroup_size,
                             bool sample_shading_enable,
                             const std::array<u32, Shader::AbiV2::SpecConstantCount>* spec_values,
-                            std::span<const u32> spirv) {
+                            std::span<const u32> spirv,
+                            PreRasterDedupTracker* pr_dedup = nullptr) {
     const auto* ready_ops = BinePs4::Ready();
     if (opts.gpl_manager == nullptr || ready_ops->gpl_is_supported(opts.gpl_manager) == 0 ||
         opts.device_handle == 0 || opts.ready_layout_handle == 0 || spirv.empty()) {
@@ -168,6 +180,10 @@ bool CompileGplStageLibrary(const PrecompileOptions& opts, u64 pgm_hash,
     if (stage == GcnV2::Spirv::Stage::Vertex) {
         const u64 vs_hash = BinePs4::StageHashUtil::StageHash(
             pgm_hash, u32(Shader::SwStage::Vertex), stage_state_hash);
+        if (pr_dedup != nullptr && opts.eds3_pre_raster &&
+            !pr_dedup->TryInsert(vs_hash, subgroup_size)) {
+            return true;
+        }
         return ready_ops->gpl_create_pre_raster(
                    opts.gpl_manager, opts.device_handle, opts.ready_layout_handle,
                    opts.pipeline_cache_handle, vs_hash, subgroup_size, spirv.data(),
@@ -576,6 +592,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 std::atomic<u64> fragment_shader_compiled{0};
                 std::atomic<u64> compute_compiled{0};
                 std::atomic<bool> stopped{false};
+                PreRasterDedupTracker warm_pr_dedup{};
 
                 auto warm_worker = [&] {
                     LowerWorkerThreadPriority();
@@ -604,7 +621,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                             if (CompileGplStageLibrary(options, e.pgm_hash, stage,
                                                        e.stage_state_hash, e.subgroup_size,
                                                        e.sample_shading_enable, spec_ptr,
-                                                       e.spirv)) {
+                                                       e.spirv, &warm_pr_dedup)) {
                                 if (stage == GcnV2::Spirv::Stage::Vertex) {
                                     pre_raster_compiled.fetch_add(1, std::memory_order_relaxed);
                                 } else {
@@ -747,6 +764,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
     std::atomic<u64> frontend_warmed{0};
     std::atomic<u64> ready_eligible{0};
     std::atomic<u64> spirv_compiled{0};
+    PreRasterDedupTracker cold_pr_dedup{};
     std::atomic<u64> pre_raster_compiled{0};
     std::atomic<u64> fragment_shader_compiled{0};
     std::atomic<u64> compute_compiled{0};
@@ -1157,7 +1175,8 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                     const auto t_lib = std::chrono::steady_clock::now();
                                     lib_ok = CompileGplStageLibrary(
                                         options, prog.hash, prog.stage, entry.stage_state_hash,
-                                        entry.subgroup_size, false, nullptr, tr.spirv);
+                                        entry.subgroup_size, false, nullptr, tr.spirv,
+                                        &cold_pr_dedup);
                                     lib_compile_ns.fetch_add(
                                         static_cast<u64>(
                                             std::chrono::duration_cast<std::chrono::nanoseconds>(

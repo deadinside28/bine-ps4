@@ -375,6 +375,7 @@ void PipelineCache::RunStartupGplPrecompile(bool show_ui) {
     opts.compile_compute = !bb_env_off("BB_SHADER_PRECOMPILE_COMPUTE");
     opts.show_ui = show_ui;
     opts.gpl_manager = gpl_manager.get();
+    opts.eds3_pre_raster = gpl_manager && gpl_manager->IsEds3PreRasterEnabled();
     opts.device_handle =
         static_cast<u64>(reinterpret_cast<std::uintptr_t>(static_cast<VkDevice>(instance.GetDevice())));
     opts.ready_layout_handle =

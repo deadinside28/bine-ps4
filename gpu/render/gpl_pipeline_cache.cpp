@@ -9,6 +9,7 @@
 #include "common/elf_info.h"
 #include "common/path_util.h"
 #include "render/game_vk_state.h"
+#include "render/pipeline_gpl.h"
 #include "render/render_abi_loader.h"
 
 namespace Vulkan {
@@ -24,7 +25,9 @@ namespace {
     BineGpuGplCacheKey abi{};
     bine_gpu_gpl_cache_key_init(&abi);
     abi.v2_module_version = key.v2_module_version;
-    abi.header_flags = GameVkDirect::DynamicTopologyEnabled() ? 1u : 0u;
+    abi.header_flags =
+        (GameVkDirect::DynamicTopologyEnabled() ? BINE_GPU_GPL_CACHE_FLAG_DYNAMIC_TOPOLOGY : 0u) |
+        (GplManager::IsEds3PreRasterActive() ? BINE_GPU_GPL_CACHE_FLAG_EDS3_PRE_RASTER : 0u);
     abi.translator_hash = key.translator_hash;
     abi.ready_flags = key.ready_flags;
     abi.game_scan_fingerprint = key.game_scan_fingerprint;
@@ -52,6 +55,9 @@ namespace {
     out.pr_key.negative_one_to_one = e.pr_key.negative_one_to_one ? 1u : 0u;
     out.pr_key.depth_clip_enable = e.pr_key.depth_clip_enable ? 1u : 0u;
     out.pr_key.depth_clamp_enable = e.pr_key.depth_clamp_enable ? 1u : 0u;
+    if (GplManager::IsEds3PreRasterActive()) {
+        bine_gpu_gpl_pre_raster_key_normalize_eds3(&out.pr_key);
+    }
 
     out.vs_pgm_hash = e.vs_pgm_hash;
     out.vs_stage_state_hash = e.vs_stage_state_hash;

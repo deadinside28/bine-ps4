@@ -13,6 +13,13 @@
 
 #include <bine/gpu_vulkan_abi.h>
 
+#ifndef BINE_VK_FEAT_DYNAMIC_POLYGON_MODE
+#define BINE_VK_FEAT_DYNAMIC_POLYGON_MODE (1ull << 46)
+#endif
+#ifndef BINE_VK_FEAT_DYNAMIC_PROVOKING_VERTEX
+#define BINE_VK_FEAT_DYNAMIC_PROVOKING_VERTEX (1ull << 47)
+#endif
+
 #include "common/types.h"
 #include "shim/bb_env.h"
 #include "vulkan/platform.h"
@@ -349,6 +356,20 @@ public:
     bool IsDynamicDepthClampEnableSupported() const noexcept {
         return HasExt(BINE_VK_EXT_DYNAMIC_STATE_3) &&
                HasFeat(BINE_VK_FEAT_DYNAMIC_DEPTH_CLAMP_ENABLE);
+    }
+    bool IsDynamicPolygonModeSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_DYNAMIC_STATE_3) && HasFeat(BINE_VK_FEAT_DYNAMIC_POLYGON_MODE);
+    }
+    bool IsDynamicProvokingVertexModeSupported() const noexcept {
+        return HasExt(BINE_VK_EXT_DYNAMIC_STATE_3) &&
+               HasFeat(BINE_VK_FEAT_DYNAMIC_PROVOKING_VERTEX) &&
+               HasExt(BINE_VK_EXT_PROVOKING_VERTEX);
+    }
+    bool IsGplEds3Supported() const noexcept {
+        return IsDynamicPolygonModeSupported() && IsDynamicDepthClampEnableSupported() &&
+               IsDynamicDepthClipEnableSupported() &&
+               IsDynamicDepthClipNegativeOneToOneSupported() &&
+               IsDynamicProvokingVertexModeSupported();
     }
     bool HasMaintenance7() const noexcept {
         return HasExt(BINE_VK_EXT_MAINTENANCE_7);

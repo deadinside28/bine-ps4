@@ -61,6 +61,7 @@ struct PrecompileOptions {
     bool has_ready_info = false;
     /// Optional opaque GplManager pointer. When non-null and supported, VS/PS GPL libraries are compiled.
     void* gpl_manager = nullptr;
+    bool eds3_pre_raster = false;
     /// Optional opaque Vulkan handles (VkDevice, V2Ready::PipelineLayout(), VkPipelineCache).
     u64 device_handle = 0;
     u64 ready_layout_handle = 0;

@@ -946,6 +946,16 @@ if (_bine_ps4_full_engine)
     target_link_libraries(v2-ready-dgpu-coherence-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME v2-ready-dgpu-coherence-test COMMAND v2-ready-dgpu-coherence-test)
 
+    add_executable(pipeline-gpl-test
+        tests/test_pipeline_gpl.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(pipeline-gpl-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(pipeline-gpl-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(pipeline-gpl-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME pipeline-gpl-test COMMAND pipeline-gpl-test)
+
     add_executable(shader-scanner-test
         tests/test_shader_scanner.cpp
         tests/test_gpu_runtime_stubs.cpp)

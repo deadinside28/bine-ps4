@@ -806,6 +806,8 @@ private:
     /// packet epoch are the same as the ones the current command buffer state was built from.
     void UpdateDynamicStateForDraw(const GraphicsPipeline* bine_pipeline, bool bine_isIndexed,
                                    const DrawBindingContext& bine_ctx);
+    void UpdateDynamicStateForDraw(const GraphicsPipeline* bine_pipeline, bool bine_isIndexed,
+                                   DrawBindingContext& bine_ctx);
     void UpdateViewportScissorState() const;
     void UpdateDepthStencilState() const;
     void UpdatePrimitiveState(bool bine_isIndexed) const;

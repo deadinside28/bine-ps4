@@ -55,6 +55,14 @@ struct GplPreRasterKeyHash {
     std::size_t operator()(const GplPreRasterKey& key) const noexcept;
 };
 
+inline void NormalizePreRasterKeyEds3(GplPreRasterKey& key) noexcept {
+    key.polygon_mode = vk::PolygonMode::eFill;
+    key.provoking_vertex = vk::ProvokingVertexModeEXT::eFirstVertex;
+    key.negative_one_to_one = false;
+    key.depth_clip_enable = true;
+    key.depth_clamp_enable = false;
+}
+
 struct GplPreRasterDesc {
     vk::ShaderModule vs_module{};
     vk::ShaderModule gs_module{};
@@ -164,6 +172,9 @@ public:
 
     [[nodiscard]] static bool IsEnabledByEnv() noexcept;
     [[nodiscard]] bool IsSupported() const noexcept;
+    [[nodiscard]] bool IsEds3PreRasterEnabled() const noexcept;
+    [[nodiscard]] static bool IsEds3PreRasterActive() noexcept;
+    static void SetEds3DeviceSupportedForTest(bool supported) noexcept;
     [[nodiscard]] bool RetainsLtoInfo() const noexcept { return retain_lto_; }
 
     [[nodiscard]] static u64 HashColorSpecConstants(

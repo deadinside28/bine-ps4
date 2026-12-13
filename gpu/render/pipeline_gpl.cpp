@@ -20,6 +20,8 @@ namespace Vulkan {
 
 namespace {
 
+std::atomic<bool> g_eds3_device_supported{true};
+
 void MixHash(std::size_t& seed, u64 value) noexcept {
     seed ^= static_cast<std::size_t>(value) + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
 }
@@ -252,10 +254,14 @@ std::size_t GplFullPipelineKeyHash::operator()(const GplFullPipelineKey& key) co
 
 GplManager::GplManager(const Instance& instance_arg)
     : instance_{instance_arg}, retain_lto_{bb_env_off("BB_GPL_LTO") == 0} {
+    g_eds3_device_supported.store(instance_arg.IsGplEds3Supported(), std::memory_order_relaxed);
     BineGpuGplConfig cfg{};
     bine_gpu_gpl_config_init(&cfg);
     cfg.retain_lto = retain_lto_ ? 1u : 0u;
-    cfg.statics_ext_enabled = GameVkDirect::StaticsExtEnabled() ? 1u : 0u;
+    cfg.statics_ext_enabled = GameVkDirect::StaticsExtEnabled()
+                                  ? static_cast<uint32_t>(BINE_GPU_GPL_CONFIG_STATICS_EXT)
+                                  : 0u;
+    bine_gpu_gpl_config_set_eds3_pre_raster(&cfg, IsEds3PreRasterEnabled() ? 1 : 0);
     cfg.lock_pipeline_cache_fn = &LockPipelineCacheTrampoline;
     cfg.unlock_pipeline_cache_fn = &UnlockPipelineCacheTrampoline;
     cfg.on_stat_fn = &OnGplStatTrampoline;
@@ -275,6 +281,18 @@ GplManager::~GplManager() {
 bool GplManager::IsEnabledByEnv() noexcept {
     static const bool enabled = bb_gpl_precompile_enabled() != 0;
     return enabled;
+}
+
+bool GplManager::IsEds3PreRasterEnabled() const noexcept {
+    return Toggles::GplEds3Enabled() && instance_.IsGplEds3Supported();
+}
+
+bool GplManager::IsEds3PreRasterActive() noexcept {
+    return Toggles::GplEds3Enabled() && g_eds3_device_supported.load(std::memory_order_relaxed);
+}
+
+void GplManager::SetEds3DeviceSupportedForTest(bool supported) noexcept {
+    g_eds3_device_supported.store(supported, std::memory_order_relaxed);
 }
 
 bool GplManager::IsSupported() const noexcept {
@@ -311,7 +329,11 @@ vk::Pipeline GplManager::GetOrCreateVertexInput(const GplVertexInputKey& key,
 vk::Pipeline GplManager::GetOrCreatePreRaster(const GplPreRasterKey& key,
                                               const GplPreRasterDesc& desc, vk::PipelineCache cache,
                                               bool* out_miss) {
-    const BineGpuGplPreRasterKey abi_key = ToAbiPrKey(key);
+    GplPreRasterKey eff_key = key;
+    if (IsEds3PreRasterEnabled()) {
+        NormalizePreRasterKeyEds3(eff_key);
+    }
+    const BineGpuGplPreRasterKey abi_key = ToAbiPrKey(eff_key);
     BineGpuGplPreRasterDesc abi_desc{};
     bine_gpu_gpl_pre_raster_desc_init(&abi_desc);
     abi_desc.vs_module =
@@ -416,19 +438,23 @@ vk::UniquePipeline GplManager::LinkOptimized(vk::Pipeline vi, vk::Pipeline pre_r
 }
 
 std::shared_ptr<vk::UniquePipeline> GplManager::FindOptimized(const GplFullPipelineKey& key) const {
-    const std::size_t shard_idx = GplFullPipelineKeyHash{}(key) % NumShards;
+    GplFullPipelineKey eff = key;
+    if (IsEds3PreRasterEnabled()) {
+        NormalizePreRasterKeyEds3(eff.pr);
+    }
+    const std::size_t shard_idx = GplFullPipelineKeyHash{}(eff) % NumShards;
     const auto& shard = opt_shards_[shard_idx];
     std::shared_ptr<vk::UniquePipeline> found;
     {
         std::shared_lock lock(shard.mutex);
-        const auto it = shard.map.find(key);
+        const auto it = shard.map.find(eff);
         if (it == shard.map.end()) {
             return nullptr;
         }
         found = it->second;
     }
     if (found && handle_ != nullptr) {
-        const BineGpuGplFullPipelineKey abi_key = ToAbiFullKey(key);
+        const BineGpuGplFullPipelineKey abi_key = ToAbiFullKey(eff);
         (void)RenderAbi::RequireRenderApi()->gpl_find_optimized(handle_, &abi_key);
     }
     return found;
@@ -439,16 +465,20 @@ void GplManager::StoreOptimized(const GplFullPipelineKey& key,
     if (!pipe || !*pipe) {
         return;
     }
+    GplFullPipelineKey eff = key;
+    if (IsEds3PreRasterEnabled()) {
+        NormalizePreRasterKeyEds3(eff.pr);
+    }
     const vk::Pipeline raw_handle = **pipe;
     bool inserted = false;
     {
-        const std::size_t shard_idx = GplFullPipelineKeyHash{}(key) % NumShards;
+        const std::size_t shard_idx = GplFullPipelineKeyHash{}(eff) % NumShards;
         auto& shard = opt_shards_[shard_idx];
         std::unique_lock lock(shard.mutex);
-        inserted = shard.map.try_emplace(key, std::move(pipe)).second;
+        inserted = shard.map.try_emplace(eff, std::move(pipe)).second;
     }
     if (inserted && handle_ != nullptr) {
-        const BineGpuGplFullPipelineKey abi_key = ToAbiFullKey(key);
+        const BineGpuGplFullPipelineKey abi_key = ToAbiFullKey(eff);
         RenderAbi::RequireRenderApi()->gpl_store_optimized(
             handle_, &abi_key,
             reinterpret_cast<BineGpuVkPipeline>(static_cast<VkPipeline>(raw_handle)),

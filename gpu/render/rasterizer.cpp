@@ -3557,6 +3557,91 @@ void Rasterizer::OnSubmit(u64 started_stamp) {
     }
 }
 
+namespace {
+struct alignas(64) RastEds3Slot {
+    std::atomic<const DynamicState*> owner{nullptr};
+    u64 cb_epoch{0};
+    vk::PolygonMode poly{vk::PolygonMode::eFill};
+    vk::ProvokingVertexModeEXT prov{vk::ProvokingVertexModeEXT::eFirstVertex};
+    bool clip{true}, neg_one{false}, clamp{false}, valid{false};
+};
+std::array<RastEds3Slot, 64> g_rast_eds3_slots{};
+
+RastEds3Slot* AcquireRastEds3Slot(const DynamicState* ds) noexcept {
+    const std::size_t b = (reinterpret_cast<std::uintptr_t>(ds) >> 6) & 63u;
+    for (std::size_t i = 0; i < 64u; ++i) {
+        auto& s = g_rast_eds3_slots[(b + i) & 63u];
+        const DynamicState* cur = s.owner.load(std::memory_order_acquire);
+        if (cur == ds) return &s;
+        if (cur == nullptr &&
+            (s.owner.compare_exchange_strong(cur, ds, std::memory_order_acq_rel,
+                                             std::memory_order_acquire) || cur == ds)) {
+            return &s;
+        }
+    }
+    return nullptr;
+}
+} // namespace
+
+void Rasterizer::UpdateDynamicStateForDraw(const GraphicsPipeline* bine_pipeline,
+                                           const bool bine_isIndexed,
+                                           DrawBindingContext& bine_ctx) {
+    const bool eds3 = Toggles::GplEds3Enabled() && instance.IsGplEds3Supported();
+    const bool dirty_before = eds3 && scheduler.GetDynamicState().AnyDirty();
+    const u64 upd_before =
+        eds3 ? BbStats::fast_draw_state_updates.load(std::memory_order_relaxed) : 0ull;
+
+    UpdateDynamicStateForDraw(bine_pipeline, bine_isIndexed,
+                              static_cast<const DrawBindingContext&>(bine_ctx));
+    if (!eds3) return;
+
+    const auto& regs = Regs();
+    const vk::PolygonMode poly = GcnToVk::PolygonMode(regs.polygon_control.PolyMode());
+    const vk::ProvokingVertexModeEXT prov =
+        regs.polygon_control.provoking_vtx_last == Gcn::ProvokingVtxLast::Last
+            ? vk::ProvokingVertexModeEXT::eLastVertex
+            : vk::ProvokingVertexModeEXT::eFirstVertex;
+    const bool clip = regs.clipper_control.ZclipEnable();
+    const bool neg_one = (regs.clipper_control.clip_space == Gcn::ClipSpace::MinusWToW);
+    const bool clamp = !regs.depth_render_override.disable_viewport_clamp &&
+                       (!clip || instance.IsDepthClipEnableSupported());
+
+    RastEds3Slot* const s = AcquireRastEds3Slot(&scheduler.GetDynamicState());
+    const u64 ep = scheduler.CommandBufferEpoch();
+    const bool full = (s == nullptr) || !s->valid || (s->cb_epoch != ep) || dirty_before;
+    const bool core_depth =
+        GameVkDirect::StaticsExtEnabled() && !dirty_before &&
+        (Toggles::FastDrawStateModeNow() == Toggles::FastDrawStateMode::Off ||
+         BbStats::fast_draw_state_updates.load(std::memory_order_relaxed) != upd_before);
+
+    if (full || poly != s->poly) {
+        scheduler.Record([poly](vk::CommandBuffer c) { c.setPolygonModeEXT(poly); });
+    }
+    if (full || prov != s->prov) {
+        scheduler.Record([prov](vk::CommandBuffer c) { c.setProvokingVertexModeEXT(prov); });
+    }
+    if (!core_depth) {
+        if (full || clip != s->clip) {
+            scheduler.Record([clip](vk::CommandBuffer c) { c.setDepthClipEnableEXT(clip); });
+        }
+        if (full || neg_one != s->neg_one) {
+            scheduler.Record([neg_one](vk::CommandBuffer c) { c.setDepthClipNegativeOneToOneEXT(neg_one); });
+        }
+        if (full || clamp != s->clamp) {
+            scheduler.Record([clamp](vk::CommandBuffer c) { c.setDepthClampEnableEXT(clamp); });
+        }
+    }
+    if (s != nullptr) {
+        s->cb_epoch = ep;
+        s->poly = poly;
+        s->prov = prov;
+        s->clip = clip;
+        s->neg_one = neg_one;
+        s->clamp = clamp;
+        s->valid = true;
+    }
+}
+
 } // namespace Vulkan
 
 namespace Vulkan {

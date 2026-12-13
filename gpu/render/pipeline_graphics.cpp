@@ -75,7 +75,13 @@ boost::container::static_vector<vk::DynamicState, 32> DynamicStates(const Instan
     if (GameVkDirect::DynamicTopologyEnabled()) {
         states.push_back(State::ePrimitiveTopology);
     }
-    if (GameVkDirect::StaticsExtEnabled()) {
+    if (Toggles::GplEds3Enabled() && instance.IsGplEds3Supported()) {
+        states.push_back(State::ePolygonModeEXT);
+        states.push_back(State::eDepthClampEnableEXT);
+        states.push_back(State::eDepthClipEnableEXT);
+        states.push_back(State::eDepthClipNegativeOneToOneEXT);
+        states.push_back(State::eProvokingVertexModeEXT);
+    } else if (GameVkDirect::StaticsExtEnabled()) {
         if (instance.IsDynamicDepthClipEnableSupported()) {
             states.push_back(State::eDepthClipEnableEXT);
         }
@@ -733,7 +739,7 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         statics_ext && instance.IsDynamicDepthClipNegativeOneToOneSupported();
     const bool dyn_depth_clip = statics_ext && instance.IsDynamicDepthClipEnableSupported();
     const bool dyn_depth_clamp = statics_ext && instance.IsDynamicDepthClampEnableSupported();
-    const GplPreRasterKey pr_key{
+    GplPreRasterKey pr_key{
         .vs_hash = vs_gpl_hash,
         .layout = layout,
         .polygon_mode = GcnToVk::PolygonMode(key.polygon_mode),
@@ -750,6 +756,9 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
                 : (key.depth_clamp_enable &&
                    (!key.depth_clip_enable || instance.IsDepthClipEnableSupported())),
     };
+    if (gpl_manager.IsEds3PreRasterEnabled()) {
+        NormalizePreRasterKeyEds3(pr_key);
+    }
     const GplPreRasterDesc pr_desc{
         .vs_module = modules[kVs],
         .vs_subgroup_size = resolve_subgroup(vk::ShaderStageFlagBits::eVertex, kVs),

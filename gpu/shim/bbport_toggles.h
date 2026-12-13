@@ -37,6 +37,10 @@ inline FastDrawStateMode FastDrawStateModeNow() {
     }();
     return mode;
 }
+inline bool GplEds3Enabled() noexcept {
+    return BB_ENV_CACHED_BOOL("BB_GPL_EDS3", true);
+}
+
 } // namespace Toggles
 
 namespace BbToggle {
