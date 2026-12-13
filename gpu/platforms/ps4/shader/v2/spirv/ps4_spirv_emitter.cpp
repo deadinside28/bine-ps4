@@ -2310,6 +2310,16 @@ bool Ps4SpirvContext::CheckMemorySupported(const Ir::Inst& inst, const Ir::MemIn
                 }
                 return true;
             }
+            if (stage_ == Stage::Compute && (mem.flags & Ir::MemTyped) == 0 &&
+                (mem.kind == Ir::MemKind::BufferLoad || mem.kind == Ir::MemKind::BufferStore) &&
+                !bb_env_off("BB_V2_COMPUTE_FORMATTED")) {
+                if (mem.kind == Ir::MemKind::BufferLoad && (mem.words < 1 || mem.words > 4)) {
+                    return Fail("buffer_form",
+                                "compute formatted load with " + std::to_string(mem.words) +
+                                    " words");
+                }
+                return true;
+            }
             Plan::BufferFormat format;
             std::string detail;
             if (!FormatOfMem(inst, mem, format, detail)) {
