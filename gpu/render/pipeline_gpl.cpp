@@ -1060,8 +1060,15 @@ std::string FormatGplFragmentMissDiag(
             rt_diag && rt_diag->fragment_info && rt_diag->fragment_info->motion_vectors;
         for (const auto& v : scan_rec->variants) {
             if (v.fragment_info && v.fragment_info->motion_vectors == want_motion) {
-                best = &v;
-                break;
+                // The scanner emits both mip variants for the same motion mode.
+                if (!best) {
+                    best = &v;
+                }
+                if (!rt_diag || bb_env_off("BB_GPL_UNIFY_SYNTH") ||
+                    v.ready_info.scene_mip_bias == rt_diag->ready_info.scene_mip_bias) {
+                    best = &v;
+                    break;
+                }
             }
         }
         if (best == nullptr) {
