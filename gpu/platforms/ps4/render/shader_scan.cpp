@@ -496,25 +496,57 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                     return true;
                 };
                 const size_t scan_back = std::min<size_t>(program.code_offset, 512u);
+                const auto record_cs_regs = [&](const u32 cs_regs[7]) -> bool {
+                    std::array<u32, 3> nt{};
+                    if (cs_regs[2] == 0u || ((cs_regs[3] >> 1) & 0x1Fu) > 16u ||
+                        !valid_threads(cs_regs[4], cs_regs[5], cs_regs[6], nt)) {
+                        return false;
+                    }
+                    program.compute_num_thread = nt;
+                    program.has_compute_num_thread = true;
+                    program.cs_meta = CsShaderMeta{
+                        .compute_pgm_rsrc1 = cs_regs[2],
+                        .compute_pgm_rsrc2 = cs_regs[3],
+                        .num_thread = nt,
+                    };
+                    program.has_cs_meta = true;
+                    return true;
+                };
+                // 0) Compact Shdr CS header ("Shdr", stage byte 8 == 4, header dwords at byte 9).
+                for (size_t back = 52u; back <= scan_back; back += 4u) {
+                    const size_t pos = program.code_offset - back;
+                    if (std::memcmp(data.data() + pos, "Shdr", 4) == 0 &&
+                        data[pos + 8u] == 4u && size_t(data[pos + 9u]) * 4u == back - 16u) {
+                        const size_t common_pos = pos + 16u;
+                        const size_t available = program.code_offset - common_pos;
+                        if (available >= 36u) {
+                            u32 cs_regs[7]{};
+                            std::memcpy(cs_regs, data.data() + common_pos + 8u, sizeof(cs_regs));
+                            if (cs_regs[0] == available && record_cs_regs(cs_regs)) {
+                                break;
+                            }
+                        }
+                    }
+                }
                 // 1) Look for Gnmx::ShaderFileHeader ("SHDR", m_type == 3 for CS) +
                 //    ShaderCommonData (16B) + CsStageRegisters (28B).
-                for (size_t back = 60u; back <= scan_back; back += 4u) {
-                    const size_t pos = program.code_offset - back;
-                    u32 magic = 0;
-                    std::memcpy(&magic, data.data() + pos, sizeof(magic));
-                    if (magic == 0x52444853u && data[pos + 6] == 3u) {
-                        u32 cs_regs[7]{};
-                        std::memcpy(cs_regs, data.data() + pos + 32u, sizeof(cs_regs));
-                        if (valid_threads(cs_regs[4], cs_regs[5], cs_regs[6],
-                                          program.compute_num_thread)) {
-                            program.has_compute_num_thread = true;
-                            break;
+                if (!program.has_cs_meta) {
+                    for (size_t back = 60u; back <= scan_back; back += 4u) {
+                        const size_t pos = program.code_offset - back;
+                        u32 magic = 0;
+                        std::memcpy(&magic, data.data() + pos, sizeof(magic));
+                        if (magic == 0x52444853u && data[pos + 6] == 3u) {
+                            u32 cs_regs[7]{};
+                            std::memcpy(cs_regs, data.data() + pos + 32u, sizeof(cs_regs));
+                            if (record_cs_regs(cs_regs)) {
+                                break;
+                            }
                         }
                     }
                 }
                 // 2) Fallback: raw Gnm::CsShader (ShaderCommonData 16B + CsStageRegisters 28B)
                 //    where ShaderCommonData.m_shaderSize matches program.length.
-                if (!program.has_compute_num_thread) {
+                if (!program.has_cs_meta) {
                     for (size_t back : {size_t{44}, size_t{48}, size_t{64}}) {
                         if (program.code_offset < back) {
                             continue;
@@ -526,10 +558,7 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                         if (shader_size == program.length) {
                             u32 cs_regs[7]{};
                             std::memcpy(cs_regs, data.data() + pos + 16u, sizeof(cs_regs));
-                            if (cs_regs[2] != 0u &&
-                                valid_threads(cs_regs[4], cs_regs[5], cs_regs[6],
-                                              program.compute_num_thread)) {
-                                program.has_compute_num_thread = true;
+                            if (record_cs_regs(cs_regs)) {
                                 break;
                             }
                         }
@@ -547,7 +576,8 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                     u32 common_dw0 = 0;
                     std::memcpy(&common_dw0, data.data() + common_pos, sizeof(common_dw0));
                     const u32 shader_size = common_dw0 & 0x007FFFFFu;
-                    if (compact ? shader_size != offset + BlockSize : shader_size != program.length) {
+                    if (compact ? (shader_size < offset + BlockSize || shader_size > offset + 64u)
+                                : shader_size != program.length) {
                         return false;
                     }
                     const u32 num_usage_slots = (common_dw0 >> 24) & 0xFFu;
@@ -658,7 +688,8 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                     std::memcpy(&common_dw0, data.data() + common_pos, sizeof(common_dw0));
                     const u32 shader_size = common_dw0 & 0x007FFFFFu;
                     // Compact Shdr includes padding, usage data and OrbShdr in shader_size.
-                    if (compact ? shader_size != offset + BlockSize : shader_size != length) {
+                    if (compact ? (shader_size < offset + BlockSize || shader_size > offset + 64u)
+                                : shader_size != length) {
                         return false;
                     }
                     const u32 num_usage_slots = common_dw0 >> 24;

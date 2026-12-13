@@ -183,8 +183,10 @@ struct ScannedProgram {
     std::vector<u32> code;
     std::array<u32, 3> compute_num_thread{64u, 1u, 1u};
     bool has_compute_num_thread = false;
+    bool has_cs_meta = false;
     bool has_vs_meta = false;
     bool has_ps_meta = false;
+    BbShaderScan::CsShaderMeta cs_meta{};
     BbShaderScan::VsShaderMeta vs_meta{};
     BbShaderScan::PsShaderMeta ps_meta{};
 };
@@ -219,8 +221,10 @@ void CollectProgramVisitor(void* context, const BbShaderScan::Program& program,
         .code = std::move(words),
         .compute_num_thread = program.compute_num_thread,
         .has_compute_num_thread = program.has_compute_num_thread,
+        .has_cs_meta = program.has_cs_meta,
         .has_vs_meta = program.has_vs_meta,
         .has_ps_meta = program.has_ps_meta,
+        .cs_meta = program.cs_meta,
         .vs_meta = program.vs_meta,
         .ps_meta = program.ps_meta,
     });
@@ -1080,6 +1084,8 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 (unify_synth && prog.has_vs_meta) ? &prog.vs_meta : nullptr;
             const BbShaderScan::PsShaderMeta* ps_meta_ptr =
                 (unify_synth && prog.has_ps_meta) ? &prog.ps_meta : nullptr;
+            const BbShaderScan::CsShaderMeta* cs_meta_ptr =
+                (unify_synth && prog.has_cs_meta) ? &prog.cs_meta : nullptr;
             const u32 active_mrt_mask =
                 (prog.stage == GcnV2::Spirv::Stage::Fragment)
                     ? SynthesizeFragmentActiveMrtMask(*cached->front)
@@ -1291,7 +1297,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                     *cached, profile, ready_info,
                     prog.has_compute_num_thread ? std::optional{prog.compute_num_thread}
                                                 : std::nullopt,
-                    vs_meta_ptr, ps_meta_ptr, false);
+                    vs_meta_ptr, ps_meta_ptr, false, cs_meta_ptr);
                 if (res.ok && !res.spirv.empty()) {
                     if (prog.stage == GcnV2::Spirv::Stage::Vertex && res.vertex_info.has_value()) {
                         const GcnV2::Spirv::VertexStageInfo base_vs_info = *res.vertex_info;
@@ -1361,6 +1367,52 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                 emit_nfmt_variant(Gcn::NumberFormat::Sint);
                                 if (base_vs_info.attributes.size() <= 2u) {
                                     emit_nfmt_variant(Gcn::NumberFormat::Float);
+                                }
+                            }
+                            bool has_zero_w_swz = false;
+                            for (const auto& attr : base_vs_info.attributes) {
+                                if (attr.swizzle.array[3] == Gcn::CompSwizzle::Zero) {
+                                    has_zero_w_swz = true;
+                                    break;
+                                }
+                            }
+                            if (has_zero_w_swz) {
+                                const u32 ud_mask = ComputeEntryUserDataMask(*cached->front);
+                                GcnV2::Spirv::VertexStageInfo alt_vs = base_vs_info;
+                                for (auto& attr : alt_vs.attributes) {
+                                    if (attr.swizzle.array[3] == Gcn::CompSwizzle::Zero) {
+                                        attr.swizzle.array[3] = Gcn::CompSwizzle::Alpha;
+                                    }
+                                }
+                                GcnV2::TranslateOptions v_opts{};
+                                v_opts.subgroup_size = res.subgroup_size;
+                                v_opts.user_data_binding = kUserDataBindingVertex;
+                                v_opts.user_data_vertex = true;
+                                v_opts.buffer_offsets = false;
+                                v_opts.program_hash = prog.hash;
+                                v_opts.sparse_page_shift = profile.sparse_page_shift;
+                                v_opts.ready = &res.ready_info;
+                                v_opts.user_data_mask = ud_mask;
+                                if (BinePs4::StageHashUtil::CanonicalStateWanted()) {
+                                    v_opts.float_modes = &res.float_modes;
+                                }
+                                v_opts.vertex = &alt_vs;
+                                v_opts.exports = &alt_vs.exports;
+                                GcnV2::Translation tr = GcnV2::Translate(
+                                    *cached->front, GcnV2::Spirv::Stage::Vertex, v_opts);
+                                if (tr.ok && !tr.spirv.empty()) {
+                                    CanonicalStageCompileResult vres{};
+                                    vres.ok = true;
+                                    vres.stage = GcnV2::Spirv::Stage::Vertex;
+                                    vres.subgroup_size = res.subgroup_size;
+                                    vres.ready_info = res.ready_info;
+                                    vres.float_modes = res.float_modes;
+                                    vres.vertex_info = alt_vs;
+                                    vres.spirv = std::move(tr.spirv);
+                                    vres.translation = std::move(tr);
+                                    u64 vsh = 0;
+                                    u32 vsg = 0;
+                                    (void)emit_vs_result(vres, ready_info, vsh, vsg);
                                 }
                             }
                         }
@@ -1476,6 +1528,97 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                 }
                             }
                         }
+                        // Multi-cubemap fragment shaders (e.g. 2-3 reflection probes) may have
+                        // unused probe slots bound to a 1x1 2D fallback T# at runtime. Precompile
+                        // subset cubemap masks so dummy-2D probe bindings admit Ready and hit GPL.
+                        if (unify_synth) {
+                            std::vector<size_t> cube_indices;
+                            for (size_t ii = 0; ii < res.fragment_info->images.size(); ++ii) {
+                                if (res.fragment_info->images[ii].cube) {
+                                    cube_indices.push_back(ii);
+                                }
+                            }
+                            const size_t k = cube_indices.size();
+                            if (k >= 2u && k <= 3u) {
+                                const u32 ud_mask = ComputeEntryUserDataMask(*cached->front);
+                                const u32 full_mask = (1u << k) - 1u;
+                                for (u32 mask = 0u; mask < full_mask; ++mask) {
+                                    GcnV2::Spirv::FragmentStageInfo sub_fs = *res.fragment_info;
+                                    sub_fs.images.clear();
+                                    for (size_t ii = 0; ii < res.fragment_info->images.size(); ++ii) {
+                                        const auto& img = res.fragment_info->images[ii];
+                                        if (!img.cube) {
+                                            sub_fs.images.push_back(img);
+                                            continue;
+                                        }
+                                        const auto pos = std::find(cube_indices.begin(),
+                                                                   cube_indices.end(), ii);
+                                        const u32 bit = u32(pos - cube_indices.begin());
+                                        if (((mask >> bit) & 1u) != 0u) {
+                                            sub_fs.images.push_back(img);
+                                        }
+                                    }
+                                    GcnV2::TranslateOptions c_opts{};
+                                    c_opts.subgroup_size = res.subgroup_size;
+                                    c_opts.user_data_binding = kUserDataBindingFragment;
+                                    c_opts.user_data_vertex = false;
+                                    c_opts.buffer_offsets = false;
+                                    c_opts.program_hash = prog.hash;
+                                    c_opts.sparse_page_shift = profile.sparse_page_shift;
+                                    c_opts.ready = &res.ready_info;
+                                    c_opts.user_data_mask = ud_mask;
+                                    if (BinePs4::StageHashUtil::CanonicalStateWanted()) {
+                                        c_opts.float_modes = &res.float_modes;
+                                    }
+                                    c_opts.fragment = &sub_fs;
+                                    c_opts.bindless = false;
+                                    GcnV2::Translation ctr = GcnV2::Translate(
+                                        *cached->front, GcnV2::Spirv::Stage::Fragment, c_opts);
+                                    if (ctr.ok && !ctr.spirv.empty()) {
+                                        CanonicalStageCompileResult cres{};
+                                        cres.ok = true;
+                                        cres.stage = GcnV2::Spirv::Stage::Fragment;
+                                        cres.subgroup_size = res.subgroup_size;
+                                        cres.ready_info = res.ready_info;
+                                        cres.float_modes = res.float_modes;
+                                        cres.fragment_info = sub_fs;
+                                        cres.spirv = std::move(ctr.spirv);
+                                        cres.translation = std::move(ctr);
+                                        u64 csh = 0;
+                                        u32 csg = 0;
+                                        (void)emit_fs_result(cres, ready_info, csh, csg);
+                                        if (CanSynthesizeMotionVariant(
+                                                *cached->front, GcnV2::Spirv::Stage::Fragment,
+                                                nullptr, &sub_fs)) {
+                                            GcnV2::Spirv::FragmentStageInfo sub_mot = sub_fs;
+                                            sub_mot.motion_vectors = true;
+                                            GcnV2::Spirv::ReadyInfo mot_ready = res.ready_info;
+                                            mot_ready.allow_motion = true;
+                                            GcnV2::TranslateOptions m_opts = c_opts;
+                                            m_opts.ready = &mot_ready;
+                                            m_opts.fragment = &sub_mot;
+                                            GcnV2::Translation mtr = GcnV2::Translate(
+                                                *cached->front, GcnV2::Spirv::Stage::Fragment,
+                                                m_opts);
+                                            if (mtr.ok && !mtr.spirv.empty()) {
+                                                CanonicalStageCompileResult mres{};
+                                                mres.ok = true;
+                                                mres.stage = GcnV2::Spirv::Stage::Fragment;
+                                                mres.subgroup_size = res.subgroup_size;
+                                                mres.ready_info = mot_ready;
+                                                mres.float_modes = res.float_modes;
+                                                mres.fragment_info = sub_mot;
+                                                mres.spirv = std::move(mtr.spirv);
+                                                mres.translation = std::move(mtr);
+                                                u64 msh = 0;
+                                                u32 msg = 0;
+                                                (void)emit_fs_result(mres, mot_ready, msh, msg);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         // 5+ MRT G-buffer fragment shaders switch to scene_mip_bias=true once an
                         // upscaled scene target activates during gameplay.
                         if (unify_synth && std::popcount(active_mrt_mask) >= 5 &&
@@ -1493,13 +1636,40 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                res.compute_info.has_value()) {
                         if (options.compile_compute) {
                             spirv_compiled.fetch_add(1, std::memory_order_relaxed);
-                            u64 sh = SplitMix64(u64(res.compute_info->user_data_dwords) ^
-                                                (u64(res.subgroup_size) << 32));
+                            const auto& ci = *res.compute_info;
+                            // Exact ShaderV2Compute::TryStage state hash (v2_bind_compute.cpp).
+                            u64 sh = BinePs4::HashCombine(u64(ci.user_data_dwords),
+                                                          u64(res.subgroup_size));
                             for (u32 i = 0; i < 3; ++i) {
-                                sh = SplitMix64(sh ^ u64(res.compute_info->num_thread[i]) ^
-                                                (u64(i + 1u) << 40));
+                                sh = BinePs4::HashCombine(
+                                    sh, u64(ci.num_thread[i]) | (u64(ci.tgid_enable[i]) << 32));
                             }
-                            sh = SplitMix64(sh ^ u64(res.compute_info->lds_size));
+                            sh = BinePs4::HashCombine(sh, u64(ci.lds_size));
+                            sh = BinePs4::HashCombine(
+                                sh, u64(BinePs4::StageInfoSerdes::PackFloatModeFlags(
+                                        ci.float_modes)));
+                            sh = BinePs4::HashCombine(sh, 0ull); // FormatSalt (unformatted default)
+                            sh = BinePs4::HashCombine(sh, 0ull); // TableFormatsState
+                            for (const auto& image : ci.images) {
+                                sh = BinePs4::HashCombine(
+                                    sh, u64(image.slot) | (u64(u32(image.dim)) << 8) |
+                                            (u64(image.arrayed) << 12) | (u64(image.cube) << 13) |
+                                            (u64(u32(image.sample)) << 14) |
+                                            (u64(u32(image.format)) << 16) |
+                                            (u64(image.is_srgb) << 20) |
+                                            (u64(image.single_mip) << 21) |
+                                            (u64(image.storage_swizzle) << 24));
+                            }
+                            for (const auto& sampler : ci.samplers) {
+                                sh = BinePs4::HashCombine(
+                                    sh, u64(sampler.slot) |
+                                            (u64(sampler.force_unnormalized) << 32) |
+                                            (u64(sampler.force_degamma) << 33));
+                            }
+                            sh = BinePs4::HashCombine(sh, ci.paged_buffer_mask);
+                            sh = BinePs4::HashCombine(
+                                sh, u64(ci.sparse_page_shift) |
+                                        (u64(ci.is_buffer_copy_shader) << 32));
                             has_canonical = true;
                             canonical_sh = sh;
                             canonical_sg = res.subgroup_size;

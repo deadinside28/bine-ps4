@@ -197,7 +197,8 @@ struct VgprMask256 {
 /// (and Phi/Select value arms under BB_GPL_UNIFY_SYNTH=1) so we can distinguish FragCoord (float)
 /// from FrontFacing (int/bool) and Float vs Uint vertex attributes, plus exact Entry VGPR liveness.
 std::unordered_map<u32, u8> AnalyzeEntryVgprUses(const GcnV2::Ps4Abi::IrProgram& ir,
-                                                 VgprMask256* out_live_vgprs = nullptr) {
+                                                 VgprMask256* out_live_vgprs = nullptr,
+                                                 VgprMask256* out_direct_vgprs = nullptr) {
     const bool unify = UnifySynthEnabled();
     const u32 val_count = ir.ValueCount();
     const u32 block_count = ir.BlockCount();
@@ -362,13 +363,39 @@ std::unordered_map<u32, u8> AnalyzeEntryVgprUses(const GcnV2::Ps4Abi::IrProgram&
         return vgpr_classes;
     }
 
+    if (out_direct_vgprs != nullptr) {
+        *out_direct_vgprs = {};
+    }
+    std::vector<VgprMask256> direct_masks(val_count);
     std::vector<VgprMask256> val_masks(val_count);
     for (u32 vid = 0; vid < val_count; ++vid) {
         const auto val = ir.Value(vid);
         if (val.kind == GcnV2::Ps4Abi::ValueKind::Entry && val.var != GcnV2::Ps4Abi::NoVar) {
             const u16 v = u16(val.var);
             if (GcnV2::Ir::GcnReg::IsVgpr(v)) {
-                val_masks[vid].Set(GcnV2::Ir::GcnReg::VgprIndex(v));
+                const u32 vgpr_idx = GcnV2::Ir::GcnReg::VgprIndex(v);
+                direct_masks[vid].Set(vgpr_idx);
+                val_masks[vid].Set(vgpr_idx);
+            }
+        }
+    }
+
+    bool direct_changed = true;
+    while (direct_changed) {
+        direct_changed = false;
+        for (u32 bi = 0; bi < block_count; ++bi) {
+            const u32 inst_count = ir.Block(bi).inst_count;
+            for (u32 ii = 0; ii < inst_count; ++ii) {
+                const auto inst = ir.Inst(bi, ii);
+                const auto args = ir.Args(inst);
+                if (inst.result == GcnV2::Ps4Abi::NoValue || inst.result >= val_count ||
+                    args.empty()) {
+                    continue;
+                }
+                using Op = GcnV2::Ps4Abi::Op;
+                if ((inst.op == Op::Copy || inst.op == Op::Bitcast) && args[0] < val_count) {
+                    direct_changed |= direct_masks[inst.result].OrWith(direct_masks[args[0]]);
+                }
             }
         }
     }
@@ -424,7 +451,8 @@ std::unordered_map<u32, u8> AnalyzeEntryVgprUses(const GcnV2::Ps4Abi::IrProgram&
         }
     };
 
-    std::unordered_map<u32, u8> vgpr_classes;
+    std::unordered_map<u32, u8> direct_classes;
+    std::unordered_map<u32, u8> merged_classes;
     for (u32 bi = 0; bi < block_count; ++bi) {
         const u32 inst_count = ir.Block(bi).inst_count;
         for (u32 ii = 0; ii < inst_count; ++ii) {
@@ -432,19 +460,51 @@ std::unordered_map<u32, u8> AnalyzeEntryVgprUses(const GcnV2::Ps4Abi::IrProgram&
             const auto args = ir.Args(inst);
             if ((inst.op == GcnV2::Ps4Abi::Op::Select ||
                  inst.op == GcnV2::Ps4Abi::Op::LaneSelect) &&
-                !args.empty() && args[0] < val_count && !val_masks[args[0]].Empty()) {
-                add_mask_class(vgpr_classes, val_masks[args[0]], u8(ValueUseClass::Int));
+                !args.empty() && args[0] < val_count) {
+                if (!direct_masks[args[0]].Empty()) {
+                    add_mask_class(direct_classes, direct_masks[args[0]], u8(ValueUseClass::Int));
+                    if (out_direct_vgprs != nullptr) {
+                        out_direct_vgprs->OrWith(direct_masks[args[0]]);
+                    }
+                }
+                if (!val_masks[args[0]].Empty()) {
+                    add_mask_class(merged_classes, val_masks[args[0]], u8(ValueUseClass::Int));
+                }
                 continue;
+            }
+            if (out_direct_vgprs != nullptr && inst.op != GcnV2::Ps4Abi::Op::Copy &&
+                inst.op != GcnV2::Ps4Abi::Op::Bitcast && inst.op != GcnV2::Ps4Abi::Op::Select &&
+                inst.op != GcnV2::Ps4Abi::Op::LaneSelect) {
+                for (const u32 arg : args) {
+                    if (arg < val_count && !direct_masks[arg].Empty()) {
+                        out_direct_vgprs->OrWith(direct_masks[arg]);
+                    }
+                }
             }
             const u8 cls = ClassifyOpUse(inst, true);
             if (cls == 0) {
                 continue;
             }
             for (const u32 arg : args) {
-                if (arg < val_count && !val_masks[arg].Empty()) {
-                    add_mask_class(vgpr_classes, val_masks[arg], cls);
+                if (arg < val_count) {
+                    if (!direct_masks[arg].Empty()) {
+                        add_mask_class(direct_classes, direct_masks[arg], cls);
+                    }
+                    if (!val_masks[arg].Empty()) {
+                        add_mask_class(merged_classes, val_masks[arg], cls);
+                    }
                 }
             }
+        }
+    }
+    // Prefer direct (Copy/Bitcast-only) consumer classification when available so Phi/LaneSelect
+    // merges from later scratch reuse of the same VGPR number never pollute an integer attribute
+    // with Float.
+    std::unordered_map<u32, u8> vgpr_classes = std::move(direct_classes);
+    for (const auto& [vgpr, cls] : merged_classes) {
+        auto [it, inserted] = vgpr_classes.try_emplace(vgpr, cls);
+        if (!inserted && it->second == 0u) {
+            it->second = cls;
         }
     }
     if (out_live_vgprs != nullptr) {
@@ -526,7 +586,8 @@ bool IsCubeIdSelectPattern(const GcnV2::Ps4Abi::IrProgram& ir, u32 value_id, boo
 void SynthesizeImageAndSamplerSpecs(
     const GcnV2::FrontEnd& front,
     std::vector<GcnV2::Spirv::ImageSpecialization>& out_images,
-    std::vector<GcnV2::Spirv::SamplerSpecialization>& out_samplers) {
+    std::vector<GcnV2::Spirv::SamplerSpecialization>& out_samplers,
+    bool is_compute = false) {
     out_images.clear();
     out_samplers.clear();
     const auto& ir = front.ir;
@@ -561,32 +622,60 @@ void SynthesizeImageAndSamplerSpecs(
         }
     }
 
-    const auto is_defined_coord = [&](u32 value_id) -> bool {
-        for (u32 depth = 0; depth < 8u; ++depth) {
-            if (value_id == GcnV2::Ps4Abi::NoValue || value_id >= ir.ValueCount()) {
-                return false;
-            }
-            const auto val = ir.Value(value_id);
-            if (val.kind == GcnV2::Ps4Abi::ValueKind::Phi) {
-                return true;
-            }
-            if (val.kind != GcnV2::Ps4Abi::ValueKind::Inst ||
-                val.block == GcnV2::Ps4Abi::NoBlock) {
-                return false;
-            }
-            const auto ci = ir.Inst(val.block, val.index);
-            using Op = GcnV2::Ps4Abi::Op;
-            if ((ci.op == Op::Bitcast || ci.op == Op::Copy) && !ir.Args(ci).empty()) {
-                value_id = ir.Args(ci)[0];
-                continue;
-            }
-            return true;
-        }
-        return true;
-    };
-
     const u32 block_count = ir.BlockCount();
     const u32 mem_count = ir.MemCount();
+    const u32 val_count = ir.ValueCount();
+    std::vector<bool> slot_resinfo_z(plan.resources.size(), false);
+    if (unify) {
+        std::vector<u8> val_used(val_count, 0u);
+        for (u32 bi = 0; bi < block_count; ++bi) {
+            const auto blk = ir.Block(bi);
+            if (blk.branch_cond != GcnV2::Ps4Abi::NoValue && blk.branch_cond < val_count) {
+                val_used[blk.branch_cond] = 1u;
+            }
+            for (u32 pi = 0; pi < blk.phi_count; ++pi) {
+                for (const u32 inc : ir.Incoming(ir.Phi(bi, pi))) {
+                    if (inc != GcnV2::Ps4Abi::NoValue && inc < val_count) {
+                        val_used[inc] = 1u;
+                    }
+                }
+            }
+            for (u32 ii = 0; ii < blk.inst_count; ++ii) {
+                for (const u32 a : ir.Args(ir.Inst(bi, ii))) {
+                    if (a != GcnV2::Ps4Abi::NoValue && a < val_count) {
+                        val_used[a] = 1u;
+                    }
+                }
+            }
+        }
+        // Detect 3D volume/LUT textures without false positives on 2D samples: a non-array,
+        // non-cube image slot whose IMAGE_GET_RESINFO depth result (word == 2, .z) is consumed.
+        for (u32 bi = 0; bi < block_count; ++bi) {
+            const u32 inst_count = ir.Block(bi).inst_count;
+            for (u32 ii = 0; ii < inst_count; ++ii) {
+                const auto inst = ir.Inst(bi, ii);
+                if (!GcnV2::Ps4Abi::IsMemoryOp(inst.op) || inst.imm >= mem_count ||
+                    inst.imm >= plan.node_slots.size() ||
+                    inst.result == GcnV2::Ps4Abi::NoValue || inst.result >= val_count ||
+                    val_used[inst.result] == 0u) {
+                    continue;
+                }
+                const auto mem = ir.Mem(inst.imm);
+                if (mem.kind == GcnV2::Ps4Abi::MemKind::ImageQuery &&
+                    mem.image_query_op == GcnV2::Ps4Abi::ImageQueryOp::ResInfo &&
+                    mem.word == 2u) {
+                    const u32 slot = plan.node_slots[inst.imm];
+                    if (slot != GcnV2::Plan::NoSlot) {
+                        if (const auto res_it = slot_to_res_idx.find(slot);
+                            res_it != slot_to_res_idx.end()) {
+                            slot_resinfo_z[res_it->second] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for (u32 bi = 0; bi < block_count; ++bi) {
         const u32 inst_count = ir.Block(bi).inst_count;
         for (u32 ii = 0; ii < inst_count; ++ii) {
@@ -618,8 +707,6 @@ void SynthesizeImageAndSamplerSpecs(
             }
             const u32 coord_words = mem.address_words - mod_words;
             const auto args = ir.Args(inst);
-            const u32 u_coord_idx = mem.address_arg + mod_words;
-            const u32 v_coord_idx = mem.address_arg + mod_words + 1u;
             const u32 third_coord_idx = mem.address_arg + mod_words + 2u;
             if (unify) {
                 const bool is_arrayed =
@@ -628,10 +715,7 @@ void SynthesizeImageAndSamplerSpecs(
                     IsCubeIdSelectPattern(ir, args[third_coord_idx], true)) {
                     slot_cube[res_idx] = true;
                 } else if (!slot_cube[res_idx] && !is_arrayed &&
-                           (coord_words == 3 ||
-                            (mem.kind == GcnV2::Ps4Abi::MemKind::ImageSample &&
-                             mem.image_mods == 0 && third_coord_idx < args.size() &&
-                             is_defined_coord(args[third_coord_idx])))) {
+                           (coord_words == 3 || slot_resinfo_z[res_idx])) {
                     slot_3d[res_idx] = true;
                 }
             } else if (coord_words == 3) {
@@ -652,7 +736,8 @@ void SynthesizeImageAndSamplerSpecs(
         }
         const bool is_cube = slot_cube[i];
         const bool is_3d = !is_cube && slot_3d[i];
-        if (!is_cube && !is_3d) {
+        const bool is_cs_atomic = is_compute && (res.usage & GcnV2::Plan::UsageAtomic) != 0;
+        if (!is_cube && !is_3d && !is_cs_atomic) {
             continue;
         }
         GcnV2::Spirv::ImageSpecialization spec{};
@@ -662,6 +747,10 @@ void SynthesizeImageAndSamplerSpecs(
         spec.arrayed = unify ? (!is_3d && (is_cube || (res.usage & GcnV2::Plan::UsageArray) != 0))
                              : (!is_3d && ((res.usage & GcnV2::Plan::UsageArray) != 0));
         spec.cube = is_cube;
+        if (is_cs_atomic) {
+            spec.sample = GcnV2::Spirv::ImageSampleClass::UInt;
+            spec.format = GcnV2::Spirv::ImageFormatClass::R32Uint;
+        }
         out_images.push_back(spec);
     }
 }
@@ -909,7 +998,8 @@ GcnV2::Spirv::FragmentStageInfo SynthesizeCanonicalFragmentStageInfo(
     }
 
     VgprMask256 live_vgprs{};
-    const auto vgpr_uses = AnalyzeEntryVgprUses(front.ir, &live_vgprs);
+    VgprMask256 direct_vgprs{};
+    const auto vgpr_uses = AnalyzeEntryVgprUses(front.ir, &live_vgprs, &direct_vgprs);
 
     if (unify && ps_meta != nullptr) {
         const u32 addr = ps_meta->spi_ps_input_addr;
@@ -1164,7 +1254,8 @@ GcnV2::Spirv::VertexStageInfo SynthesizeCanonicalVertexStageInfo(
     out.clip_distance_emulation = profile.needs_clip_distance_emulation;
 
     VgprMask256 live_vgprs{};
-    const auto vgpr_uses = AnalyzeEntryVgprUses(front.ir, &live_vgprs);
+    VgprMask256 direct_vgprs{};
+    const auto vgpr_uses = AnalyzeEntryVgprUses(front.ir, &live_vgprs, &direct_vgprs);
     const auto infer_attr_nfmt = [&](u32 base_vgpr, u32 count) -> Gcn::NumberFormat {
         bool any_float = false;
         bool any_int = false;
@@ -1198,6 +1289,12 @@ GcnV2::Spirv::VertexStageInfo SynthesizeCanonicalVertexStageInfo(
                     attr.number_format = infer_attr_nfmt(sem.vgpr, sem.size_in_elements);
                     attr.number_conversion = Gcn::NumberConversion::None;
                     attr.swizzle = Gcn::IdentityMapping;
+                    if (sem.size_in_elements <= 3u &&
+                        (attr.number_format == Gcn::NumberFormat::Sint ||
+                         attr.number_format == Gcn::NumberFormat::Uint) &&
+                        live_vgprs.Test(sem.vgpr + 3u) && !direct_vgprs.Test(sem.vgpr + 3u)) {
+                        attr.swizzle.array[3] = Gcn::CompSwizzle::Zero;
+                    }
                     out.attributes.push_back(attr);
                 }
             } else {
@@ -1242,9 +1339,11 @@ GcnV2::Spirv::VertexStageInfo SynthesizeCanonicalVertexStageInfo(
             return vgpr < owner_attr.size() && owner_attr[vgpr] == ~0u && live_vgprs.Test(vgpr);
         };
         if (canonical_vi) {
-            const bool live_v1 = max_sys_vgprs >= 1u && sys_live(1u);
-            const bool live_v2 = max_sys_vgprs >= 2u && sys_live(2u);
-            const bool live_v3 = max_sys_vgprs >= 3u && sys_live(3u);
+            // Gnmx patches SPI_SHADER_PGM_RSRC1_VS.vgpr_comp_cnt at fetch-shader bind time when
+            // v1..v3 (e.g. v3 InstanceId) is read, even if the offline Shdr header stores 0.
+            const bool live_v1 = sys_live(1u);
+            const bool live_v2 = sys_live(2u);
+            const bool live_v3 = sys_live(3u);
             out.num_input_vgprs = live_v3 ? 3u : live_v2 ? 2u : live_v1 ? 1u : 0u;
             // PS4 hardware/GNM default VGT_INSTANCE_STEP_RATE_0/1 is 1.
             out.step_rate_0 = live_v1 ? 1u : 0u;
@@ -1321,53 +1420,82 @@ GcnV2::Spirv::VertexStageInfo SynthesizeCanonicalVertexStageInfo(
 
 GcnV2::Spirv::ComputeInfo SynthesizeCanonicalComputeInfo(
     const GcnV2::FrontEnd& front, std::span<const u32> code,
-    std::optional<std::array<u32, 3>> num_thread_override) {
+    std::optional<std::array<u32, 3>> num_thread_override,
+    const BbShaderScan::CsShaderMeta* cs_meta,
+    const Shader::Profile* profile, u64 program_hash) {
     (void)code;
     GcnV2::Spirv::ComputeInfo out{};
-    out.num_thread = num_thread_override.value_or(std::array<u32, 3>{64u, 1u, 1u});
-    out.tgid_enable = {true, true, true};
-
-    u32 max_ud = 0;
-    const u32 val_count = front.ir.ValueCount();
-    for (u32 vid = 0; vid < val_count; ++vid) {
-        const auto val = front.ir.Value(vid);
-        if (val.kind != GcnV2::Ps4Abi::ValueKind::Entry || val.var == GcnV2::Ps4Abi::NoVar) {
-            continue;
+    if (profile != nullptr) {
+        out.sparse_page_shift = profile->sparse_page_shift;
+        out.bda_pagetable_binding = Shader::AbiV2::BdaPageTableBinding;
+        out.is_buffer_copy_shader =
+            profile->buffer_copy_shader_hash != 0 &&
+            program_hash == profile->buffer_copy_shader_hash;
+    }
+    if (cs_meta != nullptr) {
+        out.num_thread = cs_meta->num_thread;
+        const u32 tgid_bits = (cs_meta->compute_pgm_rsrc2 >> 7) & 0x7u;
+        out.tgid_enable = {
+            (tgid_bits & 1u) != 0u,
+            (tgid_bits & 2u) != 0u,
+            (tgid_bits & 4u) != 0u,
+        };
+        out.user_data_dwords = (cs_meta->compute_pgm_rsrc2 >> 1) & 0x1Fu;
+        const u32 lds_dwords = (cs_meta->compute_pgm_rsrc2 >> 15) & 0x1FFu;
+        out.lds_size = lds_dwords * 128u * 4u;
+        if (profile != nullptr) {
+            out.float_modes =
+                SynthesizeStageFloatModes(front.ir, *profile, cs_meta->compute_pgm_rsrc1, true);
         }
-        const u16 v = u16(val.var);
-        if (GcnV2::Ir::GcnReg::IsSgpr(v) && GcnV2::Ir::GcnReg::SgprIndex(v) < 16u) {
-            max_ud = std::max(max_ud, u32(GcnV2::Ir::GcnReg::SgprIndex(v)) + 1u);
+    } else {
+        out.num_thread = num_thread_override.value_or(std::array<u32, 3>{64u, 1u, 1u});
+        out.tgid_enable = {true, true, true};
+
+        u32 max_ud = 0;
+        const u32 val_count = front.ir.ValueCount();
+        for (u32 vid = 0; vid < val_count; ++vid) {
+            const auto val = front.ir.Value(vid);
+            if (val.kind != GcnV2::Ps4Abi::ValueKind::Entry || val.var == GcnV2::Ps4Abi::NoVar) {
+                continue;
+            }
+            const u16 v = u16(val.var);
+            if (GcnV2::Ir::GcnReg::IsSgpr(v) && GcnV2::Ir::GcnReg::SgprIndex(v) < 16u) {
+                max_ud = std::max(max_ud, u32(GcnV2::Ir::GcnReg::SgprIndex(v)) + 1u);
+            }
+        }
+        out.user_data_dwords = max_ud;
+
+        u32 max_lds = 0;
+        bool has_shared = false;
+        const u32 mem_count = front.ir.MemCount();
+        for (u32 mid = 0; mid < mem_count; ++mid) {
+            const auto mem = front.ir.Mem(mid);
+            if (mem.kind != GcnV2::Ps4Abi::MemKind::SharedLoad &&
+                mem.kind != GcnV2::Ps4Abi::MemKind::SharedStore &&
+                mem.kind != GcnV2::Ps4Abi::MemKind::SharedAtomic) {
+                continue;
+            }
+            has_shared = true;
+            const char* raw_name = front.ir.MemName(mem.name);
+            const std::string_view name = raw_name ? std::string_view{raw_name} : std::string_view{};
+            const u32 bytes = GcnV2::Ir::DsElementBytes(name, u8(mem.size));
+            const u32 elem_bytes = bytes != 0u ? bytes : 4u;
+            const u32 end0 = u32(mem.ds_offset0) + elem_bytes;
+            const u32 end1 = (mem.flags & GcnV2::Ps4Abi::MemFlags::MemDual) != 0
+                                 ? (u32(mem.ds_offset1) + elem_bytes)
+                                 : 0u;
+            max_lds = std::max<u32>({max_lds, end0, end1, u32(mem.ds_offset) + elem_bytes});
+        }
+        if (has_shared) {
+            const u32 aligned = (std::max(max_lds, 256u) + 255u) & ~255u;
+            out.lds_size = std::min(aligned, 65536u);
+        }
+        if (profile != nullptr) {
+            out.float_modes = SynthesizeStageFloatModes(front.ir, *profile, 0u, false);
         }
     }
-    out.user_data_dwords = max_ud;
 
-    u32 max_lds = 0;
-    bool has_shared = false;
-    const u32 mem_count = front.ir.MemCount();
-    for (u32 mid = 0; mid < mem_count; ++mid) {
-        const auto mem = front.ir.Mem(mid);
-        if (mem.kind != GcnV2::Ps4Abi::MemKind::SharedLoad &&
-            mem.kind != GcnV2::Ps4Abi::MemKind::SharedStore &&
-            mem.kind != GcnV2::Ps4Abi::MemKind::SharedAtomic) {
-            continue;
-        }
-        has_shared = true;
-        const char* raw_name = front.ir.MemName(mem.name);
-        const std::string_view name = raw_name ? std::string_view{raw_name} : std::string_view{};
-        const u32 bytes = GcnV2::Ir::DsElementBytes(name, u8(mem.size));
-        const u32 elem_bytes = bytes != 0u ? bytes : 4u;
-        const u32 end0 = u32(mem.ds_offset0) + elem_bytes;
-        const u32 end1 = (mem.flags & GcnV2::Ps4Abi::MemFlags::MemDual) != 0
-                             ? (u32(mem.ds_offset1) + elem_bytes)
-                             : 0u;
-        max_lds = std::max<u32>({max_lds, end0, end1, u32(mem.ds_offset) + elem_bytes});
-    }
-    if (has_shared) {
-        const u32 aligned = (std::max(max_lds, 256u) + 255u) & ~255u;
-        out.lds_size = std::min(aligned, 65536u);
-    }
-
-    SynthesizeImageAndSamplerSpecs(front, out.images, out.samplers);
+    SynthesizeImageAndSamplerSpecs(front, out.images, out.samplers, true);
     return out;
 }
 
@@ -1376,7 +1504,7 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
     const GcnV2::Spirv::ReadyInfo& ready_info, u64 program_hash, u32 subgroup_size,
     std::optional<std::array<u32, 3>> compute_num_thread,
     const BbShaderScan::VsShaderMeta* vs_meta, const BbShaderScan::PsShaderMeta* ps_meta,
-    bool force_clip_disabled) {
+    bool force_clip_disabled, const BbShaderScan::CsShaderMeta* cs_meta) {
     CanonicalStageCompileResult res{};
     res.stage = stage;
     res.ready_info = ready_info;
@@ -1395,6 +1523,7 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
         const u32 profile_sg = stage_sg != 0u ? stage_sg : 64u;
         const bool auto_w32 = bb_env_on("BB_V2_AUTO_WAVE32") != 0 &&
                               (stage == GcnV2::Spirv::Stage::Fragment ||
+                               stage == GcnV2::Spirv::Stage::Compute ||
                                (!UnifySynthEnabled() && stage == GcnV2::Spirv::Stage::Vertex));
         if (res.requires_wave64) {
             subgroup_size = 64u;
@@ -1469,9 +1598,11 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
         options.vertex = &*res.vertex_info;
         options.exports = &res.vertex_info->exports;
     } else if (stage == GcnV2::Spirv::Stage::Compute) {
-        res.compute_info =
-            SynthesizeCanonicalComputeInfo(front, front.code, compute_num_thread);
+        res.compute_info = SynthesizeCanonicalComputeInfo(
+            front, front.code, compute_num_thread, cs_meta, &profile, program_hash);
+        res.float_modes = res.compute_info->float_modes;
         options.compute = &*res.compute_info;
+        options.float_modes = &res.float_modes;
         options.ready = nullptr;
     } else {
         res.reason = "unsupported_stage";
@@ -1492,7 +1623,7 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
     const GcnV2::Spirv::ReadyInfo& ready_info,
     std::optional<std::array<u32, 3>> compute_num_thread,
     const BbShaderScan::VsShaderMeta* vs_meta, const BbShaderScan::PsShaderMeta* ps_meta,
-    bool force_clip_disabled) {
+    bool force_clip_disabled, const BbShaderScan::CsShaderMeta* cs_meta) {
     if (cached.front == nullptr) {
         CanonicalStageCompileResult res{};
         res.stage = cached.stage;
@@ -1502,7 +1633,7 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
     return TryCompileCanonicalStageSpirv(*cached.front, cached.stage, profile, ready_info,
                                          cached.code_hash, cached.subgroup_size,
                                          compute_num_thread, vs_meta, ps_meta,
-                                         force_clip_disabled);
+                                         force_clip_disabled, cs_meta);
 }
 
 bool CanSynthesizeMotionVariant(const GcnV2::FrontEnd& front, GcnV2::Spirv::Stage stage,

@@ -379,15 +379,16 @@ void Emitter::CollectCubeMemNodes() {
         if (seeds.empty() || root == NoValue || root >= value_count) {
             return false;
         }
-        std::vector<u32> stack;
-        stack.reserve(32);
+        // BFS (not LIFO DFS) so Op::LaneSelect / Phi merges in divergent blocks inspect the
+        // direct active-lane arm at depth 1 before traversing deep prior register history.
+        std::vector<u32> queue;
+        queue.reserve(64);
         std::unordered_set<u32> visited;
-        visited.reserve(32);
-        stack.push_back(root);
+        visited.reserve(64);
+        queue.push_back(root);
         visited.insert(root);
-        while (!stack.empty() && visited.size() <= 96u) {
-            const u32 v = stack.back();
-            stack.pop_back();
+        for (size_t head = 0; head < queue.size() && visited.size() <= 512u; ++head) {
+            const u32 v = queue[head];
             if (seeds.contains(v)) {
                 return true;
             }
@@ -397,7 +398,7 @@ void Emitter::CollectCubeMemNodes() {
             const auto val = program.Value(v);
             auto push = [&](u32 next) {
                 if (next != NoValue && next < value_count && visited.insert(next).second) {
-                    stack.push_back(next);
+                    queue.push_back(next);
                 }
             };
             if (val.kind == ValueKind::Phi && val.block != NoBlock) {
@@ -417,6 +418,7 @@ void Emitter::CollectCubeMemNodes() {
                 case Op::FFloor:
                 case Op::FCeil:
                 case Op::FTrunc:
+                case Op::FRndNe:
                 case Op::FAdd:
                 case Op::FSub:
                 case Op::FMul:

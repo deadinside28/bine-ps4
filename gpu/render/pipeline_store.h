@@ -131,7 +131,8 @@ constexpr u32 PipelineKeyVersion = 17u;  // 17: ComputePipeline::SerializationSu
 // 48: V2Ready::StageState includes BB_GPL_FS_DYNAMIC_SPEC bit (47) so =1/=0 caches never alias.
 // 49: Exact V_CUBEID_F32 / V_CUBESC/TC cubemap synthesis + sequential VS semantic attribute locations.
 // 50: Op::Copy + IsMemoryOp cubemap/3D synthesis, PA_CL_VS_OUT_CNTL bit 22 VS scan, 1-MRT FS motion.
-constexpr u32 ShaderV2ModuleVersion = 50u;
+// 51: 3D ResInfo.z synthesis (fixes false dim=2), BFS cubemap trace, direct VS attr nfmt + live sys VGPRs, Shdr CS meta.
+constexpr u32 ShaderV2ModuleVersion = 51u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();

@@ -130,17 +130,18 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         if (GameVkDirect::OnDemandAdmitEnabled()) {
             gnm_ready_slot.emplace(BbGnmReady::OnDemandTag{}, liverpool->regs, guest_draw_addr,
                                    submit_stamp);
-            if (!gnm_ready_slot->active && !pipelined && V2Ready::Available() &&
-                V2Ready::HasPendingWork()) {
-                scheduler.PrepareInlinePass();
-                if (scheduler.IsRendering()) {
-                    scheduler.EndRendering();
-                }
-                (void)V2Ready::PreparePass(*this);
-                gnm_ready_slot.emplace(guest_draw_addr, submit_stamp);
-            }
         } else {
             gnm_ready_slot.emplace(guest_draw_addr, submit_stamp);
+        }
+        if (!gnm_ready_slot->active && !pipelined && V2Ready::Available() &&
+            V2Ready::HasPendingWork()) {
+            scheduler.PrepareInlinePass();
+            if (scheduler.IsRendering()) {
+                scheduler.EndRendering();
+            }
+            (void)V2Ready::PreparePass(*this);
+            gnm_ready_slot.emplace(BbGnmReady::OnDemandTag{}, liverpool->regs, guest_draw_addr,
+                                   submit_stamp);
         }
     }
 
