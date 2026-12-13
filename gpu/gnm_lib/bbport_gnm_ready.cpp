@@ -1582,10 +1582,14 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                                       std::span<const u32> ud_span,
                                       u16 ud_lib_mask, u16 valid_ud_mask) {
         static const bool mip_bias_wanted = !bb_env_off("BB_V2_READY_MIP_BIAS");
+        static const bool unified_mip_bias =
+            mip_bias_wanted && !bb_env_off("BB_V2_READY_UNIFIED_MIP_BIAS");
+        const bool active_bias = BinePs4::Ready()->scene_mip_bias_active() != 0;
+        const bool mip_bias_mismatch =
+            active_bias ? !v.uses_scene_mip_bias : (!unified_mip_bias && v.uses_scene_mip_bias);
         if (v.sw_stage == u32(Shader::SwStage::Fragment) &&
             std::popcount(v.mrt_mask & 0xffu) >= 5 &&
-            mip_bias_wanted &&
-            v.uses_scene_mip_bias != (BinePs4::Ready()->scene_mip_bias_active() != 0)) {
+            mip_bias_wanted && mip_bias_mismatch) {
             note_reject(RejectReason::Resolve);
             return;
         }
