@@ -4,6 +4,7 @@
 
 #include <span>
 #include <string>
+#include <vector>
 
 #include "shader/v2/decode/isa.h"
 #include "shader/v2/ps4_core_proxy.h"
@@ -18,7 +19,8 @@ struct BuildError {
 /// Builds SSA over the given CFG/dominance/structured tree (`Ps4Abi::CfgState`) into `out`.
 [[nodiscard]] bool BuildIr(std::span<const GcnV2::Inst> insts, const Ps4Abi::CfgState& cfg,
                            Ps4Abi::IrProgram& out, BuildError* error = nullptr,
-                           bool has_exec_lifts = false);
+                           bool has_exec_lifts = false,
+                           std::vector<u32>* cube_mem_nodes_out = nullptr);
 
 /// Convenience pipeline for decoded GCN instructions.
 [[nodiscard]] bool BuildFromInstructions(std::span<const GcnV2::Inst> insts,

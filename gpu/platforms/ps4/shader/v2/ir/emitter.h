@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -99,10 +100,14 @@ public:
     [[nodiscard]] const IrProgram& Ir() const {
         return program;
     }
+    [[nodiscard]] const std::vector<u32>& CubeMemNodes() const noexcept {
+        return cube_mem_nodes;
+    }
 
 private:
     void RenameBlock(u32 cfg_block);
     void FinishPhis();
+    void CollectCubeMemNodes();
     [[nodiscard]] u64 EntryBits(u32 var) const;
 
     std::span<const GcnV2::Inst> insts;
@@ -129,6 +134,9 @@ private:
     /// it: a value defined in the region does not dominate the code after it.
     bool lane_region_open = false;
     u32 current_pc = 0;
+    std::unordered_set<u32> cube_id_values;
+    std::unordered_set<u32> cube_uv_values;
+    std::vector<u32> cube_mem_nodes;
 };
 
 } // namespace GcnV2::Ir

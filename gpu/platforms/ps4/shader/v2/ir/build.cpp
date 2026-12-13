@@ -13,7 +13,8 @@
 namespace GcnV2::Ir {
 
 bool BuildIr(std::span<const GcnV2::Inst> insts, const Ps4Abi::CfgState& cfg,
-             Ps4Abi::IrProgram& out, BuildError* error, bool has_exec_lifts) {
+             Ps4Abi::IrProgram& out, BuildError* error, bool has_exec_lifts,
+             std::vector<u32>* cube_mem_nodes_out) {
     if (!out.Valid()) {
         out.Reset(&GcnAbiRegisterModel());
     }
@@ -35,6 +36,9 @@ bool BuildIr(std::span<const GcnV2::Inst> insts, const Ps4Abi::CfgState& cfg,
 
     Emitter emitter{insts, cfg, out, has_exec_lifts};
     emitter.Run();
+    if (cube_mem_nodes_out != nullptr) {
+        *cube_mem_nodes_out = emitter.CubeMemNodes();
+    }
     return true;
 }
 

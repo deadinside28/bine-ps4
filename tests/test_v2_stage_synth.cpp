@@ -324,7 +324,7 @@ void TestStageSynth() {
         if (vs_info.attributes.size() == 2u) {
             ExpectEq(vs_info.attributes[0].location, 0u, "attr0 loc == 0");
             ExpectEq(vs_info.attributes[0].dest_vgpr, 4u, "attr0 vgpr == 4");
-            ExpectEq(vs_info.attributes[1].location, 2u, "attr1 loc == 2");
+            ExpectEq(vs_info.attributes[1].location, 1u, "attr1 loc == 1 (sequential)");
             ExpectEq(vs_info.attributes[1].dest_vgpr, 7u, "attr1 vgpr == 7");
         }
         const auto compiled = TryCompileCanonicalStageSpirv(

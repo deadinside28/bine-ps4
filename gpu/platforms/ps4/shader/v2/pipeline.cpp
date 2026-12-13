@@ -135,7 +135,8 @@ bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
         }
     }
     Ir::BuildError ir_error;
-    if (!Ir::BuildIr(insts, out.cfg, out.ir, &ir_error, structured_exec || structured_exec_loop)) {
+    if (!Ir::BuildIr(insts, out.cfg, out.ir, &ir_error, structured_exec || structured_exec_loop,
+                     &out.cube_mem_nodes)) {
         out.reason = "ir";
         out.detail = Trim(ir_error.message);
         return false;

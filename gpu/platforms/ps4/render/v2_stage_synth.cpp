@@ -546,6 +546,21 @@ void SynthesizeImageAndSamplerSpecs(
     std::vector<bool> slot_cube(plan.resources.size(), false);
     std::vector<bool> slot_3d(plan.resources.size(), false);
 
+    if (unify) {
+        for (const u32 mid : front.cube_mem_nodes) {
+            if (mid >= plan.node_slots.size()) {
+                continue;
+            }
+            const u32 slot = plan.node_slots[mid];
+            if (slot == GcnV2::Plan::NoSlot) {
+                continue;
+            }
+            if (const auto res_it = slot_to_res_idx.find(slot); res_it != slot_to_res_idx.end()) {
+                slot_cube[res_it->second] = true;
+            }
+        }
+    }
+
     auto is_cube_uv_bias = [&](u32 value_id) -> bool {
         if (!unify || value_id == GcnV2::Ps4Abi::NoValue || value_id >= ir.ValueCount()) {
             return false;
@@ -1186,7 +1201,7 @@ GcnV2::Spirv::VertexStageInfo SynthesizeCanonicalVertexStageInfo(
                 for (u32 i = 0; i < vs_meta->num_input_semantics; ++i) {
                     const auto& sem = vs_meta->input_semantics[i];
                     GcnV2::Spirv::VertexInputAttribute attr{};
-                    attr.location = sem.semantic;
+                    attr.location = i;
                     attr.dest_vgpr = sem.vgpr;
                     attr.number_format = infer_attr_nfmt(sem.vgpr, sem.size_in_elements);
                     attr.number_conversion = Gcn::NumberConversion::None;

@@ -521,9 +521,9 @@ void TestTaskBCanonicalColorSpecAndStageHashes() {
             *fs_fe, GcnV2::Spirv::Stage::Fragment, profile, ready, 0x2222ull, 64);
         Expect(base_vs.ok && base_fs.ok, "Task B: base canonical VS/FS compile");
 
-        Expect(!Vulkan::ShaderV2::CanSynthesizeMotionVariant(
+        Expect(Vulkan::ShaderV2::CanSynthesizeMotionVariant(
                    *vs_fe, GcnV2::Spirv::Stage::Vertex, &*base_vs.vertex_info, nullptr),
-               "Task B: BB_PRECOMPILE_MOTION_VARIANTS defaults to opt-in (0)");
+               "Task B: BB_PRECOMPILE_MOTION_VARIANTS defaults to targeted auto for Scene3D VS");
 
         {
             ScopedEnv on{"BB_PRECOMPILE_MOTION_VARIANTS", "1"};
