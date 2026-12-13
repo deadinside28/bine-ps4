@@ -697,8 +697,11 @@ bool FillComputeSpecializations(const Shader::Info& info, const GcnV2::Plan::Pla
                       : num_cls == Gcn::NumberClass::Sint
                           ? GcnV2::Spirv::ImageSampleClass::SInt
                           : GcnV2::Spirv::ImageSampleClass::Float;
-        spec.is_srgb = force_degamma && sharp.GetNumberFmt() == Gcn::NumberFormat::Srgb;
-        spec.single_mip = (resource.usage & GcnV2::Plan::UsageGatherLevelZero) != 0 &&
+        const bool unify_compute = ShaderV2::UnifiedComputeWanted();
+        spec.is_srgb =
+            !unify_compute && force_degamma && sharp.GetNumberFmt() == Gcn::NumberFormat::Srgb;
+        spec.single_mip = !ShaderV2::UnifiedImageSpecsWanted() && !unify_compute &&
+                          (resource.usage & GcnV2::Plan::UsageGatherLevelZero) != 0 &&
                           sharp.NumViewLevels(arrayed) == 1u;
         if (GcnV2::Spirv::IsStorageImageUsage(resource)) {
             // The view carries no swizzle for storage use: the module applies the T#'s selects.

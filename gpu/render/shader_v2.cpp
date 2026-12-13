@@ -1234,6 +1234,11 @@ bool UnifiedImageSpecsWanted() {
     return on;
 }
 
+bool UnifiedComputeWanted() {
+    static const bool on = [] { return !bb_env_off("BB_V2_UNIFIED_COMPUTE"); }();
+    return on;
+}
+
 bool ReadyMotionWanted() {
     static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_MOTION"); }();
     return on;

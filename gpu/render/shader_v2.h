@@ -373,6 +373,9 @@ enum class ReadyResourceDetail : u8 {
 /// BB_V2_UNIFIED_IMAGE_SPECS: omit single_mip from v2/Ready image specialization keys.
 [[nodiscard]] bool UnifiedImageSpecsWanted();
 
+/// BB_V2_UNIFIED_COMPUTE: unify compute stage state hashes and specializations.
+[[nodiscard]] bool UnifiedComputeWanted();
+
 /// BB_V2_READY_MOTION: Ready VS/PS and VertexPull modules may carry object motion vectors
 /// (selection.motion) while the recorder supplies the camera and bone/instance descriptors.
 [[nodiscard]] bool ReadyMotionWanted();

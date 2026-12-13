@@ -664,6 +664,9 @@ bool PipelineCache::WarmPrecompiledComputeSpirv(u64 pgm_hash, u64 stage_state_ha
     if (it == v2_modules.end()) {
         return false;
     }
+    ShaderV2Compute::AdoptCachedModule(pgm_hash, stage_state_hash, it->second.module,
+                                       it->second.descriptors, subgroup_size,
+                                       it->second.auto_wave32);
     auto info = std::make_unique<Shader::Info>();
     info->pgm_hash = pgm_hash;
     info->sw_stage = Shader::SwStage::Compute;

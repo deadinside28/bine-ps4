@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (700)
+## Tuning (701)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -769,6 +769,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_TABLE_OPT` | =0 (default 1): revert set-2 table BDA buffer loads and stores to per-dword metadata fetches and unguarded clamped loads instead of single-{base,size} extraction, u32 range/alignment guards, and wide uvec4/uvec2 accesses |
 | `BB_V2_TEX_SET_MEMO` | =0 (default 1): disable whole-stage v2 sampled image and sampler set memoization |
 | `BB_V2_TRACE_LANE_PHI` | =0/1 (default 1): trace VGPR WriteLane/ReadLane spills across Phi, Select/LaneSelect, and uniform SGPR Copy with (value, lane) memoization and depth limit 256; =0 restores legacy TraceLane |
+| `BB_V2_UNIFIED_COMPUTE` | =0/1 (default 1): unify compute stage state hashes and specializations between ShaderScanner and runtime (omit single_mip/is_srgb hash splits, synthesize canonical compute image specs, ensure warm/cold compute precompilation populates ShaderV2Compute and compute_pipelines); =0 restores legacy compute hash |
 | `BB_V2_UNIFIED_IMAGE_SPECS` | =0/1 (default 1): omit runtime single_mip (BB_V2_GATHER_OPT) specialization from v2/Ready image stage state hashes so 1 program serves all mip-level counts with 1 SPIR-V; =0 restores single_mip specialization |
 | `BB_V2_UNIFORM_BINDLESS_PUSH` | =0 (default 1): keep the NonUniform decoration on constant push-block bindless image and sampler indices |
 | `BB_V2_UNIVERSAL_CAMERA` | =1 (default) / 0 / verify: the scene camera comes from the v2 vertex program's motion plan (the matrix its POS0 is built from) in a game without Bloodborne's 864-byte constants; =verify reads both in Bloodborne's G-buffer draws and prints the reprojection error of a frustum between them (Camera verify:), =0 keeps only the constants |

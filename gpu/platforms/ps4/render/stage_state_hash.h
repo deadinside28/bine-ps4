@@ -16,6 +16,11 @@ namespace BinePs4::StageHashUtil {
     return enabled;
 }
 
+[[nodiscard]] inline bool UnifiedComputeWanted() {
+    static const bool enabled = !bb_env_off("BB_V2_UNIFIED_COMPUTE");
+    return enabled;
+}
+
 [[nodiscard]] inline u64 StageHash(u64 pgm_hash, u32 sw_stage, u64 stage_state = 0) noexcept {
     // The outer GPL key uses the runtime combiner. BinePs4::HashCombine mixes stage data differently.
     return ::HashCombine(::HashCombine(pgm_hash, 0x5632000000000000ull | u64(sw_stage)), stage_state);
@@ -55,13 +60,14 @@ namespace BinePs4::StageHashUtil {
     // The module declares the images' dimensions, sampled types and storage-image formats; a
     // dispatch whose T#s differ must not reuse another's module (the cache hit path performs no
     // other format check).
+    const bool unify_compute = UnifiedComputeWanted();
     for (const auto& image : compute.images) {
         state = ::HashCombine(state, u64(image.slot) | (u64(u32(image.dim)) << 8) |
                                        (u64(image.arrayed) << 12) | (u64(image.cube) << 13) |
                                        (u64(u32(image.sample)) << 14) |
                                        (u64(u32(image.format)) << 16) |
-                                       (u64(image.is_srgb) << 20) |
-                                       (u64(image.single_mip) << 21) |
+                                       (unify_compute ? 0ull : (u64(image.is_srgb) << 20)) |
+                                       (unify_compute ? 0ull : (u64(image.single_mip) << 21)) |
                                        (u64(image.storage_swizzle) << 24));
     }
     for (const auto& sampler : compute.samplers) {
