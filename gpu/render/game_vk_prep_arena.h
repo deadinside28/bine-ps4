@@ -526,7 +526,7 @@ void WriteInputMotionParam(u32 slot, u32 motion_param) noexcept;
 /// GPU thread: writes a CE-override BDA into a draw's prep input record, flushes it, and clears
 /// the owning chunk's pre-dispatch mark so PreDispatchReadyChunks runs it.
 void WriteInputCeOverride(u32 slot, u64 ce_override_bda) noexcept;
-inline constexpr u32 kInputMultistageFlag = 1u << 1;
+inline constexpr u32 kInputMultistageFlag = Shader::AbiV2::ReadyGpuPrepInputMultistage;
 
 [[nodiscard]] u64 RowsBaseBda() noexcept;
 [[nodiscard]] u64 MultiRowsBaseBda() noexcept;

@@ -178,7 +178,6 @@ public:
         return ready_multi_draw_;
     }
     void DeclareReadyMultiDraw();
-    void PostProcessMultiDrawSpirv(std::vector<u32>& words) const;
 
 private:
     void Bind(BineShaderSpvBuilderHandle builder) noexcept {
@@ -576,9 +575,6 @@ private:
     bool ready_multi_draw_ = false;
     Sirit::Id ready_md_row_io_var_{};
     Sirit::Id ready_md_row_fn_{};
-    u32 ready_md_push_var_id_ = 0;
-    u32 ready_md_draw_member_const_id_ = 0;
-    u32 ready_md_raw_load_id_ = 0;
     const Ps4Abi::UpscaleHints* upscale_ = nullptr;
 
     std::vector<const ImageSpecialization*> image_specs_;

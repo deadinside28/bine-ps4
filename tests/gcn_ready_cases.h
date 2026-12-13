@@ -2188,7 +2188,7 @@ void TestReadyGpuFlatPrep() {
     ExpectEq(offsetof(ReadyGpuPrepStage, samplers), 1908, "gpu prep sampler slots offset");
     ExpectEq(ReadyGpuPrepStagesOffset, 16, "gpu prep stages offset");
     ExpectEq(ReadyGpuPrepPlanStride, 24576, "gpu prep plan stride");
-    ExpectEq(sizeof(ReadyGpuPrepDispatchPush), 40, "gpu prep dispatch push");
+    ExpectEq(sizeof(ReadyGpuPrepDispatchPush), 56, "gpu prep dispatch push");
     ExpectEq(sizeof(ReadyGpuPrepControl), 32, "gpu prep verify control");
     // Rows: ReadyFlatArgs first, then the user data and packed index halves, then the
     // BB_V2_READY_TYPED_HW pulled-attribute array (704/1856 stay the offsets the module reads).

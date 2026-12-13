@@ -519,7 +519,8 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     std::array<vk::SpecializationMapEntry, Shader::AbiV2::SpecConstantCount> spec_entries{};
     vk::SpecializationInfo fragment_spec{};
     const bool dyn_ready_fs_spec =
-        BbToggle::GplFsDynamicSpec() && UsesReady() && !IsMultiStageReady();
+        BbToggle::GplFsDynamicSpec() && UsesReady() && !IsMultiStageReady() &&
+        V2Ready::GpuFlatPrepUsable();
     if (!dyn_ready_fs_spec && (v2_fragment || Shader::AbiV2::Enabled()) &&
         stages[u32(Shader::SwStage::Fragment)] &&
         stages[u32(Shader::SwStage::Fragment)]->mrt_mask != 0) {
@@ -714,6 +715,11 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     }
     if (IsMultiStageReady()) {
         return refuse("multistage");
+    }
+    // Dynamic GPL libraries omit specialization values. The full Ready push layout
+    // has no draw ID to carry them, so use the specialized monolithic pipeline.
+    if (BbToggle::GplFsDynamicSpec() && !V2Ready::GpuFlatPrepUsable()) {
+        return refuse("no_compact_draw_id");
     }
     if (BbShaderStats::PipelineFlags() != vk::PipelineCreateFlags{}) {
         return refuse("shader_stats");

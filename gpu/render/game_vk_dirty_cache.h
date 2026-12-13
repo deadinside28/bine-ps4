@@ -286,7 +286,7 @@ struct SpanOcclusionCoalescer {
 /// (`BB_GAME_VK_DIRECT_PREP_ROW_CACHE`). Eliminates per-draw `ResolveStagePrograms`, 192-byte
 /// `aux_ud` zeroing on single-stage draws, and 16..40 scalar u16 shift-OR loops on `DrawCache` hits.
 struct CachedPrepRowTemplate {
-    static constexpr u32 kInputMultistageBit = 1u << 1;
+    static constexpr u32 kInputMultistageBit = Shader::AbiV2::ReadyGpuPrepInputMultistage;
 
     bool valid = false;
     bool multistage = false;

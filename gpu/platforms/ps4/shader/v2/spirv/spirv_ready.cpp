@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "shader/abi_v2/ready.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
+#include "shader/abi_v2/spec_constants.h"
 #include "shader/profile.h"
 #include "shader/v2/spirv/ps4_spirv_emitter.h"
 
@@ -497,7 +498,23 @@ Sirit::Id Ps4SpirvContext::ReadyRowBdaInline() {
     const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
     const auto base = ReadyPointer(ReadyCompactWord(10), ReadyCompactWord(11));
-    const auto draw_word = ReadyCompactWord(12);
+    // Resolve the row here for every consumer, including the fragment color fallback.
+    // Only the color decoder may interpret a packed push word as raw export bits.
+    const auto u32_type = T(Basic::U32);
+    const auto draw_word = [&]() -> Sirit::Id {
+        if (ready_multi_draw_) {
+            return stage_ == Stage::Vertex ? module_.OpFunctionCall(u32_type, ready_md_row_fn_)
+                                           : module_.OpLoad(u32_type, ready_md_row_io_var_);
+        }
+        const auto pushed = ReadyCompactWord(12);
+        if (ready_->multistage || bb_env_off("BB_GPL_FS_DYNAMIC_SPEC")) {
+            return pushed;
+        }
+        const auto no_row = ConstU32(Shader::AbiV2::ReadyCompactNoRow);
+        const auto row = module_.OpBitwiseAnd(
+            u32_type, pushed, ConstU32(Shader::AbiV2::DynamicColorSpecRowMask));
+        return module_.OpSelect(u32_type, module_.OpIEqual(b1, pushed, no_row), no_row, row);
+    }();
     const auto draw = module_.OpUConvert(u64_type, draw_word);
     const auto stride = ConstU64(Shader::AbiV2::ReadyGpuRowBytes(
         ready_ != nullptr && ready_->multistage, ready_ != nullptr && ready_->nested_srt));

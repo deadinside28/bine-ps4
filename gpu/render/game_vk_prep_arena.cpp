@@ -234,14 +234,14 @@ bool PrepArenaInitialize(const Instance& instance) {
     if (multistage) {
         std::printf("Game VK direct: prep arena %u slots (%zu B input, %zu B row) + %u multi "
                     "slots (%zu B row, %.2f MiB), inputs at %p\n",
-                    kCapacity, sizeof(ReadyGpuPrepInput), sizeof(ReadyGpuDrawRow),
-                    kMultiPrepCapacity, sizeof(Shader::AbiV2::ReadyGpuMultiDrawRow),
-                    double(u64(kMultiPrepCapacity) * sizeof(Shader::AbiV2::ReadyGpuMultiDrawRow)) /
+                    kCapacity, sizeof(ReadyGpuPrepInput), size_t(single_row_bytes),
+                    kMultiPrepCapacity, size_t(multi_row_bytes),
+                    double(u64(kMultiPrepCapacity) * multi_row_bytes) /
                         (1024.0 * 1024.0),
                     static_cast<void*>(me->inputs->mapped_data.data()));
     } else {
         std::printf("Game VK direct: prep arena %u slots (%zu B input, %zu B row), inputs at %p\n",
-                    kCapacity, sizeof(ReadyGpuPrepInput), sizeof(ReadyGpuDrawRow),
+                    kCapacity, sizeof(ReadyGpuPrepInput), size_t(single_row_bytes),
                     static_cast<void*>(me->inputs->mapped_data.data()));
     }
     return true;
@@ -752,6 +752,8 @@ void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
     }
     const u64 input_base = me->inputs->BufferDeviceAddress();
     const u64 plan_bda = V2Ready::GpuPrepPlanBufferBda();
+    const bool multi = rows_bda == MultiRowsBaseBda();
+    const u32 stride = Shader::AbiV2::ReadyGpuRowBytes(multi, ShaderV2::ReadyNestedSrtWanted());
     cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
     if (ready_set) {
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout,
@@ -776,6 +778,10 @@ void DispatchChunks(vk::CommandBuffer cmd, vk::DescriptorSet ready_set,
             .rows_bda_hi = u32(rows_bda >> 32),
             .num_draws = chunk.count,
             .first_input = chunk.first_slot,
+            .input_capacity = kCapacity,
+            .plan_capacity = V2Ready::GpuPrepPlanCapacity,
+            .row_capacity = multi ? kMultiPrepCapacity : kCapacity,
+            .row_stride = stride,
         };
         cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
         cmd.dispatch((chunk.count + 63) / 64, 1, 1);
@@ -809,6 +815,8 @@ void DispatchSlotListVk(vk::CommandBuffer cmd, vk::DescriptorSet ready_set, u64 
     }
     const u64 input_base = me->inputs->BufferDeviceAddress();
     const u64 plan_bda = V2Ready::GpuPrepPlanBufferBda();
+    const bool multi = rows_bda == MultiRowsBaseBda();
+    const u32 stride = Shader::AbiV2::ReadyGpuRowBytes(multi, ShaderV2::ReadyNestedSrtWanted());
     cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
     if (ready_set) {
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout,
@@ -828,6 +836,10 @@ void DispatchSlotListVk(vk::CommandBuffer cmd, vk::DescriptorSet ready_set, u64 
         .first_input = 0,
         .slot_list_bda_lo = u32(slot_list_bda),
         .slot_list_bda_hi = u32(slot_list_bda >> 32),
+        .input_capacity = kCapacity,
+        .plan_capacity = V2Ready::GpuPrepPlanCapacity,
+        .row_capacity = multi ? kMultiPrepCapacity : kCapacity,
+        .row_stride = stride,
     };
     cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
     cmd.dispatch((count + 63) / 64, 1, 1);
