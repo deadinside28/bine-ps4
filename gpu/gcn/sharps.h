@@ -219,10 +219,20 @@ struct Image {
     }
 
     bool IsCubePlaceholder() const noexcept {
-        return ImageType(type) == ImageType::Color2D && width == 0 && height == 0 &&
-               depth == 0 && base_level == 0 && last_level == 0 && base_array == 0 &&
-               last_array == 0 && GetDataFmt() == DataFormat::Format8_8_8_8 &&
-               (GetNumberFmt() == NumberFormat::Unorm || GetNumberFmt() == NumberFormat::Srgb);
+        const auto img_type = ImageType(type);
+        if (img_type != ImageType::Color2D && img_type != ImageType::Color2DArray) {
+            return false;
+        }
+        if (width != 0 || height != 0 || depth != 0 || base_level != 0 || last_level != 0 ||
+            base_array != 0 || last_array != 0) {
+            return false;
+        }
+        const auto dfmt = GetDataFmt();
+        if (dfmt == DataFormat::FormatInvalid) {
+            return false;
+        }
+        const auto nfmt = GetNumberFmt();
+        return nfmt != NumberFormat::Uint && nfmt != NumberFormat::Sint;
     }
 
     bool IsCube() const noexcept {

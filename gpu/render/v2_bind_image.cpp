@@ -1367,7 +1367,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         Gcn::Image sharp{};
         std::memcpy(&sharp, dwords.data(), sizeof(sharp));
         if (readable && !depth && (resource.usage & GcnV2::Plan::UsageCubeSlot) &&
-            sharp.IsCubePlaceholder()) {
+            sharp.IsCubePlaceholder() && texture_cache.CubeDummyView()) {
             const auto view = texture_cache.CubeDummyView();
             const auto layout = vk::ImageLayout::eShaderReadOnlyOptimal;
             can_populate_set = false;

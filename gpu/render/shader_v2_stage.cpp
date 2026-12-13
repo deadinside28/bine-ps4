@@ -1182,8 +1182,10 @@ bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code, bool fo
             reason = "image_dim";
             return false;
         }
-        spec.cube = tsharp.IsCube() ||
-                    ((entry.binding.usage & GcnV2::Plan::UsageCubeSlot) && tsharp.IsCubePlaceholder());
+        const bool cube_placeholder =
+            (entry.binding.usage & GcnV2::Plan::UsageCubeSlot) != 0 &&
+            tsharp.IsCubePlaceholder() && !bb_env_off("BB_V2_CUBE_DUMMY");
+        spec.cube = tsharp.IsCube() || cube_placeholder;
         spec.arrayed |= spec.cube;
         if (!ImageSampleClassOf(tsharp, spec, reason)) {
             return false;
@@ -1191,7 +1193,8 @@ bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code, bool fo
         // The host decodes an sRGB view itself, so only a non-sRGB T# needs the module's
         // software decode (the old frontend's condition). The flag is code when a degamma
         // sampler exists; without one it stays false and the module is unchanged.
-        spec.is_srgb = force_degamma && tsharp.GetNumberFmt() == ::Gcn::NumberFormat::Srgb;
+        spec.is_srgb = !cube_placeholder && force_degamma &&
+                       tsharp.GetNumberFmt() == ::Gcn::NumberFormat::Srgb;
         spec.single_mip = (entry.binding.usage & u32(GcnV2::Plan::UsageGatherLevelZero)) != 0 &&
                           tsharp.NumViewLevels(arrayed) == 1u;
         // A plain 2-D float view is the ABI's default: the generator declares and samples the
@@ -1321,8 +1324,10 @@ bool MatchReadyImageSlot(std::span<const u32, 8> dwords, u16 usage, bool force_d
         }
         return false;
     }
-    spec.cube = tsharp.IsCube() ||
-                ((usage & GcnV2::Plan::UsageCubeSlot) && tsharp.IsCubePlaceholder());
+    const bool cube_placeholder =
+        (usage & GcnV2::Plan::UsageCubeSlot) != 0 && tsharp.IsCubePlaceholder() &&
+        !bb_env_off("BB_V2_CUBE_DUMMY");
+    spec.cube = tsharp.IsCube() || cube_placeholder;
     spec.arrayed |= spec.cube;
     std::string tmp_reason;
     if (!ImageSampleClassOf(tsharp, spec, tmp_reason)) {
@@ -1331,7 +1336,8 @@ bool MatchReadyImageSlot(std::span<const u32, 8> dwords, u16 usage, bool force_d
         }
         return false;
     }
-    spec.is_srgb = force_degamma && tsharp.GetNumberFmt() == ::Gcn::NumberFormat::Srgb;
+    spec.is_srgb =
+        !cube_placeholder && force_degamma && tsharp.GetNumberFmt() == ::Gcn::NumberFormat::Srgb;
     out_spec_key = GcnV2::Spirv::ReadyImageSpecKey(tmp_res, &spec);
     out_bindless_kind = u8(GcnV2::Spirv::BindlessImageKindOf(tmp_res, &spec));
     out_is_null = false;

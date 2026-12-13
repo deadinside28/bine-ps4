@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "render/stage_state_hash.h"
 #include "render/v2_float_modes.h"
 
 #include <iterator>
@@ -51,17 +52,7 @@ GcnV2::Spirv::FloatModes MakeFloatModes(::Gcn::FpDenormMode denorm_mode32,
 }
 
 u64 FloatModesHash(const GcnV2::Spirv::FloatModes& modes) noexcept {
-    const bool bits[] = {
-        modes.denorm_flush32,   modes.denorm_flush16,     modes.denorm_flush64,
-        modes.denorm_preserve16, modes.denorm_preserve64, modes.round_to_zero32,
-        modes.round_to_zero16,   modes.round_to_zero64,   modes.signed_zero_inf_nan16,
-        modes.signed_zero_inf_nan32, modes.signed_zero_inf_nan64,
-    };
-    u64 hash = 0;
-    for (u32 i = 0; i < std::size(bits); ++i) {
-        hash |= u64(bits[i]) << i;
-    }
-    return hash;
+    return BinePs4::StageHashUtil::FloatModesHash(modes);
 }
 
 } // namespace Vulkan::ShaderV2

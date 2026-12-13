@@ -2194,12 +2194,23 @@ bool TouchesCeRange(VAddr dst_va, u64 size) noexcept {
 }
 
 bool NonReadyAdmitWanted() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_NONREADY_ADMIT") != 0;
-    return on;
+    static const int explicit_mode = [] {
+        if (bb_env_on("BB_GAME_VK_DIRECT_NONREADY_ADMIT") != 0) {
+            return 1;
+        }
+        if (bb_env_off("BB_GAME_VK_DIRECT_NONREADY_ADMIT")) {
+            return 0;
+        }
+        return -1;
+    }();
+    if (explicit_mode >= 0) {
+        return explicit_mode != 0;
+    }
+    return V2ReadyCeRing::Enabled();
 }
 
 bool CeRingWanted() noexcept {
-    static const bool on = bb_env_on("BB_V2_READY_CE_RING") != 0;
+    static const bool on = !bb_env_off("BB_V2_READY_CE_RING");
     return on;
 }
 

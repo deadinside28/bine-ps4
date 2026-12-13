@@ -1622,7 +1622,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                         // 5+ MRT G-buffer fragment shaders switch to scene_mip_bias=true once an
                         // upscaled scene target activates during gameplay.
                         if (unify_synth && std::popcount(active_mrt_mask) >= 5 &&
-                            !ready_info.scene_mip_bias && bb_env_on("BB_V2_READY_MIP_BIAS") != 0) {
+                            !ready_info.scene_mip_bias && !bb_env_off("BB_V2_READY_MIP_BIAS")) {
                             GcnV2::Spirv::ReadyInfo mip_ready = ready_info;
                             mip_ready.scene_mip_bias = true;
                             CanonicalStageCompileResult mip_res = TryCompileCanonicalStageSpirv(
@@ -1639,8 +1639,8 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                             const auto& ci = *res.compute_info;
                             const u64 sh = BinePs4::StageHashUtil::ComputeStageHash(
                                 ci, res.subgroup_size,
-                                BinePs4::StageInfoSerdes::PackFloatModeFlags(ci.float_modes),
-                                0ull, 0ull);
+                                BinePs4::StageHashUtil::FloatModesHash(ci.float_modes),
+                                std::nullopt, 0ull);
                             if (trace) {
                                 std::printf("Scan trace: pgm=%016llx stage=%u state=%016llx sg=%u\n",
                                             static_cast<unsigned long long>(prog.hash), prog.orb_type,
@@ -1690,7 +1690,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                     std::popcount(active_mrt_mask |
                                                   (1u << Shader::MotionVectors::Output)) >= 5 &&
                                     !ready_info.scene_mip_bias &&
-                                    bb_env_on("BB_V2_READY_MIP_BIAS") != 0) {
+                                    !bb_env_off("BB_V2_READY_MIP_BIAS")) {
                                     GcnV2::Spirv::ReadyInfo mip_ready = ready_info;
                                     mip_ready.scene_mip_bias = true;
                                     CanonicalStageCompileResult mip_mres =

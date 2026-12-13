@@ -21,8 +21,22 @@ namespace BinePs4::StageHashUtil {
     return ::HashCombine(::HashCombine(pgm_hash, 0x5632000000000000ull | u64(sw_stage)), stage_state);
 }
 
+[[nodiscard]] inline u64 FloatModesHash(const GcnV2::Spirv::FloatModes& modes) noexcept {
+    const bool bits[] = {
+        modes.denorm_flush32,   modes.denorm_flush16,     modes.denorm_flush64,
+        modes.denorm_preserve16, modes.denorm_preserve64, modes.round_to_zero32,
+        modes.round_to_zero16,   modes.round_to_zero64,   modes.signed_zero_inf_nan16,
+        modes.signed_zero_inf_nan32, modes.signed_zero_inf_nan64,
+    };
+    u64 hash = 0;
+    for (u32 i = 0; i < sizeof(bits) / sizeof(bits[0]); ++i) {
+        hash |= u64(bits[i]) << i;
+    }
+    return hash;
+}
+
 [[nodiscard]] inline u64 ComputeStageHash(const GcnV2::Spirv::ComputeInfo& compute,
-                                          u32 subgroup_size, u32 fp_flags,
+                                          u32 subgroup_size, u64 fp_flags,
                                           std::optional<u64> formats, u64 table_formats) {
     u64 state = ::HashCombine(u64(compute.user_data_dwords), u64(subgroup_size));
     for (u32 i = 0; i < 3; ++i) {
