@@ -118,7 +118,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (671)
+## Tuning (672)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -332,6 +332,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GNM_SUBEOP_RECOVER` | =1 (default off): a constant slab flagged as wrapping faster than the GPU (copied for the rest of the session) learns again from the start ~600 submissions after the tick it was flagged at is done |
 | `BB_GPL_CANONICAL_COLOR_SPEC` | =0/1 (default 1): fill canonical identity color specialization constants for MRT slots not exported by the fragment shader so inactive target state does not cause cold-run GPL Fragment Shader stage misses; =0 hashes all 8 raw MRT slots |
 | `BB_GPL_EDS3` | =0/1 (default 1): move GplPreRasterKey rasterizer fields (polygon_mode, provoking_vertex, negative_one_to_one, depth_clip_enable, depth_clamp_enable) to VK_EXT_extended_dynamic_state3 dynamic state when supported; =0 bakes them into GplPreRasterKey |
+| `BB_GPL_FS_DYNAMIC_SPEC` | =0/1 (default 1): replace FragmentShader color-export specialization constants (SpecId 0..55) in Ready single-stage modules with dynamic push-constant / ReadyGpuDrawRow loads and zero color_spec_hash in GplFragmentShaderKey; =0 restores legacy OpSpecConstant + color_spec_hash |
 | `BB_GPUCOMM_SPAN_FAST` | =0/1 (default 1): enable TryExecuteSpan reg_gen static and dynamic hash memoization on PC and dGPU with PreambleGuard reg_gen tracking, memoize ExecuteGameVkSpan pass-register comparisons by reg_gen, reuse SlotChunk scratch storage without per-span heap allocations, cache GPU command thread identity, and coalesce Zero-CP ApplyRegSegment reg_gen bumps in the translation layer; =0 restores legacy per-span checks |
 | `BB_GPU_COMMAND_WRITES` | =0: GPU command writes not done in place |
 | `BB_GPU_DATA_CHECK` | =0: GPU-written data not checked before CPU reads (#122) |

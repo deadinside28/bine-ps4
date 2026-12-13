@@ -153,11 +153,21 @@ inline bool V2FlatResolver() {
     static const bool on = !bb_env_off("BB_V2_FLAT_RESOLVER");
     return on;
 }
+/// BB_GPL_FS_DYNAMIC_SPEC (default on; =0 off): lower Ready single-stage FragmentShader color
+/// export formats, swizzles, number conversions, and blend_self_scale dynamically instead of
+/// multiplying GPL FragmentShader libraries by color_spec_hash.
+inline bool GplFsDynamicSpec() noexcept {
+    return !bb_env_off("BB_GPL_FS_DYNAMIC_SPEC");
+}
 /// A temporary experiment switched on by bit `bit` of the second number in BB_TOGGLE_FILE.
 inline bool Experiment(std::uint64_t bit) {
     return (BineHost::ExperimentBits() & bit) != 0;
 }
 } // namespace BbToggle
+
+namespace Toggles {
+using BbToggle::GplFsDynamicSpec;
+} // namespace Toggles
 
 namespace BbStats {
 /// Guest writes caught by page protection, and pages currently left unprotected as hot.

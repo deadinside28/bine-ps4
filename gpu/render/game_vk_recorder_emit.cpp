@@ -4,12 +4,16 @@
 #include "render/game_vk_recorder_internal.h"
 #include "render/clip_planes.h"
 #include "render/v2_direct_bindless_row.h"
+#include "shader/abi_v2/spec_constants.h"
+#include "shim/bbport_toggles.h"
 #ifndef _WIN32
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
 
 namespace Vulkan::GameVkDirect::Detail {
+
+static_assert(Shader::AbiV2::DynamicColorSpecNoRow == Shader::AbiV2::ReadyCompactNoRow);
 
 namespace {
 
@@ -2711,8 +2715,23 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                            effective_scene_size);
     }
 
-    const Pipeline* const pre_draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
+    const auto* const pre_draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
     const bool dynamic_clip_planes = HasDynamicClipPlanes(*effective);
+    const bool dyn_color_spec_active =
+        BbToggle::GplFsDynamicSpec() && !pub->multistage && pre_draw_pipeline != nullptr;
+    Shader::AbiV2::PackedDynamicColorSpec packed_dyn_color_spec{};
+    if (dyn_color_spec_active) {
+        const auto& gfx_key = pre_draw_pipeline->GetGraphicsKey();
+        packed_dyn_color_spec = Shader::AbiV2::EncodeDynamicColorSpec(
+            gfx_key.color_buffers, u32(gfx_key.mrt_mask),
+            !bb_env_off("BB_GPL_CANONICAL_COLOR_SPEC"));
+    }
+    const bool needs_row_fallback =
+        dyn_color_spec_active && packed_dyn_color_spec.needs_row_fallback;
+    if (needs_row_fallback && dynamic_clip_planes) {
+        CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
+        return reject_fate(ZeroAbInlineReason::RecOther);
+    }
     if (dynamic_clip_planes && !stream.clear_state_seen) {
         // A pipeline snapshot may predate an animation update in a different DCB. The
         // coefficient registers have to come from this stream or the normal draw path.
@@ -2730,7 +2749,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         }
     }
     bool reuse_direct_row = false;
-    if (!dynamic_clip_planes && !sess_multi_draw && fp_dec.same_ud && fp.has_last_direct_row && ctx.build.open &&
+    if (!dynamic_clip_planes && !needs_row_fallback && !sess_multi_draw && fp_dec.same_ud && fp.has_last_direct_row && ctx.build.open &&
         ctx.build.cmdbuf &&
         sess_direct_bindless && sess_host_prep && sess_host_prep_v2 && !pub->multistage &&
         !sess_verify && !ShaderV2::ReadyGpuFlatPrepVerify() && sess_pre_dispatch &&
@@ -3064,6 +3083,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
     bool emitted_direct_typed_hw = false;
     bool emitted_direct_nested_srt = false;
     u32 row = slot;
+    if (dyn_color_spec_active && row != Shader::AbiV2::ReadyCompactNoRow &&
+        row > Shader::AbiV2::DynamicColorSpecRowMask) {
+        CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
+        return reject_fate(ZeroAbInlineReason::RecOther);
+    }
     vk::CommandBuffer cmd = ctx.build.cmdbuf;
     const vk::PipelineLayout layout = env.ready_layout;
 
@@ -3105,7 +3129,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         sess_motion_dyn && effective_motion_class == MotionClass::Dynamic &&
         pub->pipeline != nullptr;
     const bool direct_bindless_eligible =
-        direct_bindless_on && !dynamic_clip_planes && sess_host_prep && sess_host_prep_v2 &&
+        direct_bindless_on && !dynamic_clip_planes && !needs_row_fallback && sess_host_prep && sess_host_prep_v2 &&
         !pub->multistage &&
         !verify_prep && !sess_verify && sess_pre_dispatch && host_eligible &&
         !need_dyn_motion_input && !draw_touches_ce;
@@ -3126,6 +3150,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         }
     }
     row = slot;
+    if (dyn_color_spec_active && row != Shader::AbiV2::ReadyCompactNoRow &&
+        row > Shader::AbiV2::DynamicColorSpecRowMask) {
+        CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
+        return reject_fate(ZeroAbInlineReason::RecOther);
+    }
     if (pub->multistage && !ReserveMultiRow(slot, row)) {
         CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
         return reject_fate(ZeroAbInlineReason::RecMultistageRow);
@@ -3255,6 +3284,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     return 1;
                 }
                 row = slot;
+                if (dyn_color_spec_active && row != Shader::AbiV2::ReadyCompactNoRow &&
+                    row > Shader::AbiV2::DynamicColorSpecRowMask) {
+                    CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
+                    return 1;
+                }
                 if (pub->multistage && !ReserveMultiRow(slot, row)) {
                     CloseSpanPrimaryAware(ctx, CloseReason::DrawReject);
                     return 2;
@@ -3287,6 +3321,14 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     env.table_epoch, env.table_masks, env.page_shift, !sess_prep_no_zero, *input);
             }
             FillPrepClipPlanes(*input, *effective);
+            if (needs_row_fallback) {
+                static_assert(sizeof(input->clip_planes) >= 24 * sizeof(u32));
+                input->clip_planes = {};
+                std::memcpy(reinterpret_cast<u8*>(&input->clip_planes) +
+                                Shader::AbiV2::DynamicColorSpecRowClipDwordBase * sizeof(u32),
+                            packed_dyn_color_spec.words.data(), sizeof(packed_dyn_color_spec.words));
+                input->flags |= Shader::AbiV2::ReadyGpuPrepInputClipPlanes;
+            }
             return true;
         };
         if (direct_bindless_on && !direct_bindless_emitted) [[unlikely]] {
@@ -3346,6 +3388,16 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     dst.clip_planes = ReadClipPlanes(*effective);
                 } else if (verify_prep) {
                     dst.clip_planes = {};
+                }
+                if (needs_row_fallback) {
+                    static_assert(sizeof(dst.clip_planes) >=
+                                  (Shader::AbiV2::DynamicColorSpecRowClipDwordBase +
+                                   Shader::MaxColorBuffers) *
+                                      sizeof(u32));
+                    std::memcpy(reinterpret_cast<u8*>(&dst.clip_planes) +
+                                    Shader::AbiV2::DynamicColorSpecRowClipDwordBase * sizeof(u32),
+                                packed_dyn_color_spec.words.data(),
+                                sizeof(packed_dyn_color_spec.words));
                 }
                 if (verify_prep) {
                     const u64 ref_bda = verify_base_bda + u64(verify_index) * row_bytes;
@@ -4278,6 +4330,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         const bool pipe_supports_md =
             !pub->multistage && pre_draw_pipeline != nullptr &&
             pre_draw_pipeline->SupportsReadyMultiDraw();
+        const u32 shader_row =
+            dyn_color_spec_active
+                ? Shader::AbiV2::ComposeDynamicColorSpecDrawId(
+                      row, packed_dyn_color_spec.draw_id_upper_bits)
+                : row;
         ctx.build.multi_draw_dedup_draw_id = sess_dirty_fastpath;
         if (sess_multi_draw && !is_indirect && pipe_supports_md) {
             const u32 md_cap = MaxMultiDrawBatchSize();
@@ -4294,7 +4351,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             md_draw.first_index = indexed ? index.first_index : 0u;
             md_draw.first_vertex = first_vertex;
             md_draw.first_instance = first_instance;
-            md_draw.row = row;
+            md_draw.row = shader_row;
             MultiDrawCoalescer::Stats md_stats{};
             ctx.build.multi_draw.AppendOrFlush(md_draw, md_cap, VkCmdMultiDrawSink{cmd},
                                                ctx.build.last_emitted_draw_id,
@@ -4308,9 +4365,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         } else {
             FlushPendingMultiDraw(ctx.build);
             const u32 push_row =
-                (is_indirect && pipe_supports_md && row != Shader::AbiV2::ReadyCompactNoRow)
-                    ? (row | GcnV2::Spirv::ReadyMultiDrawPinnedRowBit)
-                    : row;
+                (is_indirect && pipe_supports_md && shader_row != Shader::AbiV2::ReadyCompactNoRow)
+                    ? (shader_row | GcnV2::Spirv::ReadyMultiDrawPinnedRowBit)
+                    : shader_row;
             if (!sess_dirty_fastpath || ctx.build.last_emitted_draw_id != push_row) {
                 cmd.pushConstants(layout, AllGraphicsStageBits, draw_id_offset, sizeof(u32),
                                   &push_row);

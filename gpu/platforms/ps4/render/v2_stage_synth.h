@@ -22,6 +22,10 @@ namespace Vulkan::ShaderV2 {
 
 /// Canonical 56-dword AbiV2 specialization constants for standard ABGR_32 MRTs with identity
 /// swizzle and no number conversion.
+/// Returns true when FragmentShader GPL stage libraries still use Vulkan color-export
+/// specialization constants (BB_GPL_FS_DYNAMIC_SPEC=0), false when dynamic FS color export is on.
+[[nodiscard]] bool ShouldUseFragmentColorSpecConstants() noexcept;
+
 [[nodiscard]] std::array<u32, Shader::AbiV2::SpecConstantCount> IdentityColorSpecConstants();
 
 /// Builds a canonical `GcnV2::Spirv::ReadyInfo` from `profile` and the requested Ready variant

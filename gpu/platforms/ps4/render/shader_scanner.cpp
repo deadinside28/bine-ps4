@@ -190,10 +190,18 @@ bool CompileGplStageLibrary(const PrecompileOptions& opts, u64 pgm_hash,
                    u64(spirv.size())) != 0;
     }
 
-    const auto default_specs = IdentityColorSpecConstants();
-    const auto& active_specs = spec_values != nullptr ? *spec_values : default_specs;
     const u64 fs_hash = BinePs4::StageHashUtil::StageHash(
         pgm_hash, u32(Shader::SwStage::Fragment), stage_state_hash);
+    if (!ShouldUseFragmentColorSpecConstants()) {
+        static constexpr std::array<u32, Shader::AbiV2::SpecConstantCount> kZeroSpecs{};
+        return ready_ops->gpl_create_fragment(
+                   opts.gpl_manager, opts.device_handle, opts.ready_layout_handle,
+                   opts.pipeline_cache_handle, fs_hash, 0ull, subgroup_size,
+                   sample_shading_enable ? 1 : 0, kZeroSpecs.data(), spirv.data(),
+                   u64(spirv.size())) != 0;
+    }
+    const auto default_specs = IdentityColorSpecConstants();
+    const auto& active_specs = spec_values != nullptr ? *spec_values : default_specs;
     const u64 color_spec_hash = ready_ops->gpl_hash_color_spec(active_specs.data());
     return ready_ops->gpl_create_fragment(
                opts.gpl_manager, opts.device_handle, opts.ready_layout_handle,
@@ -235,13 +243,16 @@ SpirvCacheItem MakeSpirvCacheEntry(
     const std::array<u32, Shader::AbiV2::SpecConstantCount>* spec_values,
     std::span<const u32> spirv) {
     SpirvCacheItem entry{};
+    const bool keep_spec =
+        (spec_values != nullptr) &&
+        !(stage == SpirvCacheItem::StageFragment && !ShouldUseFragmentColorSpecConstants());
     entry.stage = stage;
     entry.sample_shading_enable = sample_shading_enable;
-    entry.has_spec_constants = spec_values != nullptr;
+    entry.has_spec_constants = keep_spec;
     entry.pgm_hash = pgm_hash;
     entry.stage_state_hash = stage_state_hash;
     entry.subgroup_size = subgroup_size;
-    if (spec_values != nullptr) {
+    if (keep_spec) {
         entry.spec_values = *spec_values;
     }
     entry.spirv.assign(spirv.begin(), spirv.end());
@@ -276,13 +287,16 @@ SpirvCacheItem MakeSpirvCacheEntry(
                    uint64_t spirv_words) {
         auto* list = static_cast<std::vector<SpirvCacheItem>*>(ctx);
         SpirvCacheItem item{};
+        const bool keep_spec =
+            (has_spec_constants != 0) &&
+            !(stage == SpirvCacheItem::StageFragment && !ShouldUseFragmentColorSpecConstants());
         item.stage = stage;
         item.sample_shading_enable = (sample_shading_enable != 0);
-        item.has_spec_constants = (has_spec_constants != 0);
+        item.has_spec_constants = keep_spec;
         item.pgm_hash = pgm_hash;
         item.stage_state_hash = stage_state_hash;
         item.subgroup_size = subgroup_size;
-        if (spec56 != nullptr) {
+        if (keep_spec && spec56 != nullptr) {
             std::memcpy(item.spec_values.data(), spec56, sizeof(item.spec_values));
         }
         if (spirv != nullptr && spirv_words > 0) {
@@ -617,7 +631,11 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                                    ? GcnV2::Spirv::Stage::Vertex
                                                    : GcnV2::Spirv::Stage::Fragment;
                             const auto* spec_ptr =
-                                e.has_spec_constants ? &e.spec_values : nullptr;
+                                (e.has_spec_constants &&
+                                 (stage != GcnV2::Spirv::Stage::Fragment ||
+                                  ShouldUseFragmentColorSpecConstants()))
+                                    ? &e.spec_values
+                                    : nullptr;
                             if (CompileGplStageLibrary(options, e.pgm_hash, stage,
                                                        e.stage_state_hash, e.subgroup_size,
                                                        e.sample_shading_enable, spec_ptr,
@@ -1117,11 +1135,13 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                         entry.sw_stage != static_cast<u8>(SwStageOf(prog.stage))) {
                         continue;
                     }
+                    const bool entry_has_color_spec =
+                        entry.has_color_spec_constants && ShouldUseFragmentColorSpecConstants();
                     if (((has_canonical && entry.stage_state_hash == canonical_sh &&
                           entry.subgroup_size == canonical_sg) ||
                          (has_motion_canonical && entry.stage_state_hash == motion_canonical_sh &&
                           entry.subgroup_size == motion_canonical_sg)) &&
-                        !entry.has_color_spec_constants) {
+                        !entry_has_color_spec) {
                         continue;
                     }
                     GcnV2::TranslateOptions tr_opts{};
@@ -1199,9 +1219,11 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                             }
                         } else if (prog.stage == GcnV2::Spirv::Stage::Fragment &&
                                    entry.has_fragment) {
-                            const auto* spec_ptr = entry.has_color_spec_constants
-                                                       ? &entry.color_spec_constants
-                                                       : nullptr;
+                            const auto* spec_ptr =
+                                (entry.has_color_spec_constants &&
+                                 ShouldUseFragmentColorSpecConstants())
+                                    ? &entry.color_spec_constants
+                                    : nullptr;
                             const bool sample_shading =
                                 entry.fragment.persp_sample || entry.fragment.linear_sample;
                             bool ready_valid = true;
@@ -1390,7 +1412,11 @@ void ShaderScanner::WarmStageLibraries(const PrecompileOptions& options,
             const auto stage = (e.stage == SpirvCacheItem::StageVertex)
                                    ? GcnV2::Spirv::Stage::Vertex
                                    : GcnV2::Spirv::Stage::Fragment;
-            const auto* spec_ptr = e.has_spec_constants ? &e.spec_values : nullptr;
+            const auto* spec_ptr =
+                (e.has_spec_constants &&
+                 (stage != GcnV2::Spirv::Stage::Fragment || ShouldUseFragmentColorSpecConstants()))
+                    ? &e.spec_values
+                    : nullptr;
             (void)CompileGplStageLibrary(options, e.pgm_hash, stage, e.stage_state_hash,
                                          e.subgroup_size, e.sample_shading_enable, spec_ptr,
                                          e.spirv);

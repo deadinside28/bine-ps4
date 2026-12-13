@@ -482,7 +482,9 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     std::array<u32, Shader::AbiV2::SpecConstantCount> spec_values{};
     std::array<vk::SpecializationMapEntry, Shader::AbiV2::SpecConstantCount> spec_entries{};
     vk::SpecializationInfo fragment_spec{};
-    if ((v2_fragment || Shader::AbiV2::Enabled()) &&
+    const bool dyn_ready_fs_spec =
+        BbToggle::GplFsDynamicSpec() && UsesReady() && !IsMultiStageReady();
+    if (!dyn_ready_fs_spec && (v2_fragment || Shader::AbiV2::Enabled()) &&
         stages[u32(Shader::SwStage::Fragment)] &&
         stages[u32(Shader::SwStage::Fragment)]->mrt_mask != 0) {
         Shader::AbiV2::FillColorConstants(spec_values, key.color_buffers);
@@ -769,23 +771,27 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
                                    ? ready_module_stage_states[kFs]
                                    : v2_ready_stage_states[kFs];
     const u64 fs_gpl_hash = ShaderV2::StageHash(stages[kFs]->pgm_hash, kFs, fs_stage_state);
+    const bool dyn_fs_spec = BbToggle::GplFsDynamicSpec();
     GplFragmentShaderDesc fs_desc{
         .fs_module = modules[kFs],
         .fs_subgroup_size = resolve_subgroup(vk::ShaderStageFlagBits::eFragment, kFs),
     };
-    if (!bb_env_off("BB_GPL_CANONICAL_COLOR_SPEC")) {
-        Shader::AbiV2::FillCanonicalColorConstants(fs_desc.spec_values, key.color_buffers,
-                                                   u32(stages[kFs]->mrt_mask));
-    } else {
-        Shader::AbiV2::FillColorConstants(fs_desc.spec_values, key.color_buffers);
+    if (!dyn_fs_spec) {
+        if (!bb_env_off("BB_GPL_CANONICAL_COLOR_SPEC")) {
+            Shader::AbiV2::FillCanonicalColorConstants(fs_desc.spec_values, key.color_buffers,
+                                                       u32(stages[kFs]->mrt_mask));
+        } else {
+            Shader::AbiV2::FillColorConstants(fs_desc.spec_values, key.color_buffers);
+        }
     }
     const GplFragmentShaderKey fs_key{
         .fs_hash = fs_gpl_hash,
-        .color_spec_hash = GplManager::HashColorSpecConstants(fs_desc.spec_values),
+        .color_spec_hash = dyn_fs_spec ? 0ull
+                                       : GplManager::HashColorSpecConstants(fs_desc.spec_values),
         .layout = layout,
         .rasterization_samples = num_samples,
         .sample_shading_enable = static_cast<bool>(sdata.multisampling.sampleShadingEnable),
-        .has_spec_constants = true,
+        .has_spec_constants = !dyn_fs_spec,
     };
 
     // 4. Fragment Output key

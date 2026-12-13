@@ -289,6 +289,10 @@ void SynthesizeImageAndSamplerSpecs(
 
 } // namespace
 
+bool ShouldUseFragmentColorSpecConstants() noexcept {
+    return bb_env_off("BB_GPL_FS_DYNAMIC_SPEC") != 0;
+}
+
 std::array<u32, Shader::AbiV2::SpecConstantCount> IdentityColorSpecConstants() {
     std::array<Shader::PsColorBuffer, Shader::MaxColorBuffers> buffers{};
     for (auto& cb : buffers) {
