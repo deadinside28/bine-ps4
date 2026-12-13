@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (702)
+## Tuning (703)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -341,6 +341,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GPL_EDS3` | =0/1 (default 1): move GplPreRasterKey rasterizer fields (polygon_mode, provoking_vertex, negative_one_to_one, depth_clip_enable, depth_clamp_enable) to VK_EXT_extended_dynamic_state3 dynamic state when supported; =0 bakes them into GplPreRasterKey |
 | `BB_GPL_FS_DYNAMIC_SPEC` | =0/1 (default 1): replace FragmentShader color-export specialization constants (SpecId 0..55) in Ready single-stage modules with dynamic push-constant / ReadyGpuDrawRow loads and zero color_spec_hash in GplFragmentShaderKey; =0 restores legacy OpSpecConstant + color_spec_hash |
 | `BB_GPL_MULTISTAGE` | =0/1 (default 1): build multistage Ready graphics pipelines (VS+TCS+TES / VS+GS) via GPL PreRaster libraries instead of monolithic fallback; =0 refuses multistage in BuildWithGpl |
+| `BB_GPL_NON_READY` | =0/1 (default 1): allow Graphics Pipeline Library (GPL) stage libraries and LinkFast for non-Ready all-V2 pipelines (such as gate_ce fallbacks); =0 keeps monolithic compilation for non-Ready pipelines |
 | `BB_GPL_NO_SYNC_PULLED_TWIN` | =0/1 (default 1): under BB_SHADER_PRECOMPILE_GPL=1 with dynamic HW vertex input, skip synchronous runtime CatalogTwin pulled-VS shader compilation on vfetch-rejected draws so precompiled non-pulled GPL VS modules are not replaced by runtime shader compiles; =0 restores runtime pulled-twin attachment |
 | `BB_GPL_PREPUBLISH_READY` | =0/1 (default 1): prepublish ShaderScanner-compiled Ready image-bearing stage metadata into BbGnmReady (and persist gpl_ready_meta.bin for warm starts) so first-seen draws in new areas admit immediately via GPL instead of compiling a one-frame monolithic ready=0 fallback pipeline; =0 restores first-frame Stage-B publication |
 | `BB_GPL_READY_HOST_HEADER` | =0/1 (default 1): read prepublished shader identities from mapped host program headers during draw admission |

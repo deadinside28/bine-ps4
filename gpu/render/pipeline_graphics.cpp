@@ -710,7 +710,9 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     if (!gpl_manager.IsSupported()) {
         return refuse("unsupported");
     }
-    if (!UsesReady()) {
+    const bool gpl_non_ready =
+        !UsesReady() && key.v2_stages != 0 && !bb_env_off("BB_GPL_NON_READY");
+    if (!UsesReady() && !gpl_non_ready) {
         return refuse("not_ready");
     }
     const bool is_multistage = IsMultiStageReady();
@@ -719,7 +721,7 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     }
     // Dynamic GPL libraries omit specialization values. The full Ready push layout
     // has no draw ID to carry them, so use the specialized monolithic pipeline.
-    if (BbToggle::GplFsDynamicSpec() && !V2Ready::GpuFlatPrepUsable()) {
+    if (UsesReady() && BbToggle::GplFsDynamicSpec() && !V2Ready::GpuFlatPrepUsable()) {
         return refuse("no_compact_draw_id");
     }
     if (BbShaderStats::PipelineFlags() != vk::PipelineCreateFlags{}) {
@@ -740,6 +742,12 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         (has_tcs && !modules[kTcs]) || (has_tes && !modules[kTes]) ||
         (has_gs && !modules[kGs])) {
         return refuse("missing_stage_module");
+    }
+    const u32 active_stage_mask =
+        (1u << kVs) | (has_fs ? (1u << kFs) : 0u) | (has_tcs ? (1u << kTcs) : 0u) |
+        (has_tes ? (1u << kTes) : 0u) | (has_gs ? (1u << kGs) : 0u);
+    if (gpl_non_ready && (key.v2_stages & active_stage_mask) != active_stage_mask) {
+        return refuse("not_all_v2");
     }
     const auto& fs_info = runtime_infos[kFs].hw.fs;
     if (fs_info.clip_distance_emulation) {
@@ -789,12 +797,15 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
             }
             return 0ull;
         }
-        const u64 st = ready_module_stage_states[sw] != 0 ? ready_module_stage_states[sw]
-                                                          : v2_ready_stage_states[sw];
+        const u64 st = UsesReady()
+                           ? (ready_module_stage_states[sw] != 0 ? ready_module_stage_states[sw]
+                                                                 : v2_ready_stage_states[sw])
+                           : 0ull;
         if (out_state != nullptr) {
             *out_state = st;
         }
-        return ShaderV2::StageHash(stages[sw]->pgm_hash, sw, st);
+        return UsesReady() ? ShaderV2::StageHash(stages[sw]->pgm_hash, sw, st)
+                           : key.stage_hashes[sw];
     };
     u64 vs_stage_state = 0;
     const u64 vs_gpl_hash = stage_gpl_hash(kVs, &vs_stage_state);
@@ -882,13 +893,15 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     };
 
     // 3. Fragment Shader key
-    const u64 fs_stage_state = has_fs ? (ready_module_stage_states[kFs] != 0
-                                             ? ready_module_stage_states[kFs]
-                                             : v2_ready_stage_states[kFs])
-                                      : 0ull;
-    const u64 fs_gpl_hash = has_fs ? ShaderV2::StageHash(stages[kFs]->pgm_hash, kFs, fs_stage_state)
-                                   : 0ull;
-    const bool dyn_fs_spec = BbToggle::GplFsDynamicSpec() || !has_fs;
+    const u64 fs_stage_state =
+        (UsesReady() && has_fs) ? (ready_module_stage_states[kFs] != 0 ? ready_module_stage_states[kFs]
+                                                                        : v2_ready_stage_states[kFs])
+                                : 0ull;
+    const u64 fs_gpl_hash =
+        has_fs ? (UsesReady() ? ShaderV2::StageHash(stages[kFs]->pgm_hash, kFs, fs_stage_state)
+                              : key.stage_hashes[kFs])
+               : 0ull;
+    const bool dyn_fs_spec = (UsesReady() && BbToggle::GplFsDynamicSpec()) || !has_fs;
     GplFragmentShaderDesc fs_desc{
         .fs_module = has_fs ? modules[kFs] : vk::ShaderModule{},
         .fs_subgroup_size =
@@ -968,7 +981,7 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     }
 
     // Record unknown full pipeline state so the next precompile LTO-links it ahead of time.
-    if (has_fs && !is_rect_list && !is_quad_list && !is_multistage) {
+    if (UsesReady() && has_fs && !is_rect_list && !is_quad_list && !is_multistage) {
         GplPipelineStateEntry rec{};
         rec.vi_key = vi_key;
         rec.pr_key = pr_key;
