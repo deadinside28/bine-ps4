@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (703)
+## Tuning (704)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -345,6 +345,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GPL_NO_SYNC_PULLED_TWIN` | =0/1 (default 1): under BB_SHADER_PRECOMPILE_GPL=1 with dynamic HW vertex input, skip synchronous runtime CatalogTwin pulled-VS shader compilation on vfetch-rejected draws so precompiled non-pulled GPL VS modules are not replaced by runtime shader compiles; =0 restores runtime pulled-twin attachment |
 | `BB_GPL_PREPUBLISH_READY` | =0/1 (default 1): prepublish ShaderScanner-compiled Ready image-bearing stage metadata into BbGnmReady (and persist gpl_ready_meta.bin for warm starts) so first-seen draws in new areas admit immediately via GPL instead of compiling a one-frame monolithic ready=0 fallback pipeline; =0 restores first-frame Stage-B publication |
 | `BB_GPL_READY_HOST_HEADER` | =0/1 (default 1): read prepublished shader identities from mapped host program headers during draw admission |
+| `BB_GPL_SCAN_MULTISTAGE` | =0/1 (default 1): include multistage LS/ES vertex shaders in ShaderScanner startup precompilation with ready_info.multistage=true; =0 skips LS/ES during startup scan |
 | `BB_GPL_SCAN_PS_SEMANTICS` | =0/1 (default 1): extract Gnmx VS export semantics and PS input semantics from game files in ShaderScanner to precompile shifted FragmentShader interpolant location layouts before gameplay; =0 precompiles only sequential 0..N-1 locations |
 | `BB_GPL_UNIFY_SYNTH` | =0/1 (default 1): unify ShaderScanner/v2_stage_synth and runtime Ready/GPL compilation (fix RdyStageStateHash buffer-offset/FloatModes/buffer-count and unbounded-root flat_only hashing, extract Gnmx VsShader/PsShader file metadata, unify F16/F64 FloatModes, Cube arrayed specialization, instanced step_rate_0/1, PS front_face_all_bits and Phi/Select FragCoord classification, precompile FP16/Gnmx color_spec_hash, 5+ MRT scene_mip_bias, and clip_disabled VS variants, use universal runtime V# format decoding on Ready modules, and enable EDS3 dynamic depth clip/clamp with GPL); =0 restores legacy behavior |
 | `BB_GPUCOMM_SPAN_FAST` | =0/1 (default 1): enable TryExecuteSpan reg_gen static and dynamic hash memoization on PC and dGPU with PreambleGuard reg_gen tracking, memoize ExecuteGameVkSpan pass-register comparisons by reg_gen, reuse SlotChunk scratch storage without per-span heap allocations, cache GPU command thread identity, and coalesce Zero-CP ApplyRegSegment reg_gen bumps in the translation layer; =0 restores legacy per-span checks |

@@ -1134,6 +1134,18 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
         MaybePrintRates();
         return;
     }
+    if (bb_env_on("BB_COMPILE_TRACE") != 0) {
+        std::printf("CS miss: pgm=%016llx state=%016llx sg=%u ud=%u nt=%ux%ux%u lds=%u fp=%llx "
+                    "imgs=%zu paged=%llx fmt=%d:%llx tbl=%llx\n",
+                    static_cast<unsigned long long>(info->pgm_hash),
+                    static_cast<unsigned long long>(state), subgroup_size,
+                    compute.user_data_dwords, compute.num_thread[0], compute.num_thread[1],
+                    compute.num_thread[2], compute.lds_size,
+                    static_cast<unsigned long long>(ShaderV2::FloatModesHash(compute.float_modes)),
+                    compute.images.size(), static_cast<unsigned long long>(compute.paged_buffer_mask),
+                    formats ? 1 : 0, static_cast<unsigned long long>(formats.value_or(0ull)),
+                    static_cast<unsigned long long>(ShaderV2::TableFormatsState(*info, code)));
+    }
 
     ModuleEntry entry;
     entry.state = state;

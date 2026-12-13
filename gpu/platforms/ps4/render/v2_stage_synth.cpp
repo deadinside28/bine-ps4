@@ -737,7 +737,10 @@ void SynthesizeImageAndSamplerSpecs(
         const bool is_cube = slot_cube[i];
         const bool is_3d = !is_cube && slot_3d[i];
         const bool is_cs_atomic = is_compute && (res.usage & GcnV2::Plan::UsageAtomic) != 0;
-        if (!is_cube && !is_3d && !is_cs_atomic) {
+        const bool is_cs_rw = is_compute && !is_cs_atomic &&
+                              (res.usage & GcnV2::Plan::UsageLoad) != 0 &&
+                              (res.usage & GcnV2::Plan::UsageStore) != 0;
+        if (!is_cube && !is_3d && !is_cs_atomic && !is_cs_rw) {
             continue;
         }
         GcnV2::Spirv::ImageSpecialization spec{};
@@ -750,6 +753,9 @@ void SynthesizeImageAndSamplerSpecs(
         if (is_cs_atomic) {
             spec.sample = GcnV2::Spirv::ImageSampleClass::UInt;
             spec.format = GcnV2::Spirv::ImageFormatClass::R32Uint;
+        } else if (is_cs_rw) {
+            spec.sample = GcnV2::Spirv::ImageSampleClass::Float;
+            spec.format = GcnV2::Spirv::ImageFormatClass::R32Float;
         }
         out_images.push_back(spec);
     }
@@ -1588,8 +1594,10 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
         options.bindless = false;
     } else if (GcnV2::Spirv::IsVertexClass(stage)) {
         res.vertex_info = SynthesizeCanonicalVertexStageInfo(front, profile, false, vs_meta);
-        if (force_clip_disabled) {
-            res.vertex_info->clip_disabled = true;
+        if (force_clip_disabled || stage != GcnV2::Spirv::Stage::Vertex) {
+            if (force_clip_disabled) {
+                res.vertex_info->clip_disabled = true;
+            }
             res.vertex_info->scene_jitter = false;
             res.vertex_info->scene_jitter_address = 0;
         } else {

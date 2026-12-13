@@ -1292,12 +1292,19 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
             u32 motion_canonical_sg = 0;
             const bool unified_mip_bias = !bb_env_off("BB_V2_READY_MIP_BIAS") &&
                                           !bb_env_off("BB_V2_READY_UNIFIED_MIP_BIAS");
+            const bool scan_multistage = !bb_env_off("BB_GPL_SCAN_MULTISTAGE");
+            const bool is_multistage_vs =
+                scan_multistage && (prog.stage == GcnV2::Spirv::Stage::Local ||
+                                    prog.stage == GcnV2::Spirv::Stage::Export);
             GcnV2::Spirv::ReadyInfo stage_ready_info = ready_info;
+            if (is_multistage_vs) {
+                stage_ready_info.multistage = true;
+            }
             if (prog.stage == GcnV2::Spirv::Stage::Fragment && unified_mip_bias &&
                 std::popcount(active_mrt_mask) >= 5) {
                 stage_ready_info.scene_mip_bias = true;
             }
-            if (prog.stage == GcnV2::Spirv::Stage::Vertex ||
+            if (prog.stage == GcnV2::Spirv::Stage::Vertex || is_multistage_vs ||
                 prog.stage == GcnV2::Spirv::Stage::Fragment ||
                 (prog.stage == GcnV2::Spirv::Stage::Compute && options.compile_compute)) {
                 CanonicalStageCompileResult res = TryCompileCanonicalStageSpirv(
@@ -1306,12 +1313,15 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                                 : std::nullopt,
                     vs_meta_ptr, ps_meta_ptr, false, cs_meta_ptr);
                 if (res.ok && !res.spirv.empty()) {
-                    if (prog.stage == GcnV2::Spirv::Stage::Vertex && res.vertex_info.has_value()) {
+                    if ((prog.stage == GcnV2::Spirv::Stage::Vertex || is_multistage_vs) &&
+                        res.vertex_info.has_value()) {
                         const GcnV2::Spirv::VertexStageInfo base_vs_info = *res.vertex_info;
-                        has_canonical = emit_vs_result(res, ready_info, canonical_sh, canonical_sg);
+                        has_canonical =
+                            emit_vs_result(res, stage_ready_info, canonical_sh, canonical_sg);
                         // Screen-space / RectList / UI draws (and small-attribute sprite VS)
                         // frequently run with PA_CL_CLIP_CNTL.CLIP_DISABLE = 1.
-                        if (unify_synth && !base_vs_info.clip_disabled &&
+                        if (prog.stage == GcnV2::Spirv::Stage::Vertex && unify_synth &&
+                            !base_vs_info.clip_disabled &&
                             (!cached->has_fetch_shader || base_vs_info.attributes.size() <= 3u)) {
                             CanonicalStageCompileResult cd_res = TryCompileCanonicalStageSpirv(
                                 *cached, profile, ready_info, std::nullopt, vs_meta_ptr, nullptr,
@@ -1727,6 +1737,10 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 } else if (diag_graphics_stage) {
                     diag_rec.refusal_reason =
                         res.detail.empty() ? res.reason : (res.reason + ": " + res.detail);
+                } else if (trace && prog.stage == GcnV2::Spirv::Stage::Compute) {
+                    std::printf("Scan CS refuse: pgm=%016llx reason=%s detail=%s\n",
+                                static_cast<unsigned long long>(prog.hash), res.reason.c_str(),
+                                res.detail.c_str());
                 }
             }
 

@@ -136,7 +136,8 @@ constexpr u32 PipelineKeyVersion = 17u;  // 17: ComputePipeline::SerializationSu
 // 53: CS StageHash alignment (FloatModesHash + std::nullopt formats), BB_V2_READY_MIP_BIAS scanner fix, HDR cube placeholder, CE ring/fine CE default on, multistage GPL PreRaster.
 // 54: BB_V2_READY_UNIFIED_MIP_BIAS, CS FormatSalt alignment.
 // 55: Unified Ready formats/pulled VS/image specs/compute/jitter + non-Ready GPL.
-constexpr u32 ShaderV2ModuleVersion = 55u;
+// 56: Multistage LS/ES precompile + compute read-write storage image synth.
+constexpr u32 ShaderV2ModuleVersion = 56u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();
