@@ -72,7 +72,7 @@ u64 ComputeReadyCanonicalBaseState(const Shader::Info& info, const Shader::Profi
                                    const GcnV2::Spirv::VertexStageInfo* vertex,
                                    const GcnV2::Spirv::FragmentStageInfo* fragment,
                                    const GcnV2::Spirv::FloatModes& modes) {
-    if (!BbToggle::GplUnifySynthEnabled()) {
+    if (!BbToggle::GplUnifySynthEnabled() || !ShaderV2::ReadyUnifiedFormatsActive()) {
         return fallback_state_hash;
     }
     u64 state = (info.sw_stage == Shader::SwStage::Vertex && vertex != nullptr)

@@ -1186,7 +1186,8 @@ std::vector<BineShaderResourceBinding> ConvertResources(
                 desc.sample_class = ToCoreSampleClassByte(spec->sample);
                 desc.storage_format = ToCoreImageFormatClassByte(spec->format);
                 desc.is_srgb = spec->is_srgb ? 1u : 0u;
-                if (spec->single_mip && !bb_env_off("BB_V2_GATHER_OPT")) {
+                if (spec->single_mip && !bb_env_off("BB_V2_GATHER_OPT") &&
+                    bb_env_off("BB_V2_UNIFIED_IMAGE_SPECS")) {
                     desc.opaque_frontend_key |= 1ull;
                 }
                 desc.num_conversion = u32(ToCoreNumberConversion(spec->num_conversion));

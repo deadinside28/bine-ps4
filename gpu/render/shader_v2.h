@@ -365,6 +365,14 @@ enum class ReadyResourceDetail : u8 {
 /// modes without compiling a second FS variant or failing scene_mip_bias gates on native draws.
 [[nodiscard]] bool ReadyUnifiedMipBiasWanted();
 
+/// BB_V2_READY_UNIFIED_FORMATS: omit BufferFormatsState and TableFormatsState from Ready stage
+/// keys when BB_V2_READY_FORMATTED=1 and BB_V2_READY_TYPED_SPEC=0.
+[[nodiscard]] bool ReadyUnifiedFormatsWanted();
+[[nodiscard]] bool ReadyUnifiedFormatsActive();
+
+/// BB_V2_UNIFIED_IMAGE_SPECS: omit single_mip from v2/Ready image specialization keys.
+[[nodiscard]] bool UnifiedImageSpecsWanted();
+
 /// BB_V2_READY_MOTION: Ready VS/PS and VertexPull modules may carry object motion vectors
 /// (selection.motion) while the recorder supplies the camera and bone/instance descriptors.
 [[nodiscard]] bool ReadyMotionWanted();
@@ -662,7 +670,8 @@ struct Generated {
                                     GcnV2::Spirv::VertexStageInfo* vertex,
                                     GcnV2::Spirv::FragmentStageInfo* fragment,
                                     GcnV2::Spirv::FloatModes* float_modes,
-                                    std::string& reason);
+                                    std::string& reason,
+                                    bool ready_unified_formats = false);
 
 /// Counts a module refusal the caller found before Generate (the same counters and summary as
 /// Generate's own refusals).

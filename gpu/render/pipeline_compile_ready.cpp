@@ -14,6 +14,7 @@
 #include "gnm_lib/bbport_gnm_ready.h"
 #include "bine/frontend.h"
 #include "render/pipeline_store.h"
+#include "render/v2_float_modes.h"
 #include "render/v2_ready.h"
 #include "render/v2_ready_census.h"
 #include "render/v2_ready_gate.h"
@@ -315,9 +316,21 @@ const V2ProgramModule* PipelineCache::ReadyVertexModule(const Shader::Info& info
     pulled = false;
     GcnV2::Spirv::VertexStageInfo pulled_state;
     if (V2VertexPull::MakePulled(info, vertex, pulled_state)) {
-        // Keyed under the plain state too: the plain state names the current V# formats, which
-        // the pulled module does not depend on, so this only adds variants, never aliases.
-        const u64 pulled_hash = HashCombine(state, ShaderV2::VertexStageHash(pulled_state));
+        // Keyed under the plain state too unless unified formats are active without typed pull:
+        // then the pulled module does not depend on runtime V# formats, so we omit vertex.attributes.
+        u64 pulled_hash = 0;
+        if (ShaderV2::ReadyUnifiedFormatsActive() && !ShaderV2::ReadyTypedPullWanted() &&
+            !ShaderV2::ReadyPullDstSelWanted()) {
+            pulled_hash = ShaderV2::VertexStageHash(pulled_state);
+            pulled_hash ^= profile.needs_buffer_offsets ? (1ull << 63) : 0ull;
+            pulled_hash = HashCombine(pulled_hash, ShaderV2::FloatModesHash(modes));
+            pulled_hash = HashCombine(pulled_hash, u64(info.buffers.size()));
+            pulled_hash = HashCombine(pulled_hash, 0ull);
+            pulled_hash = HashCombine(
+                pulled_hash, u64(ShaderV2::EffectiveSubgroupSize(info, code, profile)));
+        } else {
+            pulled_hash = HashCombine(state, ShaderV2::VertexStageHash(pulled_state));
+        }
         ShaderV2::ReadyRefusal pulled_refusal = ShaderV2::ReadyRefusal::Unknown;
         if (const auto* module = ReadyModule(info, code, pulled_hash, &pulled_state, nullptr,
                                              modes, worker, key, &pulled_refusal, true)) {

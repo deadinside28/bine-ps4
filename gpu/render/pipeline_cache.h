@@ -489,7 +489,8 @@ private:
     /// v2 module fields a v1 permutation does not name. 0 when v2 is off or the stage has no
     /// v2 module state.
     u64 V2StageState(const Shader::Info& bine_info, Shader::SwStage bine_stage,
-                     std::span<const u32> bine_code) const;
+                     std::span<const u32> bine_code,
+                     bool bine_ready_unified_formats = false) const;
     /// The parsed fetch shader's compared fields (null: the stage has none).
     static u64 FetchDrawSpec(const Shader::Gcn::FetchShaderData* bine_fetch);
     void RememberDrawVariant(RememberedHeader& bine_header, u64 bine_vsSpec, u64 bine_psSpec,

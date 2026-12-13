@@ -1215,6 +1215,25 @@ bool ReadyUnifiedMipBiasWanted() {
     return on;
 }
 
+bool ReadyUnifiedFormatsWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && !bb_env_off("BB_V2_READY_UNIFIED_FORMATS");
+    }();
+    return on;
+}
+
+bool ReadyUnifiedFormatsActive() {
+    static const bool on = [] {
+        return ReadyFormattedWanted() && !ReadyTypedSpecWanted() && ReadyUnifiedFormatsWanted();
+    }();
+    return on;
+}
+
+bool UnifiedImageSpecsWanted() {
+    static const bool on = [] { return !bb_env_off("BB_V2_UNIFIED_IMAGE_SPECS"); }();
+    return on;
+}
+
 bool ReadyMotionWanted() {
     static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_MOTION"); }();
     return on;

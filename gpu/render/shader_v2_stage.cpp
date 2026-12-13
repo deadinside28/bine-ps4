@@ -489,7 +489,8 @@ bool ModuleStageState(const Shader::Info& info, const Shader::RuntimeInfo& runti
                       std::span<const u32> code, u64& hash,
                       GcnV2::Spirv::VertexStageInfo* vertex,
                       GcnV2::Spirv::FragmentStageInfo* fragment,
-                      GcnV2::Spirv::FloatModes* float_modes, std::string& reason) {
+                      GcnV2::Spirv::FloatModes* float_modes, std::string& reason,
+                      bool ready_unified_formats) {
     hash = 0;
     // The modes come from the stage's runtime registers and the program's widths; a module
     // under another mode is another module (the old backend declares them in the module).
@@ -527,8 +528,9 @@ bool ModuleStageState(const Shader::Info& info, const Shader::RuntimeInfo& runti
     // the selection and admission match the non-Ready path's per-format state.
     state ^= profile.needs_buffer_offsets ? (1ull << 63) : 0;
     state = HashCombine(state, FloatModesHash(modes));
-    state = HashCombine(state, BufferFormatsState(info));
-    state = HashCombine(state, TableFormatsState(info, code));
+    state = HashCombine(state, ready_unified_formats ? u64(info.buffers.size())
+                                                     : BufferFormatsState(info));
+    state = HashCombine(state, ready_unified_formats ? 0ull : TableFormatsState(info, code));
     if (info.sw_stage == Shader::SwStage::Fragment) {
         state = BindlessStageState(info, state);
     }
@@ -1195,7 +1197,8 @@ bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code, bool fo
         // sampler exists; without one it stays false and the module is unchanged.
         spec.is_srgb = !cube_placeholder && force_degamma &&
                        tsharp.GetNumberFmt() == ::Gcn::NumberFormat::Srgb;
-        spec.single_mip = (entry.binding.usage & u32(GcnV2::Plan::UsageGatherLevelZero)) != 0 &&
+        spec.single_mip = !UnifiedImageSpecsWanted() &&
+                          (entry.binding.usage & u32(GcnV2::Plan::UsageGatherLevelZero)) != 0 &&
                           tsharp.NumViewLevels(arrayed) == 1u;
         // A plain 2-D float view is the ABI's default: the generator declares and samples the
         // same type for a slot with no entry (the array bit comes from the plan on both sides).
