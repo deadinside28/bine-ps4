@@ -3442,7 +3442,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             FillPrepClipPlanes(*input, *effective);
             if (needs_row_fallback) {
                 static_assert(sizeof(input->clip_planes) >= 24 * sizeof(u32));
-                input->clip_planes = {};
+                if ((input->flags & Shader::AbiV2::ReadyGpuPrepInputClipPlanes) == 0u) {
+                    input->clip_planes = {};
+                }
                 std::memcpy(reinterpret_cast<u8*>(&input->clip_planes) +
                                 Shader::AbiV2::DynamicColorSpecRowClipDwordBase * sizeof(u32),
                             packed_dyn_color_spec.words.data(), sizeof(packed_dyn_color_spec.words));

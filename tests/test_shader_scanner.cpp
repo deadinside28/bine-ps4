@@ -748,6 +748,34 @@ void TestPrecompileDefaultsAndStageHashParity() {
                      "Unified RdyStageStateHash matches runtime FloatModes + BufferFormatsState");
         }
     }
+
+    // BB_GPL_FS_DYNAMIC_SPEC changes emitted Ready single-stage SPIR-V (OpSpecConstant vs dynamic
+    // push-constant / row loads), so StageState must distinguish =1 and =0 to avoid cross-loading
+    // incompatible cached .v2 modules (e.g. BGRA->RGBA swap on rollback).
+    const char* prev_dyn = std::getenv("BB_GPL_FS_DYNAMIC_SPEC");
+    const std::string prev_dyn_val = prev_dyn != nullptr ? std::string(prev_dyn) : std::string{};
+    const bool had_dyn = prev_dyn != nullptr;
+#ifndef _WIN32
+    setenv("BB_GPL_FS_DYNAMIC_SPEC", "1", 1);
+    const u64 ss_dyn_on =
+        Vulkan::V2Ready::StageState(0x123456789abcdef0ull, 16u, true, false, false, false, false);
+    const u64 ss_multi_on =
+        Vulkan::V2Ready::StageState(0x123456789abcdef0ull, 16u, true, false, false, true, false);
+    setenv("BB_GPL_FS_DYNAMIC_SPEC", "0", 1);
+    const u64 ss_dyn_off =
+        Vulkan::V2Ready::StageState(0x123456789abcdef0ull, 16u, true, false, false, false, false);
+    const u64 ss_multi_off =
+        Vulkan::V2Ready::StageState(0x123456789abcdef0ull, 16u, true, false, false, true, false);
+    if (had_dyn) {
+        setenv("BB_GPL_FS_DYNAMIC_SPEC", prev_dyn_val.c_str(), 1);
+    } else {
+        unsetenv("BB_GPL_FS_DYNAMIC_SPEC");
+    }
+    Expect(ss_dyn_on != ss_dyn_off,
+           "V2Ready::StageState separates BB_GPL_FS_DYNAMIC_SPEC=1 and =0 for single-stage");
+    ExpectEq(ss_multi_on, ss_multi_off,
+             "V2Ready::StageState ignores BB_GPL_FS_DYNAMIC_SPEC for multistage");
+#endif
 }
 
 } // namespace
