@@ -40,7 +40,7 @@ bool PipelineAllowed(const Pipeline& pipeline, std::string_view* out_reason) {
                         gfx.StageHasReadyResources(u32(Shader::SwStage::Vertex))) {
                         return fail("scene_mip_bias");
                     }
-                } else if (gfx.UsesReadySceneMipBias()) {
+                } else if (!ShaderV2::ReadyUnifiedMipBiasWanted() && gfx.UsesReadySceneMipBias()) {
                     return fail("scene_mip_bias");
                 }
             }

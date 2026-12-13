@@ -1700,7 +1700,7 @@ bool RecordAllowed(const GraphicsPipeline& pipeline, u64 ready_inv_epoch,
             SceneMipBiasActive()
                 ? (!ShaderV2::ReadyMipBiasWanted() || !pipeline.UsesReadySceneMipBias() ||
                    pipeline.StageHasReadyResources(u32(Shader::SwStage::Vertex)))
-                : pipeline.UsesReadySceneMipBias();
+                : (!ShaderV2::ReadyUnifiedMipBiasWanted() && pipeline.UsesReadySceneMipBias());
         if (mismatch) {
             if (out_reason != nullptr) {
                 *out_reason = "scene_mip_bias";
@@ -2210,7 +2210,7 @@ bool NonReadyAdmitWanted() noexcept {
 }
 
 bool CeRingWanted() noexcept {
-    static const bool on = !bb_env_off("BB_V2_READY_CE_RING");
+    static const bool on = bb_env_on("BB_V2_READY_CE_RING") != 0;
     return on;
 }
 
@@ -2981,9 +2981,11 @@ void SetSceneMipBias(float bias) noexcept {
         return;
     }
     BbResources::ReadyValues::NoteMemoEpoch();
-    // Changing between two non-zero upscaler presets keeps spec_key bit 8 = 1 while changing the
-    // VkSampler mipLodBias magnitude: advance the Ready table epoch so biased entries republish.
-    if (prev != 0u && bits != 0u && ShaderV2::ReadyMipBiasWanted()) {
+    // Changing scene LOD bias (including 0 <-> non-zero under BB_V2_READY_UNIFIED_MIP_BIAS)
+    // keeps spec_key bit 8 = 1 while changing the VkSampler mipLodBias magnitude: advance the
+    // Ready table epoch so biased entries republish with the live bias.
+    if (ShaderV2::ReadyMipBiasWanted() &&
+        (ShaderV2::ReadyUnifiedMipBiasWanted() || (prev != 0u && bits != 0u))) {
         std::scoped_lock lock{s.mutex};
         s.extra_epoch_salt.fetch_add(1, std::memory_order_release);
         EnsureEpochLocked(s);

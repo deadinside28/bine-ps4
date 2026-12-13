@@ -550,7 +550,8 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             // The vertex sharp set is not part of the memo key, so the sibling's ReadyFetchSpec
             // is compared first; a mismatch means this draw is another specialization.
             const u8 want_scene_mip_bias =
-                u8(ShaderV2::ReadyMipBiasWanted() && V2Ready::SceneMipBiasActive());
+                u8(ShaderV2::ReadyMipBiasWanted() &&
+                   (ShaderV2::ReadyUnifiedMipBiasWanted() || V2Ready::SceneMipBiasActive()));
             bool skip_upgrade = false;
             if (PlainUpgradeWanted() && !suppress_ready_ && V2Ready::Available()) {
                 RememberedVariant* plain_sibling = nullptr;
@@ -772,7 +773,8 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         u64 pulled_fetch = 0;
         const bool want_pull = V2VertexPull::Wanted();
         const u8 want_scene_mip_bias =
-            u8(ShaderV2::ReadyMipBiasWanted() && V2Ready::SceneMipBiasActive());
+            u8(ShaderV2::ReadyMipBiasWanted() &&
+               (ShaderV2::ReadyUnifiedMipBiasWanted() || V2Ready::SceneMipBiasActive()));
         for (size_t entry_way = 0; entry_way < RememberedEntryWays; ++entry_way) {
             RememberedEntry& e = remembered_entries[entry_base + entry_way];
             if (e.pipeline == nullptr || !(e.key == select_key) || e.vs != h.vs ||
@@ -1003,7 +1005,9 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
                                               false, ShaderV2::ReadyFlatOnlyWanted())
                         : 0;
     };
-    const bool scene_mip_bias = ShaderV2::ReadyMipBiasWanted() && V2Ready::SceneMipBiasActive();
+    const bool scene_mip_bias =
+        ShaderV2::ReadyMipBiasWanted() &&
+        (ShaderV2::ReadyUnifiedMipBiasWanted() || V2Ready::SceneMipBiasActive());
     const bool ps_scene_mip_bias =
         std::popcount(pipeline->GetGraphicsKey().mrt_mask & 0xffu) >= 5 && scene_mip_bias;
     const u64 vs_gate_state =

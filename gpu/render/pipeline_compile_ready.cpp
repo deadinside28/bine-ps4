@@ -134,10 +134,10 @@ const V2ProgramModule* PipelineCache::ReadyModule(const Shader::Info& info,
         u32(info.mrt_mask) |
         (fragment != nullptr && fragment->motion_vectors ? (1u << Shader::MotionVectors::Output)
                                                          : 0u);
-    const bool stage_scene_mip_bias = info.sw_stage == Shader::SwStage::Fragment &&
-                                      std::popcount(eff_mrt & 0xffu) >= 5 &&
-                                      ShaderV2::ReadyMipBiasWanted() &&
-                                      V2Ready::SceneMipBiasActive();
+    const bool stage_scene_mip_bias =
+        info.sw_stage == Shader::SwStage::Fragment && std::popcount(eff_mrt & 0xffu) >= 5 &&
+        ShaderV2::ReadyMipBiasWanted() &&
+        (ShaderV2::ReadyUnifiedMipBiasWanted() || V2Ready::SceneMipBiasActive());
     // BB_V2_READY_PULL_FLAT_ONLY: the pulled module (the recorder's draws) gets the flat-read
     // form without forcing it on the inline hardware-fetch modules. The bit is module content,
     // so the stage state and the compiled module always agree.

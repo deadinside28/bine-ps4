@@ -2100,7 +2100,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 (witness_key_active && ensure_draw_witness()) ? draw_witness : 0;
             if (!witness_key_active || draw_witness_ok) {
                 const bool want_mip_bias =
-                    witness_key_active && env.scene_mip_bias_active &&
+                    witness_key_active &&
+                    (ShaderV2::ReadyUnifiedMipBiasWanted() || env.scene_mip_bias_active) &&
                     formats.num_color_attachments >= 5;
                 const u64 primary_witness =
                     witness_key_active ? SaltWitnessForSceneMipBias(base_witness, want_mip_bias)

@@ -360,6 +360,11 @@ enum class ReadyResourceDetail : u8 {
 /// when the temporal upscaler's scene LOD bias is active instead of failing the scene_mip_bias gate.
 [[nodiscard]] bool ReadyMipBiasWanted();
 
+/// BB_V2_READY_UNIFIED_MIP_BIAS: always tag eligible >=5-MRT Ready fragment samplers with bit 8
+/// (apply_scene_mip_bias) so a single FS SPIR-V serves both native (extra_lod_bias=0) and upscaled
+/// modes without compiling a second FS variant or failing scene_mip_bias gates on native draws.
+[[nodiscard]] bool ReadyUnifiedMipBiasWanted();
+
 /// BB_V2_READY_MOTION: Ready VS/PS and VertexPull modules may carry object motion vectors
 /// (selection.motion) while the recorder supplies the camera and bone/instance descriptors.
 [[nodiscard]] bool ReadyMotionWanted();

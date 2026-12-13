@@ -204,10 +204,10 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         u32(info.mrt_mask) |
         (fragment != nullptr && fragment->motion_vectors ? (1u << Shader::MotionVectors::Output)
                                                          : 0u);
-    const bool stage_scene_mip_bias = ready && info.sw_stage == Shader::SwStage::Fragment &&
-                                      std::popcount(eff_mrt & 0xffu) >= 5 &&
-                                      ShaderV2::ReadyMipBiasWanted() &&
-                                      V2Ready::SceneMipBiasActive();
+    const bool stage_scene_mip_bias =
+        ready && info.sw_stage == Shader::SwStage::Fragment &&
+        std::popcount(eff_mrt & 0xffu) >= 5 && ShaderV2::ReadyMipBiasWanted() &&
+        (ShaderV2::ReadyUnifiedMipBiasWanted() || V2Ready::SceneMipBiasActive());
     const GcnV2::Spirv::ReadyInfo ready_info = ShaderV2::BuildRuntimeReadyInfo(
         profile, ready, pulled, multistage, stage_scene_mip_bias);
     const u32 subgroup_size = ShaderV2::EffectiveSubgroupSize(info, code, profile);

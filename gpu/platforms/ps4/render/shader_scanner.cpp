@@ -1290,11 +1290,18 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
             bool has_motion_canonical = false;
             u64 motion_canonical_sh = 0;
             u32 motion_canonical_sg = 0;
+            const bool unified_mip_bias = !bb_env_off("BB_V2_READY_MIP_BIAS") &&
+                                          !bb_env_off("BB_V2_READY_UNIFIED_MIP_BIAS");
+            GcnV2::Spirv::ReadyInfo stage_ready_info = ready_info;
+            if (prog.stage == GcnV2::Spirv::Stage::Fragment && unified_mip_bias &&
+                std::popcount(active_mrt_mask) >= 5) {
+                stage_ready_info.scene_mip_bias = true;
+            }
             if (prog.stage == GcnV2::Spirv::Stage::Vertex ||
                 prog.stage == GcnV2::Spirv::Stage::Fragment ||
                 (prog.stage == GcnV2::Spirv::Stage::Compute && options.compile_compute)) {
                 CanonicalStageCompileResult res = TryCompileCanonicalStageSpirv(
-                    *cached, profile, ready_info,
+                    *cached, profile, stage_ready_info,
                     prog.has_compute_num_thread ? std::optional{prog.compute_num_thread}
                                                 : std::nullopt,
                     vs_meta_ptr, ps_meta_ptr, false, cs_meta_ptr);
@@ -1418,7 +1425,8 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                         }
                     } else if (prog.stage == GcnV2::Spirv::Stage::Fragment &&
                                res.fragment_info.has_value()) {
-                        has_canonical = emit_fs_result(res, ready_info, canonical_sh, canonical_sg);
+                        has_canonical =
+                            emit_fs_result(res, stage_ready_info, canonical_sh, canonical_sg);
                         // Precompile shifted interpolant location layouts derived from Gnmx VS
                         // export semantics + PS input semantics in the game files.
                         if (scan_ps_semantics && ps_meta_ptr != nullptr &&
@@ -1497,7 +1505,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                     sres.translation = std::move(tr);
                                     u64 ssh = 0;
                                     u32 ssg = 0;
-                                    (void)emit_fs_result(sres, ready_info, ssh, ssg);
+                                    (void)emit_fs_result(sres, stage_ready_info, ssh, ssg);
                                     if (CanSynthesizeMotionVariant(
                                             *cached->front, GcnV2::Spirv::Stage::Fragment, nullptr,
                                             &shifted)) {
@@ -1620,10 +1628,13 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                             }
                         }
                         // 5+ MRT G-buffer fragment shaders switch to scene_mip_bias=true once an
-                        // upscaled scene target activates during gameplay.
+                        // upscaled scene target activates during gameplay. Under
+                        // BB_V2_READY_UNIFIED_MIP_BIAS=1 (default), stage_ready_info already has
+                        // scene_mip_bias=true so a single FS SPIR-V serves both native and upscaled.
                         if (unify_synth && std::popcount(active_mrt_mask) >= 5 &&
-                            !ready_info.scene_mip_bias && !bb_env_off("BB_V2_READY_MIP_BIAS")) {
-                            GcnV2::Spirv::ReadyInfo mip_ready = ready_info;
+                            !stage_ready_info.scene_mip_bias &&
+                            !bb_env_off("BB_V2_READY_MIP_BIAS")) {
+                            GcnV2::Spirv::ReadyInfo mip_ready = stage_ready_info;
                             mip_ready.scene_mip_bias = true;
                             CanonicalStageCompileResult mip_res = TryCompileCanonicalStageSpirv(
                                 *cached, profile, mip_ready, std::nullopt, nullptr, ps_meta_ptr,
@@ -1637,10 +1648,12 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                         if (options.compile_compute) {
                             spirv_compiled.fetch_add(1, std::memory_order_relaxed);
                             const auto& ci = *res.compute_info;
+                            // FormatSalt() in v2_bind_compute.cpp returns std::optional<u64>(0)
+                            // (not std::nullopt) when a compute shader has no formatted buffers.
                             const u64 sh = BinePs4::StageHashUtil::ComputeStageHash(
                                 ci, res.subgroup_size,
                                 BinePs4::StageHashUtil::FloatModesHash(ci.float_modes),
-                                std::nullopt, 0ull);
+                                std::optional<u64>{0ull}, 0ull);
                             if (trace) {
                                 std::printf("Scan trace: pgm=%016llx stage=%u state=%016llx sg=%u\n",
                                             static_cast<unsigned long long>(prog.hash), prog.orb_type,
@@ -1675,23 +1688,31 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                             *cached->front, prog.stage,
                             res.vertex_info.has_value() ? &*res.vertex_info : nullptr,
                             res.fragment_info.has_value() ? &*res.fragment_info : nullptr)) {
+                        GcnV2::Spirv::ReadyInfo motion_ready_info = stage_ready_info;
+                        if (prog.stage == GcnV2::Spirv::Stage::Fragment && unified_mip_bias &&
+                            std::popcount(active_mrt_mask |
+                                          (1u << Shader::MotionVectors::Output)) >= 5) {
+                            motion_ready_info.scene_mip_bias = true;
+                        }
                         CanonicalStageCompileResult mres = TryCompileCanonicalMotionStageSpirv(
-                            *cached, profile, ready_info, vs_meta_ptr, ps_meta_ptr);
+                            *cached, profile, motion_ready_info, vs_meta_ptr, ps_meta_ptr);
                         if (mres.ok && !mres.spirv.empty()) {
                             if (prog.stage == GcnV2::Spirv::Stage::Vertex &&
                                 mres.vertex_info.has_value()) {
                                 has_motion_canonical = emit_vs_result(
-                                    mres, ready_info, motion_canonical_sh, motion_canonical_sg);
+                                    mres, motion_ready_info, motion_canonical_sh,
+                                    motion_canonical_sg);
                             } else if (prog.stage == GcnV2::Spirv::Stage::Fragment &&
                                        mres.fragment_info.has_value()) {
                                 has_motion_canonical = emit_fs_result(
-                                    mres, ready_info, motion_canonical_sh, motion_canonical_sg);
+                                    mres, motion_ready_info, motion_canonical_sh,
+                                    motion_canonical_sg);
                                 if (unify_synth &&
                                     std::popcount(active_mrt_mask |
                                                   (1u << Shader::MotionVectors::Output)) >= 5 &&
-                                    !ready_info.scene_mip_bias &&
+                                    !motion_ready_info.scene_mip_bias &&
                                     !bb_env_off("BB_V2_READY_MIP_BIAS")) {
-                                    GcnV2::Spirv::ReadyInfo mip_ready = ready_info;
+                                    GcnV2::Spirv::ReadyInfo mip_ready = motion_ready_info;
                                     mip_ready.scene_mip_bias = true;
                                     CanonicalStageCompileResult mip_mres =
                                         TryCompileCanonicalMotionStageSpirv(

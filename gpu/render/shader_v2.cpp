@@ -1208,6 +1208,13 @@ bool ReadyMipBiasWanted() {
     return on;
 }
 
+bool ReadyUnifiedMipBiasWanted() {
+    static const bool on = [] {
+        return ReadyMipBiasWanted() && !bb_env_off("BB_V2_READY_UNIFIED_MIP_BIAS");
+    }();
+    return on;
+}
+
 bool ReadyMotionWanted() {
     static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_MOTION"); }();
     return on;
