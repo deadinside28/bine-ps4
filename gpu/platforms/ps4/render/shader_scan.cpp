@@ -537,21 +537,28 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                 }
             }
             if (program.type == 1u && program.code_offset >= 48u) {
-                const auto try_parse_vs_common = [&](size_t common_pos) -> bool {
-                    if (common_pos + 48u > program.code_offset) {
+                const auto try_parse_vs_common = [&](size_t common_pos, bool compact = false) -> bool {
+                    const size_t common_size = compact ? 8u : 16u;
+                    const size_t fixed_size = common_size + 32u;
+                    const size_t available = program.code_offset - common_pos;
+                    if (available < fixed_size) {
                         return false;
                     }
                     u32 common_dw0 = 0;
                     std::memcpy(&common_dw0, data.data() + common_pos, sizeof(common_dw0));
-                    if ((common_dw0 & 0x007FFFFFu) != program.length) {
+                    const u32 shader_size = common_dw0 & 0x007FFFFFu;
+                    if (compact ? shader_size != offset + BlockSize : shader_size != program.length) {
                         return false;
                     }
                     const u32 num_usage_slots = (common_dw0 >> 24) & 0xFFu;
-                    if (num_usage_slots > 64u) {
+                    if (num_usage_slots > 64u || fixed_size + size_t(num_usage_slots) * 4u > available) {
                         return false;
                     }
                     u32 vs_regs[7]{};
-                    std::memcpy(vs_regs, data.data() + common_pos + 16u, sizeof(vs_regs));
+                    std::memcpy(vs_regs, data.data() + common_pos + common_size, sizeof(vs_regs));
+                    if (compact && vs_regs[0] != available) {
+                        return false;
+                    }
                     if (vs_regs[2] == 0u || ((vs_regs[3] >> 1) & 0x1Fu) > 16u) {
                         return false;
                     }
@@ -559,12 +566,12 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                         (vs_regs[6] & 0xFFF00000u) != 0u) {
                         return false;
                     }
-                    const u8 num_in_sem = data[common_pos + 44u];
-                    const u8 num_exp_sem = data[common_pos + 45u];
+                    const u8 num_in_sem = data[common_pos + common_size + 28u];
+                    const u8 num_exp_sem = data[common_pos + common_size + 29u];
                     if (num_in_sem > 32u || num_exp_sem > 32u) {
                         return false;
                     }
-                    const size_t sem_off = common_pos + 48u + size_t(num_usage_slots) * 4u;
+                    const size_t sem_off = common_pos + fixed_size + size_t(num_usage_slots) * 4u;
                     const size_t sem_end = sem_off + size_t(num_in_sem) * 4u;
                     if (sem_end > program.code_offset) {
                         return false;
@@ -587,12 +594,13 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                         }
                         meta.input_semantics[i] = {sem, vgpr, elems, rsv};
                     }
+                    // Gnmx ExportSemantic is 2 bytes: byte 0 = m_semantic, byte 1 bits 0..4 = m_outIndex.
                     const size_t exp_off = sem_end;
-                    const size_t exp_end = exp_off + size_t(num_exp_sem) * 4u;
+                    const size_t exp_end = exp_off + size_t(num_exp_sem) * 2u;
                     if (num_exp_sem > 0u && exp_end <= program.code_offset) {
                         bool exp_ok = true;
                         for (u32 i = 0; i < num_exp_sem; ++i) {
-                            const size_t p = exp_off + size_t(i) * 4u;
+                            const size_t p = exp_off + size_t(i) * 2u;
                             const u8 sem = data[p + 0u];
                             const u8 out_idx = data[p + 1u] & 0x1Fu;
                             if (out_idx >= 32u) {
@@ -610,18 +618,29 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                     return true;
                 };
                 const size_t scan_back = std::min<size_t>(program.code_offset, 1024u);
-                for (size_t back = 64u; back <= scan_back; back += 4u) {
+                // Compact Shdr VS header (stage byte 8 == 1, header dwords at byte 9).
+                for (size_t back = 56u; back <= scan_back; back += 4u) {
                     const size_t pos = program.code_offset - back;
-                    u32 magic = 0;
-                    std::memcpy(&magic, data.data() + pos, sizeof(magic));
-                    if (magic == 0x52444853u && data[pos + 6u] == 2u &&
-                        try_parse_vs_common(pos + 16u)) {
+                    if (std::memcmp(data.data() + pos, "Shdr", 4) == 0 &&
+                        data[pos + 8u] == 1u && size_t(data[pos + 9u]) * 4u == back - 16u &&
+                        try_parse_vs_common(pos + 16u, true)) {
                         break;
                     }
                 }
                 if (!program.has_vs_meta) {
+                    for (size_t back = 64u; back <= scan_back; back += 4u) {
+                        const size_t pos = program.code_offset - back;
+                        u32 magic = 0;
+                        std::memcpy(&magic, data.data() + pos, sizeof(magic));
+                        if (magic == 0x52444853u && data[pos + 6u] == 2u &&
+                            try_parse_vs_common(pos + 16u, false)) {
+                            break;
+                        }
+                    }
+                }
+                if (!program.has_vs_meta) {
                     for (size_t back = 48u; back <= scan_back; back += 4u) {
-                        if (try_parse_vs_common(program.code_offset - back)) {
+                        if (try_parse_vs_common(program.code_offset - back, false)) {
                             break;
                         }
                     }
@@ -677,11 +696,12 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                     meta.cb_shader_mask = ps_regs[11];
                     const u8 num_in_sem = data[common_pos + common_size + 48u];
                     const size_t sem_off = common_pos + fixed_size + size_t(num_usage_slots) * 4u;
-                    const size_t sem_end = sem_off + size_t(num_in_sem) * 4u;
+                    // Gnmx PixelInputSemantic is 2 bytes: byte 0 = m_semantic, byte 1 = flags.
+                    const size_t sem_end = sem_off + size_t(num_in_sem) * 2u;
                     if (num_in_sem > 0u && num_in_sem <= 32u && sem_end <= program.code_offset) {
                         meta.num_input_semantics = num_in_sem;
                         for (u32 i = 0; i < num_in_sem; ++i) {
-                            const size_t p = sem_off + size_t(i) * 4u;
+                            const size_t p = sem_off + size_t(i) * 2u;
                             const u8 sem = data[p + 0u];
                             const u8 flags = data[p + 1u];
                             meta.input_semantics[i] = {

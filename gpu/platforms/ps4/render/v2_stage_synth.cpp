@@ -536,6 +536,13 @@ void SynthesizeImageAndSamplerSpecs(
     }
 
     const bool unify = UnifySynthEnabled();
+    // plan.node_slots[mid] holds Resource::slot (NOT the vector index into plan.resources!), so
+    // map slot -> resource index first instead of indexing a vector sized to plan.resources.size().
+    std::unordered_map<u32, size_t> slot_to_res_idx;
+    slot_to_res_idx.reserve(plan.resources.size());
+    for (size_t i = 0; i < plan.resources.size(); ++i) {
+        slot_to_res_idx.emplace(plan.resources[i].slot, i);
+    }
     std::vector<bool> slot_cube(plan.resources.size(), false);
     std::vector<bool> slot_3d(plan.resources.size(), false);
 
@@ -589,9 +596,14 @@ void SynthesizeImageAndSamplerSpecs(
                 continue;
             }
             const u32 slot = plan.node_slots[inst.imm];
-            if (slot == GcnV2::Plan::NoSlot || slot >= plan.resources.size()) {
+            if (slot == GcnV2::Plan::NoSlot) {
                 continue;
             }
+            const auto res_it = slot_to_res_idx.find(slot);
+            if (res_it == slot_to_res_idx.end()) {
+                continue;
+            }
+            const size_t res_idx = res_it->second;
             const u32 mod_words = GcnV2::Spirv::ImageModifierWords(mem.image_mods);
             if (mem.address_words <= mod_words || mem.address_arg == GcnV2::Ps4Abi::NoArg) {
                 continue;
@@ -604,23 +616,23 @@ void SynthesizeImageAndSamplerSpecs(
             if (unify) {
                 // mem/image.cpp sets address_words = 4 + mod_words for ImageSample/ImageGather,
                 // so check the 3rd coordinate operand directly for V_CUBEID_F32 patterns, and
-                // also catch V_CUBESC/V_CUBETC (+1.5f bias) with DA=1.
-                const bool is_arrayed = (plan.resources[slot].usage & GcnV2::Plan::UsageArray) != 0;
+                // also catch V_CUBESC/V_CUBETC (+1.5f bias on both U and V).
+                const bool is_arrayed =
+                    (plan.resources[res_idx].usage & GcnV2::Plan::UsageArray) != 0;
                 if ((third_coord_idx < args.size() &&
                      IsCubeIdSelectPattern(ir, args[third_coord_idx], true)) ||
-                    (is_arrayed &&
-                     ((u_coord_idx < args.size() && is_cube_uv_bias(args[u_coord_idx])) ||
-                      (v_coord_idx < args.size() && is_cube_uv_bias(args[v_coord_idx]))))) {
-                    slot_cube[slot] = true;
+                    (u_coord_idx < args.size() && v_coord_idx < args.size() &&
+                     is_cube_uv_bias(args[u_coord_idx]) && is_cube_uv_bias(args[v_coord_idx]))) {
+                    slot_cube[res_idx] = true;
                 } else if (coord_words == 3 && !is_arrayed) {
-                    slot_3d[slot] = true;
+                    slot_3d[res_idx] = true;
                 }
             } else if (coord_words == 3) {
                 if (third_coord_idx < args.size() &&
                     IsCubeIdSelectPattern(ir, args[third_coord_idx], false)) {
-                    slot_cube[slot] = true;
-                } else if ((plan.resources[slot].usage & GcnV2::Plan::UsageArray) == 0) {
-                    slot_3d[slot] = true;
+                    slot_cube[res_idx] = true;
+                } else if ((plan.resources[res_idx].usage & GcnV2::Plan::UsageArray) == 0) {
+                    slot_3d[res_idx] = true;
                 }
             }
         }

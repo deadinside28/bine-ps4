@@ -1012,6 +1012,9 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 unique_vs_exports.push_back(map);
             }
         }
+        std::printf("Precompile: extracted %zu unique Gnmx VS export semantic maps\n",
+                    unique_vs_exports.size());
+        std::fflush(stdout);
     }
     auto worker = [&] {
         LowerWorkerThreadPriority();
