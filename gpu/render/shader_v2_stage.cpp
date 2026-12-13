@@ -162,8 +162,11 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
     out.max_viewport_width = profile.max_viewport_width;
     out.max_viewport_height = profile.max_viewport_height;
     out.motion_vectors = vs.motion_vectors;
-    out.scene_jitter =
-        V2JitterShader::Enabled() && !vs.clip_disable && V2JitterShader::BufferAddress() != 0;
+    const bool jitter_active =
+        (V2JitterShader::Enabled() ||
+         (ShaderV2::UnifiedMotionJitterWanted() && V2JitterShader::DynamicBinding())) &&
+        !vs.clip_disable && V2JitterShader::BufferAddress() != 0;
+    out.scene_jitter = jitter_active;
     out.scene_jitter_address = out.scene_jitter && !V2JitterShader::DynamicBinding()
                                    ? V2JitterShader::BufferAddress()
                                    : 0;

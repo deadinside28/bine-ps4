@@ -376,6 +376,9 @@ enum class ReadyResourceDetail : u8 {
 /// BB_V2_UNIFIED_COMPUTE: unify compute stage state hashes and specializations.
 [[nodiscard]] bool UnifiedComputeWanted();
 
+/// BB_V2_UNIFIED_MOTION_JITTER: unify dynamic scene_jitter across native/upscaled VS modules.
+[[nodiscard]] bool UnifiedMotionJitterWanted();
+
 /// BB_V2_READY_MOTION: Ready VS/PS and VertexPull modules may carry object motion vectors
 /// (selection.motion) while the recorder supplies the camera and bone/instance descriptors.
 [[nodiscard]] bool ReadyMotionWanted();
