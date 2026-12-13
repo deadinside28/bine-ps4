@@ -30,9 +30,13 @@ layout(push_constant) uniform Push {
     uint first_input;
     // BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT: a packed list of slot indices (0: use first_input).
     uvec2 slot_list_bda;
+    uint input_capacity;
+    uint plan_capacity;
+    uint row_capacity;
+    uint row_stride;
 } pc;
 
-layout(buffer_reference, std430, buffer_reference_align = 64) buffer InputRef { uint words[96]; };
+layout(buffer_reference, std430, buffer_reference_align = 64) readonly buffer InputRef { uint words[128]; };
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer PlanRef { uint words[6144]; };
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer RowRef { uint words[]; };
 layout(buffer_reference, std430, buffer_reference_align = 64) buffer CeOverrideRef { uint words[16]; };
@@ -403,6 +407,9 @@ void Main() {
     const uint64_t slot_list_bda = PackUvec2(pc.slot_list_bda);
     const uint slot = slot_list_bda != 0ul ? WordRef(slot_list_bda).words[gid]
                                            : (pc.first_input + gid);
+    if (slot >= pc.input_capacity) {
+        return;
+    }
     InputRef in_rec = InputRef(PackUvec2(pc.input_bda) + uint64_t(slot) * InputStride);
     const uint plan_id = in_rec.words[InPlanId];
     const uint in_flags = in_rec.words[InFlags];
@@ -412,6 +419,10 @@ void Main() {
     const uint row_id = in_rec.words[InRowId];
     const uint64_t ce_bda = uint64_t(in_rec.words[InCeOverrideLo]) |
                             (uint64_t(in_rec.words[InCeOverrideHi]) << 32);
+    // Validate before constructing a physical pointer, including for slot-list dispatches.
+    if (plan_id >= pc.plan_capacity || row_id >= pc.row_capacity) {
+        return;
+    }
     PlanRef plan = PlanRef(PackUvec2(pc.plan_bda) + uint64_t(plan_id) * PlanStride);
     const uint flags = plan.words[PlanFlags];
     const uint stage_mask = plan.words[PlanStageMask];
@@ -419,6 +430,9 @@ void Main() {
     const bool multistage = (flags & PlanMultistage) != 0u;
     const bool typed_hw = (flags & PlanTypedHw) != 0u;
     const bool nested_srt = (flags & PlanNestedSrt) != 0u;
+    if (row_stride != pc.row_stride) {
+        return; // the selected destination must match the immutable plan
+    }
     const uint64_t row_bda = PackUvec2(pc.rows_bda) + uint64_t(row_id) * uint64_t(row_stride);
     RowRef row = RowRef(row_bda);
 

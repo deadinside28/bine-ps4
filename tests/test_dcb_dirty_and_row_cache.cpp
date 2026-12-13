@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Step 5 CPU unit tests: DcbDirtyBits register classification, CachedPrepRowTemplate 384-byte
+// Step 5 CPU unit tests: DcbDirtyBits register classification, CachedPrepRowTemplate 512-byte
 // ReadyGpuPrepInput + packed T#/S# equivalence against reference construction, and
 // CanonicalPipelinePrimType dynamic-topology class folding.
 
@@ -12,6 +12,7 @@
 
 #include "gcn/sharps.h"
 #include "render/game_vk_dirty_cache.h"
+#include "render/game_vk_prep_arena.h"
 
 namespace {
 
@@ -161,6 +162,25 @@ void TestPrepRowTemplateSingleAndMultistage() {
                               /*zero_unused=*/true, regs.vs_program.user_data,
                               regs.ps_program.user_data);
     assert(std::memcmp(&ref_in, &fast_in, sizeof(ref_in)) == 0);
+
+    // A single-stage MRT fallback carries its export words in the clip payload.
+    // The compute dispatch must still select the large single-stage arena.
+    using namespace Shader::AbiV2;
+    for (bool nested : {false, true}) {
+        const u32 stride = ReadyGpuRowBytes(false, nested);
+        const u64 multi_bytes = u64(kMultiPrepCapacity) * ReadyGpuRowBytes(true, nested);
+        const u32 slot = u32(multi_bytes / stride);
+        assert(slot < kPrepCapacity && u64(slot) * stride == multi_bytes);
+        single_tpl.WritePrepInput(fast_in, false, slot, 5u, 0x00FF07FFu, 16u, true,
+                                  regs.vs_program.user_data, regs.ps_program.user_data);
+        fast_in.flags |= ReadyGpuPrepInputClipPlanes;
+        const bool routed_multi = (fast_in.flags & kInputMultistageFlag) != 0u;
+        const u64 dst_size = routed_multi ? multi_bytes : u64(kPrepCapacity) * stride;
+        assert((u64(fast_in.row_id) + 1) * stride <= dst_size);
+        assert(!routed_multi);
+    }
+    assert((CachedPrepRowTemplate::kInputMultistageBit & ReadyGpuPrepInputClipPlanes) == 0u);
+    assert(CachedPrepRowTemplate::kInputMultistageBit == kInputMultistageFlag);
 
     // Pre-zeroed arena mode (BB_GAME_VK_DIRECT_PREP_NO_ZERO=1) must also match bit-for-bit.
     Shader::AbiV2::ReadyGpuPrepInput arena_ref{};

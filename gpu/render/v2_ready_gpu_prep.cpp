@@ -474,6 +474,11 @@ bool GpuPrepInitialize(const Instance& instance, Scheduler& scheduler,
         std::printf("V2 GPU flat prep: disabled (allocation failed)\n");
         return false;
     }
+    if (bb_env("BB_BDA_LOG")) {
+        std::printf("BDA: prep plans at GPU %#llx (%u x %u bytes)\n",
+                    (unsigned long long)created->plans->BufferDeviceAddress(), PlanCount,
+                    ReadyGpuPrepPlanStride);
+    }
     std::memset(created->plans->mapped_data.data(), 0,
                 created->plans->mapped_data.size());
     std::memset(created->control->mapped_data.data(), 0,
@@ -785,6 +790,10 @@ bool GpuPrepDispatch(Rasterizer& rasterizer, Scheduler& scheduler, bool multista
         .rows_bda_hi = u32(rows_bda >> 32),
         .num_draws = 1,
         .first_input = out.input,
+        .input_capacity = InputCount,
+        .plan_capacity = PlanCount,
+        .row_capacity = rows.count,
+        .row_stride = rows.bytes,
     };
     const bool verify = out.verify;
     vk::PipelineStageFlags2 after_stages =
@@ -1039,6 +1048,7 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
     const u64 input_bda = me->inputs.BaseBda();
     const u64 plan_bda = me->plans->BufferDeviceAddress();
     for (const BatchRun& run : runs) {
+        const Ring& rows = run.multistage ? me->device_multi : me->device_single;
         const u64 rows_bda = run.multistage ? multi_bda : single_bda;
         pushes.push_back(ReadyGpuPrepDispatchPush{
             .input_bda_lo = u32(input_bda),
@@ -1049,6 +1059,10 @@ bool GpuPrepBatchDispatch(GpuPrepBatch& batch, Rasterizer& rasterizer, Scheduler
             .rows_bda_hi = u32(rows_bda >> 32),
             .num_draws = run.count,
             .first_input = run.first_input,
+            .input_capacity = InputCount,
+            .plan_capacity = PlanCount,
+            .row_capacity = rows.count,
+            .row_stride = rows.bytes,
         });
     }
     vk::PipelineStageFlags2 after_stages = vk::PipelineStageFlagBits2::eAllGraphics;

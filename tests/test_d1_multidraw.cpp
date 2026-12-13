@@ -159,6 +159,7 @@ void ValidateSpirvVulkan13(const std::vector<u32>& words, const char* label) {
 }
 
 struct ParsedSpirvModuleInfo {
+    u32 color_specs = 0;
     bool has_draw_params_cap = false;
     bool has_draw_index_builtin = false;
     bool has_loc29_in = false;
@@ -205,6 +206,10 @@ ParsedSpirvModuleInfo InspectSpirvModule(const std::vector<u32>& words) {
         } else if (op == static_cast<u32>(spv::Op::OpDecorate) && wc >= 3u) {
             const u32 target = words[i + 1u];
             const u32 dec = words[i + 2u];
+            if (dec == static_cast<u32>(spv::Decoration::SpecId) && wc == 4u &&
+                words[i + 3u] < 56u) {
+                ++out.color_specs;
+            }
             if (dec == static_cast<u32>(spv::Decoration::Location) && wc >= 4u) {
                 loc_vars.emplace_back(target, words[i + 3u]);
             } else if (dec == static_cast<u32>(spv::Decoration::Flat)) {
@@ -629,6 +634,21 @@ void TestVsPsMultiDrawSpirvAndLocation29Guard() {
     Spirv::FragmentStageInfo fs_info{};
     fs_info.pos_x = true;
     fs_info.pos_y = true;
+
+    // The full push layout has no compact draw ID. The pipeline must still be able to
+    // specialize fragment exports even with dynamic color enabled for compact draws.
+    {
+        Spirv::ReadyInfo full{};
+        full.page_shift = 16u;
+        std::vector<u32> words;
+        Spirv::Error err{};
+        assert(Spirv::Generate(ps_ir, ps_cfg, ps_plan, Spirv::Stage::Fragment, words, &err,
+                               nullptr, 64u, nullptr, nullptr, nullptr, 65535u, nullptr, &fs_info,
+                               1u, false, false, nullptr, nullptr, nullptr, false, false, 0u,
+                               &full));
+        ValidateSpirvVulkan13(words, "PS_ReadyFull");
+        assert(InspectSpirvModule(words).color_specs > 0u);
+    }
 
     for (const bool use_bda : {true, false}) {
         Spirv::ReadyInfo ready_default{};

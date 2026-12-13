@@ -356,6 +356,11 @@ static_assert(ReadyGpuPrepPullOffset % sizeof(u32) == 0);
 /// pass's row buffer; the plan id is the pipeline's immutable plan.
 inline constexpr u32 ReadyGpuPrepInputVerify = 1u << 0;
 inline constexpr u32 ReadyGpuPrepInputClipPlanes = 1u << 1;
+// D1 selects the destination arena before dispatch. Both arenas can carry clip payloads
+// (including fragment export words), so the routing bit must be independent of them.
+inline constexpr u32 ReadyGpuPrepInputMultistage = 1u << 2;
+static_assert((ReadyGpuPrepInputMultistage &
+               (ReadyGpuPrepInputVerify | ReadyGpuPrepInputClipPlanes)) == 0);
 struct alignas(64) ReadyGpuPrepInput {
     u32 plan_id = 0;
     u32 flags = 0;
@@ -410,8 +415,14 @@ struct ReadyGpuPrepDispatchPush {
     u32 first_input = 0;
     u32 slot_list_bda_lo = 0;
     u32 slot_list_bda_hi = 0;
+    // Physical storage buffer references have no implicit descriptor bounds.
+    u32 input_capacity = 0;
+    u32 plan_capacity = 0;
+    u32 row_capacity = 0;
+    u32 row_stride = 0;
 };
-static_assert(sizeof(ReadyGpuPrepDispatchPush) == 40);
+static_assert(offsetof(ReadyGpuPrepDispatchPush, input_capacity) == 40);
+static_assert(sizeof(ReadyGpuPrepDispatchPush) == 56);
 
 /// The verify control buffer (host-cached): the compute shader counts rows that disagree with
 /// the CPU reference row, and the last mismatch's draw id.

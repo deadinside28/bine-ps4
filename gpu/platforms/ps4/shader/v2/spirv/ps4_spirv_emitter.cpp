@@ -40,15 +40,8 @@ struct DynamicFsSpecMrtHelperIds {
 
 struct DynamicFsSpecContextState {
     bool enabled = false;
-    bool gpu_flat_prep = false;
-    bool is_fragment = false;
     u32 active_mrt_mask = 0u;
-    u32 push_var_id = 0u;
-    u32 draw_member_const_id = 0u;
-    u32 masked_row_fn_id = 0u;
-    u32 masked_row_raw_load_id = 0u;
     u32 raw_push_fn_id = 0u;
-    u32 raw_push_load_id = 0u;
     std::array<DynamicFsSpecMrtHelperIds, ::Shader::MaxColorBuffers> mrts{};
     std::array<u32, ::Shader::AbiV2::SpecConstantCount> main_u32_ids{};
     std::array<u32, ::Shader::AbiV2::SpecConstantCount> main_bool_ids{};
@@ -353,58 +346,6 @@ void PostProcessDynamicColorSpecSpirv(std::vector<u32>& words,
         return (wc << 16) | static_cast<u32>(op);
     };
 
-    // 1. Non-multidraw single-stage Ready draws: mask bits [18..31] off draw_id loads.
-    if (state.gpu_flat_prep && state.masked_row_fn_id != 0u && state.push_var_id != 0u &&
-        state.draw_member_const_id != 0u) {
-        std::vector<u32> draw_id_acs;
-        std::size_t i = 5u;
-        while (i < words.size()) {
-            const u32 wc = words[i] >> 16;
-            const u32 op = words[i] & 0xFFFFu;
-            if (wc == 0u || i + wc > words.size()) {
-                break;
-            }
-            if (op == static_cast<u32>(spv::Op::OpAccessChain) && wc == 5u &&
-                words[i + 3u] == state.push_var_id &&
-                words[i + 4u] == state.draw_member_const_id) {
-                draw_id_acs.push_back(words[i + 2u]);
-            }
-            i += wc;
-        }
-        if (!draw_id_acs.empty()) {
-            const auto is_ac = [&](u32 id) noexcept {
-                for (const u32 ac : draw_id_acs) {
-                    if (ac == id) {
-                        return true;
-                    }
-                }
-                return false;
-            };
-            i = 5u;
-            while (i < words.size()) {
-                const u32 wc = words[i] >> 16;
-                const u32 op = words[i] & 0xFFFFu;
-                if (wc == 0u || i + wc > words.size()) {
-                    break;
-                }
-                if (op == static_cast<u32>(spv::Op::OpLoad) && wc == 4u) {
-                    const u32 res_id = words[i + 2u];
-                    const u32 ptr_id = words[i + 3u];
-                    if (is_ac(ptr_id) && res_id != state.masked_row_raw_load_id &&
-                        res_id != state.raw_push_load_id) {
-                        words[i] = spv_op(spv::Op::OpFunctionCall, 4u);
-                        words[i + 3u] = state.masked_row_fn_id;
-                    }
-                }
-                i += wc;
-            }
-        }
-    }
-
-    if (!state.is_fragment) {
-        return;
-    }
-
     u32 bound = words[3];
     u32 t_bool = 0u;
     u32 t_u32 = 0u;
@@ -413,7 +354,7 @@ void PostProcessDynamicColorSpecSpirv(std::vector<u32>& words,
     std::vector<std::pair<u32, u32>> spec_id_map; // (result_id, spec_id 0..55)
     std::vector<std::pair<u32, u32>> spec_type_map;
 
-    // 2. Strip OpDecorate SpecId 0..55 and convert OpSpecConstant* -> OpConstant*.
+    // 1. Strip OpDecorate SpecId 0..55 and convert OpSpecConstant* -> OpConstant*.
     {
         std::vector<u32> stripped;
         stripped.reserve(words.size() + 128u);
@@ -486,11 +427,7 @@ void PostProcessDynamicColorSpecSpirv(std::vector<u32>& words,
         words.swap(stripped);
     }
 
-    if (!state.gpu_flat_prep) {
-        return;
-    }
-
-    // 3. Rewrite sentinel OpSelect + OpReturnValue in each mrt_word_fn[cb] into structured
+    // 2. Rewrite sentinel OpSelect + OpReturnValue in each mrt_word_fn[cb] into structured
     //    OpSelectionMerge + OpBranchConditional so Tier-1 draws execute zero BDA row loads.
     if (t_u32 != 0u) {
         for (u32 cb = 0u; cb < ::Shader::MaxColorBuffers; ++cb) {
@@ -569,7 +506,7 @@ void PostProcessDynamicColorSpecSpirv(std::vector<u32>& words,
         if (fn_id == 0u) {
             return false;
         }
-        if (fn_id == state.raw_push_fn_id || fn_id == state.masked_row_fn_id) {
+        if (fn_id == state.raw_push_fn_id) {
             return true;
         }
         for (const auto& m : state.mrts) {
@@ -617,7 +554,7 @@ void PostProcessDynamicColorSpecSpirv(std::vector<u32>& words,
         return cid;
     };
 
-    // 4. Walk functions: rewrite main() uses to prologue SSA IDs, and inject local unpacks into
+    // 3. Walk functions: rewrite main() uses to prologue SSA IDs, and inject local unpacks into
     //    any non-main helper OpFunction that directly references SpecId 0..55.
     std::size_t i = (first_fn_idx != 0u) ? first_fn_idx : 5u;
     while (i < words.size()) {
@@ -2033,10 +1970,6 @@ void Ps4SpirvContext::DeclareReadyMultiDraw() {
         return;
     }
     const Sirit::Id u32_type = T(Basic::U32);
-    const Sirit::Id push_var = ReadyPush();
-    ready_md_push_var_id_ = push_var.value;
-    const u32 draw_member = ready_->PassParamsBdaActive() ? 1u : 12u;
-    ready_md_draw_member_const_id_ = ConstU32(draw_member).value;
     if (stage_ == Stage::Vertex) {
         ready_md_row_io_var_ = module_.AddGlobalVariable(
             Ptr(spv::StorageClass::Output, u32_type), spv::StorageClass::Output);
@@ -2053,7 +1986,6 @@ void Ps4SpirvContext::DeclareReadyMultiDraw() {
         module_.AddLabel(module_.OpLabel());
         const Sirit::Id b1 = T(Basic::Bool);
         const Sirit::Id pushed = ReadyCompactWord(12u);
-        ready_md_raw_load_id_ = pushed.value;
         const Sirit::Id draw_idx = VertexBuiltin(spv::BuiltIn::DrawIndex);
         const Sirit::Id is_no_row =
             module_.OpIEqual(b1, pushed, ConstU32(::Shader::AbiV2::ReadyCompactNoRow));
@@ -2080,68 +2012,6 @@ void Ps4SpirvContext::DeclareReadyMultiDraw() {
                          ReadyMultiDrawRowLocation);
         module_.Decorate(ready_md_row_io_var_, spv::Decoration::Flat);
         AddInterface(ready_md_row_io_var_);
-    }
-}
-
-void Ps4SpirvContext::PostProcessMultiDrawSpirv(std::vector<u32>& words) const {
-    if (!ready_multi_draw_ || words.size() <= 5u || ready_md_push_var_id_ == 0u ||
-        ready_md_draw_member_const_id_ == 0u) {
-        return;
-    }
-    std::vector<u32> draw_id_access_chains;
-    std::size_t i = 5u;
-    while (i < words.size()) {
-        const u32 wc = words[i] >> 16;
-        const u32 op = words[i] & 0xFFFFu;
-        if (wc == 0u || i + wc > words.size()) {
-            break;
-        }
-        if (op == static_cast<u32>(spv::Op::OpAccessChain) && wc == 5u &&
-            words[i + 3u] == ready_md_push_var_id_ &&
-            words[i + 4u] == ready_md_draw_member_const_id_) {
-            draw_id_access_chains.push_back(words[i + 2u]);
-        }
-        i += wc;
-    }
-    if (draw_id_access_chains.empty()) {
-        return;
-    }
-    const auto is_draw_ac = [&](u32 id) noexcept {
-        for (const u32 ac : draw_id_access_chains) {
-            if (ac == id) {
-                return true;
-            }
-        }
-        return false;
-    };
-    u32 dyn_raw_push_load_id = 0u;
-    {
-        DynamicFsSpecContextState dyn_state{};
-        if (GetDynamicFsSpecContext(this, dyn_state)) {
-            dyn_raw_push_load_id = dyn_state.raw_push_load_id;
-        }
-    }
-    i = 5u;
-    while (i < words.size()) {
-        const u32 wc = words[i] >> 16;
-        const u32 op = words[i] & 0xFFFFu;
-        if (wc == 0u || i + wc > words.size()) {
-            break;
-        }
-        if (op == static_cast<u32>(spv::Op::OpLoad) && wc == 4u) {
-            const u32 res_id = words[i + 2u];
-            const u32 ptr_id = words[i + 3u];
-            if (is_draw_ac(ptr_id) && res_id != ready_md_raw_load_id_ &&
-                res_id != dyn_raw_push_load_id) {
-                if (stage_ == Stage::Vertex && ready_md_row_fn_.value != 0u) {
-                    words[i] = (4u << 16) | static_cast<u32>(spv::Op::OpFunctionCall);
-                    words[i + 3u] = ready_md_row_fn_.value;
-                } else if (stage_ == Stage::Fragment && ready_md_row_io_var_.value != 0u) {
-                    words[i + 3u] = ready_md_row_io_var_.value;
-                }
-            }
-        }
-        i += wc;
     }
 }
 
@@ -2226,41 +2096,16 @@ void Ps4SpirvContext::DeclareFunctions() {
     }
     if (ready_ != nullptr) {
         DynamicFsSpecContextState dyn_state{};
-        if (GetDynamicFsSpecContext(this, dyn_state) && dyn_state.enabled &&
-            dyn_state.gpu_flat_prep) {
+        if (GetDynamicFsSpecContext(this, dyn_state) && dyn_state.enabled) {
             const Sirit::Id u32_type = T(Basic::U32);
             const Sirit::Id b1 = T(Basic::Bool);
             const Sirit::Id fn_type = module_.TypeFunction(u32_type);
-            const Sirit::Id push_var = ReadyPush();
-            const u32 draw_member = ready_->PassParamsBdaActive() ? 1u : 12u;
-            dyn_state.push_var_id = push_var.value;
-            dyn_state.draw_member_const_id = ConstU32(draw_member).value;
-
-            if (!ready_multi_draw_) {
-                const Sirit::Id mask_fn =
-                    module_.OpFunction(u32_type, spv::FunctionControlMask::Inline, fn_type);
-                module_.Name(mask_fn, "ready_masked_draw_row");
-                module_.AddLabel(module_.OpLabel());
-                const Sirit::Id pushed = ReadyCompactWord(12u);
-                dyn_state.masked_row_raw_load_id = pushed.value;
-                const Sirit::Id is_no_row =
-                    module_.OpIEqual(b1, pushed, ConstU32(::Shader::AbiV2::ReadyCompactNoRow));
-                const Sirit::Id masked = module_.OpBitwiseAnd(
-                    u32_type, pushed, ConstU32(::Shader::AbiV2::DynamicColorSpecRowMask));
-                const Sirit::Id resolved = module_.OpSelect(
-                    u32_type, is_no_row, ConstU32(::Shader::AbiV2::ReadyCompactNoRow), masked);
-                module_.OpReturnValue(resolved);
-                module_.OpFunctionEnd();
-                dyn_state.masked_row_fn_id = mask_fn.value;
-            }
-
-            if (dyn_state.is_fragment && dyn_state.active_mrt_mask != 0u) {
+            if (dyn_state.active_mrt_mask != 0u) {
                 const Sirit::Id raw_fn =
                     module_.OpFunction(u32_type, spv::FunctionControlMask::Inline, fn_type);
                 module_.Name(raw_fn, "ready_dyn_color_raw_push");
                 module_.AddLabel(module_.OpLabel());
                 const Sirit::Id raw_pushed = ReadyCompactWord(12u);
-                dyn_state.raw_push_load_id = raw_pushed.value;
                 module_.OpReturnValue(raw_pushed);
                 module_.OpFunctionEnd();
                 dyn_state.raw_push_fn_id = raw_fn.value;
@@ -2386,7 +2231,7 @@ void Ps4SpirvContext::EmitEntryPrologue() {
         EmitReadyFlatPrologue();
         DynamicFsSpecContextState dyn_state{};
         if (GetDynamicFsSpecContext(this, dyn_state) && dyn_state.enabled &&
-            dyn_state.gpu_flat_prep && dyn_state.is_fragment && dyn_state.active_mrt_mask != 0u) {
+            dyn_state.active_mrt_mask != 0u) {
             const Sirit::Id u32_type = T(Basic::U32);
             const Sirit::Id i32_type = T(Basic::I32);
             const Sirit::Id b1 = T(Basic::Bool);
@@ -4128,16 +3973,13 @@ bool Generate(const Ir::Program& program, const Ps4Abi::CfgState& cfg, const Pla
         tess, vertex, fragment, injection, bindless, bindless_all, table, table_draw_id, ready,
         upscale, sparse_page_shift};
     DynamicFsSpecContextGuard dyn_fs_guard{};
-    if (!bb_env_off("BB_GPL_FS_DYNAMIC_SPEC") && ready != nullptr && !ready->multistage) {
+    if (stage == Stage::Fragment && ready != nullptr && ready->gpu_flat_prep &&
+        !ready->multistage && !bb_env_off("BB_GPL_FS_DYNAMIC_SPEC")) {
         DynamicFsSpecContextState init_dyn{};
         init_dyn.enabled = true;
-        init_dyn.gpu_flat_prep = static_cast<bool>(ready->gpu_flat_prep);
-        init_dyn.is_fragment = (stage == Stage::Fragment);
-        if (init_dyn.is_fragment) {
-            init_dyn.active_mrt_mask = ComputeFragmentColorExportMask(program);
-            if ((fragment != nullptr && fragment->motion_vectors) || injection != nullptr) {
-                init_dyn.active_mrt_mask |= 0xFFu;
-            }
+        init_dyn.active_mrt_mask = ComputeFragmentColorExportMask(program);
+        if ((fragment != nullptr && fragment->motion_vectors) || injection != nullptr) {
+            init_dyn.active_mrt_mask |= 0xFFu;
         }
         RegisterDynamicFsSpecContext(&ps4_ctx, init_dyn);
         dyn_fs_guard.ctx = &ps4_ctx;
@@ -4195,7 +4037,6 @@ bool Generate(const Ir::Program& program, const Ps4Abi::CfgState& cfg, const Pla
         }
     }
     if (ok != 0) {
-        ps4_ctx.PostProcessMultiDrawSpirv(out);
         DynamicFsSpecContextState final_dyn{};
         if (GetDynamicFsSpecContext(&ps4_ctx, final_dyn) && final_dyn.enabled) {
             PostProcessDynamicColorSpecSpirv(out, final_dyn);
