@@ -28,6 +28,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <boost/compat/function_ref.hpp>
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 #include <tsl/robin_map.h>
@@ -135,7 +136,6 @@ struct V2ProgramModule {
     u32 elided_tcs_factors = 0; ///< store-only Hull tess-factor V# descriptors elided
     u32 subgroup_size = 64; ///< effective subgroup size the module was generated for (32 or 64)
     bool auto_wave32 = false; ///< true when BB_V2_AUTO_WAVE32 chose Wave32 for this module
-    bool precompiled_compute = false; ///< warmed in driver VkPipelineCache during startup precompile
 };
 
 /// Indirect draws: the user data registers the vertex and instance offsets go to.
@@ -277,7 +277,8 @@ public:
     /// `indirect`: the draw's arguments are in memory (never skipped while compiling).
     const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams bine_params = {},
                                                 const PreparedDraw* bine_prepared = nullptr,
-                                                bool bine_indirect = false);
+                                                bool bine_indirect = false,
+                                                boost::compat::function_ref<bool()> retry_admission = +[] { return false; });
 
     /// BB_GAME_VK_DIRECT: the pulled twin of a non-pulled Ready pipeline for the recorder's
     /// catalog (BB_GAME_VK_DIRECT), built by a full selection in V2VertexPull::CatalogScope and
@@ -451,7 +452,8 @@ private:
     const GraphicsPipeline* GetGraphicsPipelineImpl(const DrawIndirectParams bine_params,
                                                     const PreparedDraw* bine_prepared,
                                                     bool bine_indirect,
-                                                    bool bine_skipMemo = false);
+                                                    bool bine_skipMemo = false,
+                                                    boost::compat::function_ref<bool()> retry_admission = +[] { return false; });
     void EnsureNonReadyFallback(const GraphicsPipeline* pipeline, const DrawIndirectParams& params,
                                 bool indirect);
     /// A Ready pipeline returned from a cached/pending selection must still pass the draw-time

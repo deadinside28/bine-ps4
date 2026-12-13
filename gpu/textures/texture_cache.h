@@ -112,6 +112,7 @@ public:
         return registry_generation.load(std::memory_order_acquire);
     }
 
+    [[nodiscard]] vk::ImageView CubeDummyView() const { return cube_dummy_view.get(); }
     [[nodiscard]] ImageView& FindRenderTarget(ImageId image_id, const ImageDesc& desc);
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
     [[nodiscard]] u64 WideRangeGeneration() const noexcept {
@@ -347,6 +348,8 @@ private:
 
     Common::SlotVector<Image> slot_images;
     Common::SlotVector<ImageView> slot_image_views;
+    HostImage cube_dummy_image;
+    vk::UniqueImageView cube_dummy_view;
     ImageRegistry registry;
     RangeGenerations range_generations;
     std::recursive_mutex mutex;

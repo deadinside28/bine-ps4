@@ -1203,6 +1203,16 @@ u32 Rasterizer::PublishReadyResources(bool republish_active_targets) {
         const bool is_depth = kind == Shader::AbiV2::BindlessImageKind::Depth2D ||
                               kind == Shader::AbiV2::BindlessImageKind::Depth2DArray;
         const bool is_array = ((slot.spec_key >> 7) & 1u) != 0;
+        if (!is_depth && ((slot.spec_key >> 8) & 1u) && sharp.IsCubePlaceholder() &&
+            texture_cache.CubeDummyView()) {
+            const auto view = texture_cache.CubeDummyView();
+            const u32 index = Bindless::AcquireExternalImage(
+                kind, view, vk::ImageLayout::eShaderReadOnlyOptimal, nullptr);
+            if (index != Bindless::InvalidIndex) {
+                V2Ready::RegisterImage(slot.tsharp, slot.spec_key, index, {}, false, false);
+            }
+            return;
+        }
 
         Shader::ImageResource descriptor{};
         descriptor.is_depth = is_depth;

@@ -8,6 +8,7 @@
 // raster_bind.cpp and shader_v2.cpp in parallel; compute only needs one call site in each.
 
 #include "render/v2_bind_compute.h"
+#include "render/stage_state_hash.h"
 
 #include <vector>
 #include <unordered_map>
@@ -57,7 +58,6 @@
 namespace Vulkan {
 namespace {
 
-constexpr u64 ComputeSalt = 0x43324D5055544531ull; ///< a v2 compute key never equals an old one
 
 struct Stats {
     std::atomic<u64> seen{0};  ///< dispatches seen while the gate is on
@@ -859,7 +859,7 @@ void Attach(PipelineSelection& selection, ModuleEntry& entry, u64& compute_key) 
         selection.v2_compute_module_key = PipelineStore::ShaderV2ModuleKey(
             ShaderV2::StageHash(entry.pgm, stage, entry.state));
     }
-    compute_key = HashCombine(compute_key, ComputeSalt ^ entry.state);
+    compute_key = BinePs4::StageHashUtil::ComputePipelineHash(compute_key, entry.state);
     State().bound.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1111,39 +1111,10 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
             discovery_detail = plan->detail;
         }
     }
-    u64 state = HashCombine(u64(compute.user_data_dwords), u64(subgroup_size));
-    for (u32 i = 0; i < 3; ++i) {
-        state = HashCombine(state, u64(compute.num_thread[i]) |
-                                       (u64(compute.tgid_enable[i]) << 32));
-    }
-    state = HashCombine(state, u64(compute.lds_size));
-    state = HashCombine(state, ShaderV2::FloatModesHash(compute.float_modes));
-    const std::optional<u64> formats = FormatSalt(*info);
-    if (formats) {
-        state = HashCombine(state, *formats);
-    }
-    // FetchBufferFormat also lowers formatted V#s read from a constant table: the salt above sees
-    // the words flattened for this dispatch, and this keys the table's live words as well.
-    state = HashCombine(state, ShaderV2::TableFormatsState(*info, code));
-    // The module declares the images' dimensions, sampled types and storage-image formats; a
-    // dispatch whose T#s differ must not reuse another's module (the cache hit path performs no
-    // other format check).
-    for (const auto& image : compute.images) {
-        state = HashCombine(state, u64(image.slot) | (u64(u32(image.dim)) << 8) |
-                                       (u64(image.arrayed) << 12) | (u64(image.cube) << 13) |
-                                       (u64(u32(image.sample)) << 14) |
-                                       (u64(u32(image.format)) << 16) |
-                                       (u64(image.is_srgb) << 20) |
-                                       (u64(image.single_mip) << 21) |
-                                       (u64(image.storage_swizzle) << 24));
-    }
-    for (const auto& sampler : compute.samplers) {
-        state = HashCombine(state, u64(sampler.slot) | (u64(sampler.force_unnormalized) << 32) |
-                                       (u64(sampler.force_degamma) << 33));
-    }
-    state = HashCombine(state, compute.paged_buffer_mask);
-    state = HashCombine(state, u64(compute.sparse_page_shift) |
-                                   (u64(compute.is_buffer_copy_shader) << 32));
+    const auto formats = FormatSalt(*info);
+    const u64 state = BinePs4::StageHashUtil::ComputeStageHash(
+        compute, subgroup_size, ShaderV2::FloatModesHash(compute.float_modes), formats,
+        ShaderV2::TableFormatsState(*info, code));
     const u64 key = HashCombine(info->pgm_hash, state);
     bool cached = false;
     {

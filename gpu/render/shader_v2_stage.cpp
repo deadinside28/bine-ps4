@@ -793,6 +793,14 @@ std::shared_ptr<const PlanImageSet> DecodePlanImages(const Shader::Info& info,
                 if (resource.kind == GcnV2::Plan::ResourceKind::Sampler) {
                     set->samplers.push_back(slot);
                 } else {
+                    if (info.sw_stage == Shader::SwStage::Fragment &&
+                        !bb_env_off("BB_V2_CUBE_DUMMY") &&
+                        std::ranges::any_of(fe->cube_mem_nodes, [&](u32 mid) {
+                            return mid < fe->plan.node_slots.size() &&
+                                   fe->plan.node_slots[mid] == resource.slot;
+                        })) {
+                        slot.binding.usage |= GcnV2::Plan::UsageCubeSlot;
+                    }
                     set->slots.push_back(slot);
                 }
             }
@@ -1174,7 +1182,9 @@ bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code, bool fo
             reason = "image_dim";
             return false;
         }
-        spec.cube = tsharp.IsCube();
+        spec.cube = tsharp.IsCube() ||
+                    ((entry.binding.usage & GcnV2::Plan::UsageCubeSlot) && tsharp.IsCubePlaceholder());
+        spec.arrayed |= spec.cube;
         if (!ImageSampleClassOf(tsharp, spec, reason)) {
             return false;
         }
@@ -1311,7 +1321,9 @@ bool MatchReadyImageSlot(std::span<const u32, 8> dwords, u16 usage, bool force_d
         }
         return false;
     }
-    spec.cube = tsharp.IsCube();
+    spec.cube = tsharp.IsCube() ||
+                ((usage & GcnV2::Plan::UsageCubeSlot) && tsharp.IsCubePlaceholder());
+    spec.arrayed |= spec.cube;
     std::string tmp_reason;
     if (!ImageSampleClassOf(tsharp, spec, tmp_reason)) {
         if (reason != nullptr) {

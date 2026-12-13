@@ -599,7 +599,7 @@ u32 ShaderScanner::WorkerThreadCount() {
     }
     const u32 hw = std::thread::hardware_concurrency();
     const u32 def = hw > 1u ? (hw - 1u) : 1u;
-    return std::clamp(def, 1u, 8u);
+    return std::clamp(def, 1u, 16u);
 }
 
 bool ShaderScanner::HasValidWarmCache(const PrecompileOptions& options) {
@@ -1531,7 +1531,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                         // Multi-cubemap fragment shaders (e.g. 2-3 reflection probes) may have
                         // unused probe slots bound to a 1x1 2D fallback T# at runtime. Precompile
                         // subset cubemap masks so dummy-2D probe bindings admit Ready and hit GPL.
-                        if (unify_synth) {
+                        if (unify_synth && bb_env_off("BB_V2_CUBE_DUMMY")) {
                             std::vector<size_t> cube_indices;
                             for (size_t ii = 0; ii < res.fragment_info->images.size(); ++ii) {
                                 if (res.fragment_info->images[ii].cube) {
@@ -1637,39 +1637,15 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                         if (options.compile_compute) {
                             spirv_compiled.fetch_add(1, std::memory_order_relaxed);
                             const auto& ci = *res.compute_info;
-                            // Exact ShaderV2Compute::TryStage state hash (v2_bind_compute.cpp).
-                            u64 sh = BinePs4::HashCombine(u64(ci.user_data_dwords),
-                                                          u64(res.subgroup_size));
-                            for (u32 i = 0; i < 3; ++i) {
-                                sh = BinePs4::HashCombine(
-                                    sh, u64(ci.num_thread[i]) | (u64(ci.tgid_enable[i]) << 32));
+                            const u64 sh = BinePs4::StageHashUtil::ComputeStageHash(
+                                ci, res.subgroup_size,
+                                BinePs4::StageInfoSerdes::PackFloatModeFlags(ci.float_modes),
+                                0ull, 0ull);
+                            if (trace) {
+                                std::printf("Scan trace: pgm=%016llx stage=%u state=%016llx sg=%u\n",
+                                            static_cast<unsigned long long>(prog.hash), prog.orb_type,
+                                            static_cast<unsigned long long>(sh), res.subgroup_size);
                             }
-                            sh = BinePs4::HashCombine(sh, u64(ci.lds_size));
-                            sh = BinePs4::HashCombine(
-                                sh, u64(BinePs4::StageInfoSerdes::PackFloatModeFlags(
-                                        ci.float_modes)));
-                            sh = BinePs4::HashCombine(sh, 0ull); // FormatSalt (unformatted default)
-                            sh = BinePs4::HashCombine(sh, 0ull); // TableFormatsState
-                            for (const auto& image : ci.images) {
-                                sh = BinePs4::HashCombine(
-                                    sh, u64(image.slot) | (u64(u32(image.dim)) << 8) |
-                                            (u64(image.arrayed) << 12) | (u64(image.cube) << 13) |
-                                            (u64(u32(image.sample)) << 14) |
-                                            (u64(u32(image.format)) << 16) |
-                                            (u64(image.is_srgb) << 20) |
-                                            (u64(image.single_mip) << 21) |
-                                            (u64(image.storage_swizzle) << 24));
-                            }
-                            for (const auto& sampler : ci.samplers) {
-                                sh = BinePs4::HashCombine(
-                                    sh, u64(sampler.slot) |
-                                            (u64(sampler.force_unnormalized) << 32) |
-                                            (u64(sampler.force_degamma) << 33));
-                            }
-                            sh = BinePs4::HashCombine(sh, ci.paged_buffer_mask);
-                            sh = BinePs4::HashCombine(
-                                sh, u64(ci.sparse_page_shift) |
-                                        (u64(ci.is_buffer_copy_shader) << 32));
                             has_canonical = true;
                             canonical_sh = sh;
                             canonical_sg = res.subgroup_size;

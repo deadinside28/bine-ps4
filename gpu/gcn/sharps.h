@@ -218,6 +218,13 @@ struct Image {
         return pitch + 1;
     }
 
+    bool IsCubePlaceholder() const noexcept {
+        return ImageType(type) == ImageType::Color2D && width == 0 && height == 0 &&
+               depth == 0 && base_level == 0 && last_level == 0 && base_array == 0 &&
+               last_array == 0 && GetDataFmt() == DataFormat::Format8_8_8_8 &&
+               (GetNumberFmt() == NumberFormat::Unorm || GetNumberFmt() == NumberFormat::Srgb);
+    }
+
     bool IsCube() const noexcept {
         return ImageType(type) == ImageType::Cube;
     }

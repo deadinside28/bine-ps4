@@ -1601,6 +1601,8 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
         res.compute_info = SynthesizeCanonicalComputeInfo(
             front, front.code, compute_num_thread, cs_meta, &profile, program_hash);
         res.float_modes = res.compute_info->float_modes;
+        options.user_data_mask = 0;
+        options.buffer_offsets = true;
         options.compute = &*res.compute_info;
         options.float_modes = &res.float_modes;
         options.ready = nullptr;

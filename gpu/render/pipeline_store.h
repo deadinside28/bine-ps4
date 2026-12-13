@@ -132,7 +132,7 @@ constexpr u32 PipelineKeyVersion = 17u;  // 17: ComputePipeline::SerializationSu
 // 49: Exact V_CUBEID_F32 / V_CUBESC/TC cubemap synthesis + sequential VS semantic attribute locations.
 // 50: Op::Copy + IsMemoryOp cubemap/3D synthesis, PA_CL_VS_OUT_CNTL bit 22 VS scan, 1-MRT FS motion.
 // 51: 3D ResInfo.z synthesis (fixes false dim=2), BFS cubemap trace, direct VS attr nfmt + live sys VGPRs, Shdr CS meta.
-constexpr u32 ShaderV2ModuleVersion = 51u;
+constexpr u32 ShaderV2ModuleVersion = 52u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();
@@ -172,7 +172,8 @@ constexpr u32 ShaderV2ModuleVersion = 51u;
            (bb_env_on("BB_V2_BRANCHLESS_TABLE_LOAD") ? 0x800000000000ull : 0) ^
            (bb_env_on("BB_V2_READONLY_SSBO_DECOR") ? 0x1000000000000ull : 0) ^
            (bb_env_on("BB_V2_SINK_BDA_ADDR") ? 0x2000000000000ull : 0) ^
-           (bb_env_on("BB_V2_SCOPED_LOCAL_BALLOT") ? 0x4000000000000ull : 0);
+           (bb_env_on("BB_V2_SCOPED_LOCAL_BALLOT") ? 0x4000000000000ull : 0) ^
+           (!bb_env_off("BB_V2_CUBE_DUMMY") ? 0x8000000000000ull : 0);
 }
 
 /// Composite epoch combining `bb_env_cache_epoch()` and the active `BineGameHints` flag mask so

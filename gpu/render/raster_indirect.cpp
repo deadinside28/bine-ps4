@@ -149,7 +149,25 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         .vertex_sgpr_offset = vertex_sgpr_offset,
         .instance_sgpr_offset = instance_sgpr_offset,
     };
-    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params, nullptr, true);
+    const auto retry_admission = [&] {
+        static const bool retry = !bb_env_off("BB_V2_READY_RETRY_PUBLISHED");
+        if (!retry || pipelined || !guest_draw_addr || !GameVkDirect::OnDemandAdmitEnabled()) {
+            return false;
+        }
+        const auto admit = [&] {
+            gnm_ready_slot.emplace(BbGnmReady::OnDemandTag{}, liverpool->regs, guest_draw_addr,
+                                   submit_stamp);
+        };
+        admit();
+        if (!gnm_ready_slot->active && V2Ready::HasPendingWork()) {
+            scheduler.PrepareInlinePass();
+            if (scheduler.IsRendering()) scheduler.EndRendering();
+            (void)V2Ready::PreparePass(*this);
+            admit();
+        }
+        return gnm_ready_slot->active;
+    };
+    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params, nullptr, true, retry_admission);
     if (!pipeline) {
         SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::TakeReason());
         return;

@@ -881,6 +881,24 @@ struct DrawCandidates {
     if (pgm_addr == 0 || (pgm_addr & 3u) != 0) {
         return 0;
     }
+    static const bool host_header = !bb_env_off("BB_GPL_READY_HOST_HEADER");
+    if (host_header) {
+        // This is a CPU read of the executable. It need not be resident in the shader BDA window.
+        u64 hash = 0;
+        if (BinePs4::Host::IsMapped(pgm_addr, 8)) {
+            Guarded([&] {
+                const auto* code = reinterpret_cast<const u32*>(pgm_addr);
+                const u64 offset = (u64(code[1]) + 1u) * 8u;
+                if (code[0] != 0xBEEB03FFu || offset > 0x400000u ||
+                    !BinePs4::Host::IsMapped(pgm_addr + offset, sizeof(Gcn::BinaryInfo))) {
+                    return;
+                }
+                const auto* header = reinterpret_cast<const Gcn::BinaryInfo*>(pgm_addr + offset);
+                if (header->Valid()) hash = header->shader_hash;
+            });
+        }
+        if (hash != 0) return hash;
+    }
     const auto* ops = BinePs4::Ready();
     if (ops == nullptr || ops->stage_roots_backed == nullptr) {
         return 0;
