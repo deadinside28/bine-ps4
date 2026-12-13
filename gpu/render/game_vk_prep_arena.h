@@ -155,6 +155,9 @@ struct PrepChunkPool {
         /// in this chunk directly into host-cached memory; skipped by PreDispatchReadyChunks while
         /// epochs and host_resolve_snapshot still match.
         std::atomic<bool> host_prepped{false};
+        /// True when `ReadyGpuPrepInput` records were intentionally omitted for this host-prepped
+        /// chunk (static-only textures); `ready_flat_prep.comp` must never read unwritten inputs.
+        std::atomic<bool> host_inputs_omitted{false};
         /// Seqlock sequence for lock-free reader validation of host_prepped + dispatched_* fields.
         std::atomic<u32> host_prep_seq{0};
         /// Last `host_prep_seq` uploaded to DeviceLocal `rows` via `SyncHostPreppedRows`
@@ -212,10 +215,11 @@ struct PrepChunkPool {
             slot.vram_synced_seq.load(std::memory_order_acquire) != s1) {
             return false;
         }
+        const bool omitted = slot.host_inputs_omitted.load(std::memory_order_acquire);
         const bool match = slot.dispatched_table_epoch == table_epoch &&
                            slot.dispatched_invalidation_epoch == invalidation_epoch &&
                            slot.dispatched_ready_set == ready_set &&
-                           slot.host_resolve_snapshot == resolve_snapshot;
+                           (omitted || slot.host_resolve_snapshot == resolve_snapshot);
         std::atomic_thread_fence(std::memory_order_acquire);
         const u32 s2 = slot.host_prep_seq.load(std::memory_order_relaxed);
         if (s1 != s2 || slot.tick.load(std::memory_order_acquire) != kRecordingTick ||
@@ -244,11 +248,16 @@ struct PrepChunkPool {
                                                   vk::DescriptorSet ready_set,
                                                   u64 resolve_snapshot = 0) noexcept {
         if (slot.host_prepped.load(std::memory_order_relaxed)) {
+            if (slot.host_inputs_omitted.load(std::memory_order_relaxed)) {
+                return false;
+            }
             return slot.dispatched_table_epoch != table_epoch ||
                    slot.dispatched_invalidation_epoch != invalidation_epoch ||
                    slot.dispatched_ready_set != ready_set ||
                    slot.host_resolve_snapshot != resolve_snapshot;
         }
+        // Compute rows also embed addresses from the mirror mapping at dispatch.
+        if (slot.host_resolve_snapshot != resolve_snapshot) return true;
         return slot.dispatched_tick.load(std::memory_order_relaxed) == 0 ||
                slot.dispatched_table_epoch != table_epoch ||
                slot.dispatched_invalidation_epoch != invalidation_epoch ||
@@ -310,6 +319,7 @@ struct PrepChunkPool {
             chunks[c].dispatched_invalidation_epoch = 0;
             chunks[c].dispatched_ready_set = vk::DescriptorSet{};
             chunks[c].host_prepped.store(false, std::memory_order_relaxed);
+            chunks[c].host_inputs_omitted.store(false, std::memory_order_relaxed);
             chunks[c].vram_synced_seq.store(0, std::memory_order_relaxed);
             chunks[c].host_resolve_snapshot = 0;
             chunks[c].gen.fetch_add(1, std::memory_order_release);
@@ -498,7 +508,8 @@ void FlushVerifyRows(u32 first_slot, u32 count) noexcept;
 void FlushMultiRows(u32 first_slot, u32 count) noexcept;
 void FlushMultiVerifyRows(u32 first_slot, u32 count) noexcept;
 void MarkChunkHostPrepped(u32 first_slot, u64 table_epoch, u64 invalidation_epoch,
-                          vk::DescriptorSet ready_set, u64 resolve_snapshot) noexcept;
+                          vk::DescriptorSet ready_set, u64 resolve_snapshot,
+                          bool inputs_omitted = false) noexcept;
 struct HostPrepStats {
     u64 chunks_marked = 0;
     u64 chunks_skipped = 0;

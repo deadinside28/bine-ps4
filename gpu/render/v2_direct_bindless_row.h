@@ -278,10 +278,12 @@ void ResetArenaSlotTrackingForTest() noexcept;
 
 /// Filters `direct_ready` slots out of compute SlotChunk dispatch runs while preserving the full
 /// allocated chunk list in `out_retire_chunks` so `retire_tick` slot retirement stays intact.
+/// Pass coalesce=false before checking per-chunk arena metadata.
 void FilterAndCoalesceComputeChunks(
     std::span<const GameVkDirect::SlotChunk> input_chunks,
     std::vector<GameVkDirect::SlotChunk>& out_compute_chunks,
-    std::vector<GameVkDirect::SlotChunk>* out_retire_chunks = nullptr) noexcept;
+    std::vector<GameVkDirect::SlotChunk>* out_retire_chunks = nullptr,
+    bool coalesce = true) noexcept;
 
 /// Memory visibility barrier helpers: HOST_WRITE -> ALL_GRAPHICS_SHADER_READ (once per batch).
 [[nodiscard]] vk::MemoryBarrier2 BuildHostToGraphicsBarrier(

@@ -7,7 +7,7 @@ at its start (`Environment:` in the log) and warns about `BB_*` names it does no
 `=1: ...` / `=0: ...` / `=N: ...` say what that value does; `set: ...` means any value
 turns it on (even `0`).
 
-## Settings (104)
+## Settings (105)
 
 What players and the launchers set. The menu, bbport.ini and the launcher write most of them; set one by hand to override them.
 
@@ -87,6 +87,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_MOD_PASSES` | =0: no full-screen GLSL passes on the final frame (<mod>/passes/*.frag, docs/MODDING.md) |
 | `BB_MOD_REQUIRE_SIGNED` | =1: only mods with a mod.sig package signature are applied (tools/mod-install.sh verifies it; the runtime checks that the file is there) |
 | `BB_MOD_SCRIPTS` | =0: .override / .patch.hks function files are not merged into a mod's plain-text HKS base |
+| `BB_MOUSE_AUTO_CAPTURE` | =0 / 1: auto-capture the mouse on window focus without a click (default 1, off while BB_PAD_FILE or BB_PAD_TAP_TEST is set) |
 | `BB_MOUSE_AUTO_ROTATE` | =1: the game's camera auto rotation also with the mouse |
 | `BB_MOUSE_DEADZONE` | =N (default 16 of 127): mouse look dead zone |
 | `BB_NATIVE_MOUSE` | =0: mouse look through the right stick instead of the camera hook |
@@ -118,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (670)
+## Tuning (685)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -129,6 +130,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_APP0_ADB` | =serial: the game's files fetched from a phone over adb on first open |
 | `BB_ASYNC_PIPELINE_THREADS` | =N: threads compiling pipelines in the background |
 | `BB_ASYNC_SUBMIT` | =0: the presenter submits the frame itself instead of a submit thread |
+| `BB_ATTACHMENT_DEFINED_FIX` | =0/1 (default 1): mark destination images as having defined contents in GlobalAttachmentContentsTracker on MarkCopied (ClearImage/CopyImage/ResolveImage/CopyDepthStencil), UploadImage, and ColorAsMsDepth so subsequent render passes load valid contents instead of LOAD_OP_DONT_CARE; =0 disables |
 | `BB_AUDIO` | =none: no audio device (headless runs) |
 | `BB_AUTO_NOHIZ` | =0 (run.sh): no automatic RADV_DEBUG=nohiz on the GPUs that need it |
 | `BB_AVPLAYER_ASYNC_READY` | =1: movie StateReady on the controller thread, as before (crashed at 200+ FPS) |
@@ -179,7 +181,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CP_FASTPATH` | =0: off (default on): batched PM4 walk for register packets and padding; =verify: compare every register write with the regular path |
 | `BB_CP_FAST_LOOP_OPT` | =0/1 (default 1): hoist process-constant GameVkDirect/shadow/verify checks out of the inner PM4 packet loops in RunFastPackets and RunGraphics and skip RunCommands when the command queue is empty; =0 restores per-packet checks |
 | `BB_CP_RUSAGE_INTERVAL_US` | =us (default 50000 on PC, 500000 with BB_CPU_DECK_OPT=1): minimum interval in microseconds between CP getrusage(RUSAGE_THREAD) samples when BB_FRAME_STATS=1; =0 samples on every guest submission |
-| `BB_D1_ALLOW_REDUCED` | =0/1 (default 1): allow GameVkDirect D1 spans when SceneTargets::Reduced() is active (upscaler render resolution below native, e.g. FSR 3.1/FSR 4 Quality..UltraPerf), relying on SceneTargets::SetSize() invalidation of PrimaryPassSignatureDirectory on live resize; =0 falls back to inline draws whenever Reduced() is active |
+| `BB_D1_GBUFFER_PROXIES` | =0/1 (default 1): admit >=5-MRT G-buffer writers, non-image draws, and post-upscale UI-phase spans onto V2Ready and GameVkDirect D1 when SceneTargets::Reduced() is active while keeping <5-MRT proxy-sampling scene passes on the inline SampleProxy path in the translation layer; =0 restores the whole-scene reduced fallback |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
 | `BB_DEDUP_SET0` | =1 (default 0): compare non-empty set-0 push descriptor writes against the previous draw in the same render pass |
@@ -261,6 +263,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_INDIRECT` | =1 (default 0, opt-in): record DrawIndirect* and SetBase(1) directly inside continuing GameVkDirect secondary command buffers |
 | `BB_GAME_VK_DIRECT_INPASS_PASS_FILTER` | =0/1 (default 1): allow MatchesPassRangeWords in ExecuteGameVkSpan to accept DB_RENDER_CONTROL clear-bit fall transitions when DbCtlFilterEnabled() is active, reducing diff_state batch flushes; =0 keeps raw register equality |
 | `BB_GAME_VK_DIRECT_LAST_TOKEN` | =0/1 (default 1, with BB_GAME_VK_DIRECT_DRAW_CACHE): O(1) last-entry token fast path in RecordDrawCore using per-slot VS/PS UD dependency masks so flat/BDA CBV address updates reuse the last DrawCache entry without recomputing ComputeMaterialDescriptorHash or probing the set; =0 disables |
+| `BB_GAME_VK_DIRECT_MIP_BIAS_KEY` | =0/1 (default 1): distinguish scene_mip_bias Ready variants in the GameVkDirect witness key so live switches between Native (UpscalerOff) and upscaled presets retain and select both mip-bias and non-mip-bias pipelines in the translation layer; =0 restores unsalted witness keys |
 | `BB_GAME_VK_DIRECT_MIRROR_RANGE_CHECK` | =0/1 (default 1): when global Layer ValidVersion() moves between D1 span recording and execution, re-verify only the span's own recorded mirror VB/IB/indirect bindings instead of rejecting all mirror spans; =0 rejects on any global ValidVersion() mismatch |
 | `BB_GAME_VK_DIRECT_MULTISTAGE` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 admit multi-stage Ready pipelines (ES/GS/LS/HS) in BB_GAME_VK_DIRECT, keying by (vs/ls/es, hs, ds, gs, ps) and filling aux_ud in ReadyGpuPrepInput |
 | `BB_GAME_VK_DIRECT_MULTI_DRAW` | =0/1 (default 1 when VK_EXT_multi_draw and shaderDrawParameters are supported): coalesce consecutive compatible D1 Ready draws into vkCmdDrawMultiIndexedEXT / vkCmdDrawMultiEXT with base_row_id + gl_DrawID ReadyGpuDrawRow indexing; =0 restores single-draw recording |
@@ -278,7 +281,8 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_REG_TABLE` | =0/1 (default 1): use consteval O(1) kSnapshotSlotTable and kRegDirtyInfoTable with single-pass register classification in WriteRegWordBatchView and DcbStream::MarkKnown; =0 falls back to the legacy multi-pass loop |
 | `BB_GAME_VK_DIRECT_RES_CACHE` | =0 (default 1): cache per-GX-thread T#/S# Ready registration results keyed by sharp words, spec key, memo stamp and target write generation (default: on) |
 | `BB_GAME_VK_DIRECT_SAFE_DEPTH_INHERITANCE` | =0/1 (default 1): require BB_GAME_VK_DIRECT secondary inheritance depth/stencil formats to match the pipeline key (disabling inactive depth/stencil masking unless BB_GAME_VK_DIRECT_DEPTH_MASK=1); =0 restores legacy depth-masking |
-| `BB_GAME_VK_DIRECT_SAFE_PASS_END` | =0/1 (default 0): =1 closes secondary render passes and dispatches prep chunks per flushed batch unless BB_GAME_VK_DIRECT_PREDISPATCH is explicitly set |
+| `BB_GAME_VK_DIRECT_SAFE_PASS_END` | =0/1 (default 0): close secondary render passes and dispatch prep chunks per flushed batch; =1 disables pre-dispatch unless BB_GAME_VK_DIRECT_PREDISPATCH=1 |
+| `BB_GAME_VK_DIRECT_SCALE_HISTORY` | =0/1 (default 1): predict native or scene scale from previously executed passes for the same pipeline, with live validation |
 | `BB_GAME_VK_DIRECT_SCALE_KEY` | =0 (default 1): resolve each recorded draw's effective target_scale and scene_size from its render targets and published UI redirect so UI/scene transitions do not bake a stale scale (default: on; =0 restores raw PassEnv) |
 | `BB_GAME_VK_DIRECT_SCALE_PREDICT` | =0/1 (default 1): predict 1:1 target scale and scene_size=0 in EffectivePassScale for off-scene/shadow targets whose extent differs from env.scene_size, eliminating late other (scale_or_scene) span rejections; =0 disables |
 | `BB_GAME_VK_DIRECT_SEED_CACHE` | =0 (default 1 with BB_GAME_VK_DIRECT): a sliced DCB draw whose seed inputs did not change reuses the last template-seeded register file, the chosen pipeline variant and its state hashes instead of repeating Path B |
@@ -290,9 +294,10 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_STATE_MEMO` | =0/1 (default 1): cache StateDecode results (motion classification, fetch base, self_contained) across consecutive draws on the same stream when program/static/motion-UD slots are clean; =0 disables |
 | `BB_GAME_VK_DIRECT_STATICS_EXT` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-25): move depth clip enable, depth clip negative-one-to-one, and depth clamp enable to VK_EXT_extended_dynamic_state3 dynamic state when supported, and mask non-pipeline fields in CB_COLOR_CONTROL, CB_COLOR_ATTRIB, and DB_Z_INFO/DB_STENCIL_INFO |
 | `BB_GAME_VK_DIRECT_STATICS_MASK` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24): =1 mask dynamic/unused bits in SnapshotMatchesWrittenStatics (and PA_CL_CLIP_CNTL in HashModuleInputs) to match HashStatics/pipeline state, and fall back per-draw to the pulled CatalogTwin on ResolveHwVertexBuffers failure |
+| `BB_GAME_VK_DIRECT_SUBMIT_TICK` | =0/1 (default 1): retire flushed GameVkDirect secondaries, PrepArena draw rows, occlusion query slots, and CE constant segments at the actual submission tick via DeferToSubmission instead of the recording CurrentTick() so concurrent async present flushes at 120+ FPS cannot recycle in-flight resources early; =0 restores the old CurrentTick retirement |
 | `BB_GAME_VK_DIRECT_TEMPLATE_EXT` | =0/1 (default 1): extend PrepRowTemplate host flat-row reuse to BB_V2_READY_TYPED_HW (pull) and BB_V2_READY_NESTED_SRT (ext) validated by used UD values and memory/table epochs; =0 restricts template reuse to plain 512-byte rows |
 | `BB_GAME_VK_DIRECT_TMASK_SPAN` | =0: every CB_TARGET_MASK write breaks a span; default: a write that keeps every colour target enabled and only changes its channel mask stays (needs the dynamic colour write mask) |
-| `BB_GAME_VK_DIRECT_UI_SCALE_FIX` | =1 (default 0, opt-in): fix EffectivePassScale UI redirect detection on depth-only, MRT, pre-UI LDR, and frame-boundary G-buffer passes in the translation layer |
+| `BB_GAME_VK_DIRECT_UI_SCALE_FIX` | =0/1 (default 1): fix EffectivePassScale UI redirect detection on depth-only, MRT, pre-UI LDR, double-buffered UI, and frame-boundary G-buffer passes in the translation layer; =0 restores legacy check |
 | `BB_GAME_VK_DIRECT_UNUSED_DEPTH_MATCH` | =0/1 (default 1): allow SnapshotMatchesWrittenStatics to match DB_Z_INFO=0 against depth-bearing candidates when depth/stencil/bounds tests are disabled and VK_EXT_dynamic_rendering_unused_attachments is supported; =0 disables |
 | `BB_GAME_VK_DIRECT_UPSCALER` | =0 (default 1 with BB_GAME_VK_DIRECT): capture Bloodborne's 864-byte scene camera constants and compute pass V2 jitter in ExecuteGameVkSpan so temporal upscalers (FSR 3.1 / FSR 4) run in D1 |
 | `BB_GAME_VK_DIRECT_VB_DESC_CACHE` | =0/1 (default 1): cache decoded HwVertexInputDesc, merged VB ranges, and resolved vk::Buffer bindings in HwVbCache::last_resolved for consecutive draws with identical fetch sharps and source_version; =0 disables |
@@ -307,6 +312,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_IDLE_FLUSH_CAP` | =N (default 384; 1..16384, 0 = no forced submission): work units (a draw, a compute dispatch as three) that make BB_GAME_VK_IDLE_FLUSH start a new submission at a pass boundary even while the previous one still runs, once the GPU has finished the one before it (1-2 ticks in flight) |
 | `BB_GAME_VK_IDLE_FLUSH_DRAWS` | =N (default 96; 1..4096, 0 = never): work units recorded by the BB_GAME_VK_DIRECT decode between two asks to the GPU whether BB_GAME_VK_IDLE_FLUSH may hand the unsubmitted work over (a busy answer keeps the count and asks again half an interval later) |
 | `BB_GAME_VK_INDIRECT_BARRIER_FIX` | =0/1 (default 1): unconditionally arm the compute-to-indirect barrier (has_indirect_barrier) on in-place DrawIndirect* draws in GameVkDirect::RecordDrawCore so same-frame compute dispatches writing indirect arguments are visible without waiting for GPU-thread HasGpuWrittenInRange tracking; =0 restores HasGpuWrittenInRange-only detection |
+| `BB_GAME_VK_JITTER_JOIN_FIX` | =0/1 (default 1): check live sub-pixel NDC jitter compatibility (depth-attachment binding and viewport scale) before merging GameVkDirect D1 spans in ExecuteGameVkSpan joins or appending pre-dispatched spans to an open render pass; =0 restores legacy UpscalerEnabled short-circuit |
 | `BB_GAME_VK_MAT_RES_CACHE` | =0 (default 1): enable 64-entry per-thread material resource cache in RegisterDrawReadyResources (validated by ResCache::Epoch, DrawResTags, and external SRT ChunkEpoch); =0 restores per-draw T#/S# registration |
 | `BB_GAME_VK_MIRROR_CACHE` | =0/1 (default 1): cache settled GpuMemory VRAM mirror buffer resolutions per-thread keyed on GpuMemory::ValidVersion() in TryResolveMirrorBufferFrom; =0 disables the per-thread cache |
 | `BB_GAME_VK_PUBLISH_UI_MOTION_FIX` | =0/1 (default 1): do not publish an ObjectMotion history slot (when W().motion_draw is true) into D1 env.ui_motion_param so non-motion D1 spans (clouds, fog, HUD) never inherit a bogus UI-edge parameter; =0 restores legacy raw ctx.push_data.motion_param publication |
@@ -331,6 +337,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GNM_READY_LIB_TICKET_FAST` | =0/1 (default 1): batch g_lib_set_regs diagnostic counter updates in a 4-byte TLS counter on NoteLibSetReg hits to eliminate cross-core atomic cache-line ping-pong while preserving ticket visibility for ConsumeLibSetReg; =0 keeps per-hit global atomic increments |
 | `BB_GNM_SUBEOP_RECOVER` | =1 (default off): a constant slab flagged as wrapping faster than the GPU (copied for the rest of the session) learns again from the start ~600 submissions after the tick it was flagged at is done |
 | `BB_GPL_CANONICAL_COLOR_SPEC` | =0/1 (default 1): fill canonical identity color specialization constants for MRT slots not exported by the fragment shader so inactive target state does not cause cold-run GPL Fragment Shader stage misses; =0 hashes all 8 raw MRT slots |
+| `BB_GPL_DEFER_STAGE_MISS` | =1 / =0 (default 1): offload cold GPL PreRaster/Fragment stage library misses to the deferred pipeline compiler thread instead of stalling the main GPU thread (=0 compiles missing GPL stage libraries synchronously) |
 | `BB_GPUCOMM_SPAN_FAST` | =0/1 (default 1): enable TryExecuteSpan reg_gen static and dynamic hash memoization on PC and dGPU with PreambleGuard reg_gen tracking, memoize ExecuteGameVkSpan pass-register comparisons by reg_gen, reuse SlotChunk scratch storage without per-span heap allocations, cache GPU command thread identity, and coalesce Zero-CP ApplyRegSegment reg_gen bumps in the translation layer; =0 restores legacy per-span checks |
 | `BB_GPU_COMMAND_WRITES` | =0: GPU command writes not done in place |
 | `BB_GPU_DATA_CHECK` | =0: GPU-written data not checked before CPU reads (#122) |
@@ -504,6 +511,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PREP_WORKERS` | =N (0-16): draw preparation threads (default 0: the draws are prepared on the game's own GX threads or on the GPU thread; a positive N starts the port's scanner and workers) |
 | `BB_PRESENT_DIRECT_PATH` | =1 (default 0, opt-in): combine present command-buffer submission and swapchain.Present under one Scheduler::submit_mutex lock, skip already-completed draw timeline waits on Present, and defer mod-pass scratch allocation until active; =0 keeps split submit/present locks |
 | `BB_PRESENT_MODE` | =Mailbox / Fifo / Immediate: swapchain present mode (default Mailbox) |
+| `BB_PRESENT_PACE_GPU` | =0/1/auto (default auto: 1 when the selected swapchain mode is Mailbox, else 0): wait for the present command buffer's timeline tick on bb:Present before vkQueuePresentKHR so Wayland Mailbox at 100% GPU load commits an already-signaled present fence instead of overwriting unlatched pending buffers; =1 forces on, =0 disables |
 | `BB_PRESENT_THREAD` | =0: present on the vblank thread instead of its own |
 | `BB_PRIMARY_POOL_BATCHED` | =0/1 (default 1): allocate WorkerCommandStream slots in 32-stream PoolPages sharing a single transient VkCommandPool with epoch/tick-gated batched resets and O(1) lock-free retirement; =0 allocates 1 stream per pool page for A/B rollback |
 | `BB_PRIMARY_STREAM_COMPUTE` | =0/1 (default 0, opt-in): record cached DISPATCH_DIRECT compute dispatches from ComputeDispatchCache directly into WorkerCommandStream prologue_cb or between suspend/resume passes when BB_PRIMARY_WORKER_STREAMS=1; =0 falls back to the command processor |
@@ -515,6 +523,10 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_READBACK_LINEAR` | =1: linear images read back to guest memory |
 | `BB_READBACK_QUEUE` | =0: no separate queue for readbacks |
 | `BB_READY_CE_DUMP_SCOPED_WAIT` | =0/1 (default 1, with BB_V2_READY and !UseDrawPipe()): a constant RAM dump waits only for the newest queued Ready draw whose recorded read ranges overlap the dumped bytes via WaitForInPlaceReadsOf (or Finish() when V2ReadyReads::RangesWanted() is off); =0 keeps the unconditional Finish() |
+| `BB_READY_INLINE_SHORT` | =0/1 (default 1): handle up to five draws inline when reduced Ready proxy views require a separate GPU prep dispatch |
+| `BB_READY_LATE_BLEND` | =0/1 (default 1): allow multi-draw blended proxy reads with full GPU prep inputs after flushing prior writes, =0 keeps them inline |
+| `BB_READY_PROXY_VIEWS` | =0/1 (default 1 on discrete GPUs, 0 on integrated GPUs): publish active SceneTargets proxy views directly in V2Ready PublishReadyResources during the reduced scene phase (and republish native views on ResolveAll); =0 keeps proxy-sampling draws on the non-Ready SampleProxy path |
+| `BB_READY_SELECTIVE_PROXY` | =0/1 (default 1): keep <5-MRT scene draws and D1 spans on V2Ready/D1 under reduced SceneTargets proxies unless a sampled image is marked as a SceneTargets proxy or written target in the translation layer; =0 falls back every <5-MRT Ready-image draw to the non-Ready SampleProxy path |
 | `BB_READY_VALUE_REGISTRY` | =shadow (default off, with BB_V2_READY): the by-value T#/S# registry runs beside the command-processor admission scan and changes no decision; it derives each T#/S# Ready specialization from the resolved sharp words, caches it (growing, never evicting) together with the GPU registration memo keyed by table epoch/invalidation epoch/written-target generation/registration sequence, registers the CP's CB/DB render targets once per changed register signature, and prints hit rate, derivation mismatches, lookup cost and unique counts per window; off adds only cached-bool checks and no table work to the scan |
 | `BB_READY_WAIT_PIPE` | on by default since 2026-11-21, =0 disables (with BB_V2_READY_TRAP_TABLES): a trap write that finds the draw pipe busy (a draw committed but not recorded yet, so its reads are not in the table; this includes the case where the newest matching read found is an older draw the GPU already finished) asks the producer for an ordered flush task and waits for it before looking again and lifting the trap; =0 keeps the old early return that let the store land under a draw still being recorded |
 | `BB_RECORDER_SESSION_PACK` | =0/1 (default 1): consolidate per-draw GameVkDirect recorder toggles into GameThreadCtx u64 session_flags and skip redundant open-span FillPassTransform/ReadyCompactPassPush memcmp in the translation layer; =0 restores per-call checks |
@@ -528,8 +540,11 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_RING_DEDUP` | =1/0: force on/off (default: on discrete GPUs, off integrated): constants already in the constant ring with the same bytes bound there again, not copied over the bus once more |
 | `BB_RING_MEMO` | =1/0: force on/off (default: on discrete GPUs, off integrated): a small read-only guest range copied into the constant ring again without hashing or copying when nothing changed it since its last copy |
 | `BB_RING_MEMO_SLOTS` | =2^n: slots of the BB_RING_MEMO table (default 4096) |
+| `BB_RT_OVERLAP_EVICT` | =0/1 (default 1): immediately evict unbound cached render/depth targets on incompatible layout/tiling or sub-range pool recycling overlap instead of waiting TicksBeforeRemoval |
+| `BB_RT_SKIP_STALE_REUPLOAD` | =0/1 (default 1): skip re-uploading stale guest RAM over live GPU-written tiled render/depth targets when CPU allocator metadata touches recycled SystemShared pages |
 | `BB_RUNTIME_ADAPTIVE_MUTEX` | =0/1 (default 1): use PTHREAD_MUTEX_ADAPTIVE_NP for PS4 normal/adaptive mutexes and short 24-iter pause+trylock spin before futex wait; =0 disables |
 | `BB_RUNTIME_FAST_SYNC` | =0/1 (default 1): per-semaphore locks with O(1) ID lookup, per-thread cached condition variables, cached BB_TRACE_SEMA, gated sync stats counters, and waiter-gated event-flag broadcasts in PS4 sync HLE; =0 restores legacy global-lock and stats behavior |
+| `BB_SCALED_GRAPHICS_HEAPS` | =0/1 (default 0): use legacy proportional (pixels/1080p-1)/3 graphics heap scaling instead of full 3952/2560 MiB heaps above 1920x1080 |
 | `BB_SCENE_COPY_PROXY` | =0: disable proxy-to-proxy image copies in SceneTargets |
 | `BB_SCENE_DEPTH_PROXIES` | =0: depth images read at the native size, not as reduced proxies |
 | `BB_SCENE_MIP_BIAS_OFFSET` | =offset (default -1): FSR scene mip bias offset, 0: the ratio alone |
@@ -642,6 +657,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_ADMIT_RECORD` | =shadow/=1 (default off): the Ready admission verdict computed from the libGnm record (BB_GNM_READY_CAPTURE_PASS's stream) instead of the PM4 scan; the record carries both stages' user data and valid/libGnm-write masks, the verdict repeats the scan's evaluate_variant checks against the published Ready variants and the value tables, and stage B joins it with the scan's own decision (admitted / refused class) per packet and submission stamp; =shadow is the step 3a-2 dry run (reports agree / false-admit / false-refuse / unscored, the draws whose final pipeline carries gnm_unadmitted and that the record would admit, and both sides' cost); =1 with BB_V2_READY_SCAN_OFF_CAPTURED=1 publishes the verdict as the draw's admission slot, so stage A reads it instead of waiting for a scan (step 3b); neither mode changes the pipeline selection beyond the admission it reports (also turns the Ready pass capture on) |
 | `BB_V2_READY_ADMIT_WORKERS` | =N (1-8, default off, needs BB_V2_READY_ADMIT_RECORD=1 and BB_V2_READY_SCAN_OFF_CAPTURED=1): the fold keeps only each draw's admission inputs and hands them to N worker threads; the workers compute the verdict, publish the admission slot and the compact record (per-thread memo, per-image registry under its mutex) and settle the submission's record note and done signal in submission order. Stage A's BeginDraw then waits for the draw's decision as with BB_V2_READY_STITCH_OVERLAP; a draw whose verdict does not arrive goes the plain path. Off keeps the verdict on the fold thread, byte for byte |
 | `BB_V2_READY_ALIGNED_FAST` | =0/1 (default 1): use cached ReadyZeroBda in ReadyWordAt, skip unaligned byte-spill branches for 4-byte-aligned GCN SMRD scalar loads, and resolve one 64 KiB page walk per in-page ReadyReadWide run instead of per-dword walks; =0 restores legacy unaligned expansion |
+| `BB_V2_READY_BARRIER_FIX` | =0/1 (default 1): enable general V2Ready/GameVkDirect image write-to-read barrier flushing, non-read-only Runtime::Transit written-target tracking (ClearImage/CopyImage/ResolveImage/compute storage writes), attachment write bits in TransitionRequired, backing-promotion invalidation, and PreparePass across suspended KeepOpen passes even when BB_IMAGE_DCC_RT=0; =0 restores legacy BB_V2_READY_DCC_FIX-only gating |
 | `BB_V2_READY_BDA_CONST` | =0/1 (default 0, with BB_V2_READY): every read-only PhysicalStorageBuffer load is emitted through a one-member Block whose member is NonWritable, so the driver may treat it as a constant read (its scalar path when the address is wave uniform) instead of a possibly written vector load. Addresses and loaded bytes are unchanged; changes the module, so it is part of the stage state |
 | `BB_V2_READY_B_GATE_DEFER` | =0 (default 1): disable it. Default on: the Ready gate prepares only for an epoch change or when this draw's required table sequence is not published yet; other pending work (barriers, admissions, modified targets, page-table copies) is left to the dynamic-state PreparePass, which still runs before the draw is recorded |
 | `BB_V2_READY_B_SKIP_IDLE` | =1 (default 0): V2Ready::PreparePass runs at a render-pass start only when the pending-work or epoch flags say there is something to publish, instead of on every new pass |
@@ -677,7 +693,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_LARGE_RANGES` | =0 (default 1): track large Ready read buffers (16 MiB..4 GiB) in a lock-free 64-slot exact range table instead of raising global Unbounded::Large unknown_tick waits on unrelated CPU writes; =0 restores 16 MiB unknown_tick cutoff |
 | `BB_V2_READY_LAZY_HOST_BARRIER` | =0/1 (default 0, opt-in): emit V2Ready::MakeReadyHostWriteBarrier at BeginRendering only when NoteHostWrite signaled a host ring/table write instead of unconditionally on every discrete-GPU pass; =0 emits on every Ready pass |
 | `BB_V2_READY_LAZY_SHARP` | =0/1 (default 0, with BB_V2_READY and BB_V2_READY_TSHARP_INDEX): a descriptor S_LOAD whose every result is read only by image T#/S# operands is emitted in the image's hash-fallback branch instead of its guest position. A draw with a current CPU index then never loads the descriptor at all; a missing/stale index still runs the old hash lookup with the same words. A load shared by several images (the guest's S_LOAD_DWORDX16) is re-emitted in each image's fallback arm; a load read anywhere else or built from a lane-varying value keeps its guest position. Changes the module, so it is part of the stage state |
-| `BB_V2_READY_MIP_BIAS` | =0/1 (default 0, with BB_V2_READY): admit G-buffer Ready draws while the temporal upscaler's scene LOD bias is active by plumbing sampler spec-key bit 8 (apply_scene_mip_bias) through Ready SPIR-V, stage publication, admission, index memo/push and sampler publication; =0 keeps the scene_mip_bias gate refusal |
+| `BB_V2_READY_MIP_BIAS` | =0/1 (default 1 with BB_V2_READY): admit G-buffer Ready draws while the temporal upscaler's scene LOD bias is active by plumbing sampler spec-key bit 8 (apply_scene_mip_bias) through Ready SPIR-V, stage publication, admission, index memo/push and sampler publication; =0 keeps the scene_mip_bias gate refusal |
 | `BB_V2_READY_MODULE_CACHE` | =0/1 (default 1): persist translated Ready V2 modules and Ready metadata in BlobStore::ShaderV2Module across runs; =0 skips saving/loading Ready modules |
 | `BB_V2_READY_MOTION` | =0/1 (default 0, with BB_V2_READY): admit Ready VS/PS and VertexPull draws with object motion vectors (selection.motion) and feed the G-buffer camera and bone/instance descriptors on Ready draws without BindResources or FlattenedBuf; =0 keeps motion draws on the plain path |
 | `BB_V2_READY_NESTED_SRT` | =0 (default 1 with BB_V2_READY and BB_V2_READY_FLAT_ROOTS since 2026-11-25): resolve 2nd-level nested SRTs (ud -> SRT1 -> SRT2 -> V#/CB) and extra flat V# slots (8..15) in the v2 plan, BuildFlatRow and ready_flat_prep.comp |
@@ -1295,7 +1311,7 @@ Read by the build and packaging scripts only.
 | `BB_PGO_DIR` | the PGO profile folder (CMake option) |
 | `BB_TEST_SOURCE_DIR` | the checkout the tests read the SDK examples and profiles from (build.sh --test) |
 
-## Experimental (41)
+## Experimental (42)
 
 Switches for behaviour still being measured; the defaults are the shipped path.
 
@@ -1303,6 +1319,8 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 |---|---|
 | `BB_BARRIER_NARROW` | =0: off (default 1): narrow Runtime::FlushBarriers MemoryBarrier2 dstAccessMask (execution-only when pending_writes == 0; non-attachment accesses for compute-only shader writes) |
 | `BB_COPY_SHADER_BATCH_BARRIER` | =0: off (default 1): batch consecutive native copy shader dispatches with disjoint guest ranges behind one barrier |
+| `BB_D1_ALLOW_REDUCED` | =0/1 (default 0): allow GameVkDirect D1 spans when SceneTargets::Reduced() is active (live in-game upscaler preset change where size != native); default 0 keeps the proxy-rendered part of the frame inline and resolves pending proxy writes before D1 uses native views |
+| `BB_DRAW_PIPE_READY` | =1 (default 0): allow V2Ready pipelines on BB_DRAW_PIPE=1 without Stage-A ring/SRT/flat snapshots; default 0 switches pipelined draws on Stage A to their non-Ready twin so Stage B never walks overwritten SRT/CE memory or stale mirrors |
 | `BB_FSR4_LEAN` | =0 (default 1 since 2026-11-25): lean FSR 4.1.1 wrapper (fuse RCAS+sRGB encode directly into UI image, overlap motion+decode, merge border-clear barriers; =0 restores full barriers) |
 | `BB_GAME_VK_DIRECT_BATCH_READY` | =1: a span may join a pending same-pass run while V2Ready has pending table work or the invalidation epoch moved, as long as that run is not yet part of an open pass and the table epoch and masks still match (its flush re-prepares and re-dispatches); the default keeps the strict join so a run is never extended across a table epoch it did not dispatch under |
 | `BB_GAME_VK_DIRECT_CLEAR_KEEP` | =1: a game span rejected after its pass began puts the consumed colour clear bits back, so the inline fallback still executes the game's clear (default: off) |
@@ -1326,7 +1344,6 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GAME_VK_DIRECT_SPAN_OCCLUSION` | =0 (default 1 with BB_GAME_VK_DIRECT): coalesce occlusion EVENT_WRITE (ZPASS_DONE / PIXEL_PIPE_STAT_DUMP) packets directly inside a continuing secondary command buffer via a dedicated VkQueryPool without breaking the secondary buffer or Zero-CP ExecuteSpan |
 | `BB_GAME_VK_DIRECT_SUBMIT_CLOSE` | =0: do not close another GX thread's span that is still open inside the submitted command buffer range (default: on) |
 | `BB_GAME_VK_DIRECT_SUBMIT_INTERSECT` | =1: a guest submission closes another GX thread's open span when their address ranges intersect, not only when the span starts inside the submission (default: off) |
-| `BB_GAME_VK_DIRECT_SUBMIT_TICK` | =1: retire a flushed game span's secondary and prep chunks at the tick of the submission that actually carries their commands instead of the CurrentTick() read while recording them (default: off, the old tick) |
 | `BB_GAME_VK_DIRECT_TMASK_IN_PASS` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-25): keep colour attachments in RenderState and pipelines when CB_TARGET_MASK=0 and disable writes via dynamic colour write mask so passes do not split |
 | `BB_GAME_VK_DIRECT_VBIB_FAST` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-25): accelerate resolve_vb, resolve_index, and non-Vulkan vk_record bookkeeping (O(1) empty GpuWrittenPageTable check, set-associative IndexSetCache, HwVbFastCache with precomputed vi_hash, deduplicated span VB/IB range tracking, and O(1) span.hw_vb_pubs deduplication) |
 | `BB_GAME_VK_DIRECT_WITNESS_KEY` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24; =0 restores the old key): include the draw's V#/T#/S# specialization witness in the directory key (KeyHash/EntrySlot) so multiple specializations of the same (vs, ps, static_hash, fetch, motion) coexist without overwriting each other (default: off) |

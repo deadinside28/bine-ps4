@@ -82,16 +82,23 @@ PassScaleOutput ResolveEffectivePassScale(const PassScaleInput& in) noexcept {
     } else if (in.env_ui_output_width != 0 && in.env_ui_output_height != 0 &&
                in.active_color_count <= 1u &&
                (in.ui_phase_active || in.ui_phase_predicted)) {
-        const bool depth_ok =
-            (in.db_addr == 0) || (in.env_ui_depth_addr == 0) ||
-            (in.db_addr == in.env_ui_depth_addr);
+        const bool guest_size_matches =
+            in.env_ui_guest_width == 0 || in.env_ui_guest_height == 0 ||
+            in.target_width == 0 || in.target_height == 0 ||
+            TargetMatchesSceneDimensions(in.target_width, in.target_height,
+                                         in.env_ui_guest_width, in.env_ui_guest_height);
         if (in.cb0_addr != 0) {
-            is_ui_target = (in.cb0_addr == in.env_ui_color_addr) && depth_ok;
-        } else {
+            // TemporalUpscaler::OnDraw adopts a newly bound UI stencil/depth buffer via
+            // PrepareUiDepth(depth) whenever color == ui_color.
+            is_ui_target = guest_size_matches &&
+                           ((in.cb0_addr == in.env_ui_color_addr) ||
+                            (in.ui_phase_predicted && !in.matches_scene_rt_addr));
+        } else if (in.db_addr != 0) {
             is_ui_target =
-                (in.db_addr != 0 && in.env_ui_depth_addr != 0 &&
-                 in.db_addr == in.env_ui_depth_addr &&
-                 (in.raw_cb0_addr == 0 || in.raw_cb0_addr == in.env_ui_color_addr));
+                (in.env_ui_depth_addr != 0 && in.db_addr == in.env_ui_depth_addr &&
+                 (in.raw_cb0_addr == 0 || in.raw_cb0_addr == in.env_ui_color_addr)) ||
+                (in.raw_cb0_addr != 0 && in.raw_cb0_addr == in.env_ui_color_addr &&
+                 guest_size_matches);
         }
     }
 

@@ -21,6 +21,7 @@
 #include "vulkan/instance.h"
 #include "render/scheduler.h"
 #include "render/v2_ready.h"
+#include "render/worker_command_stream.h"
 
 namespace Vulkan {
 
@@ -99,10 +100,25 @@ u32 BufferImageCopySize(const vk::BufferImageCopy& copy, vk::Format format) {
     return (total_slices - 1) * slice_bytes + (used_y - 1) * row_bytes + used_x * bytes_per_block;
 }
 
+[[nodiscard]] bool AttachmentDefinedFixEnabled() noexcept {
+    static const bool on = !bb_env_off("BB_ATTACHMENT_DEFINED_FIX");
+    return on;
+}
+
+void MarkAttachmentContentsDefined(const VideoCore::Image* dst) noexcept {
+    if (AttachmentDefinedFixEnabled() && dst != nullptr &&
+        VideoCore::Image::tls_shadows == nullptr && dst->info.guest_address != 0 &&
+        dst->info.guest_size != 0) {
+        GameVkDirect::GlobalAttachmentContentsTracker().SetImageDefinedContents(
+            dst->image_uid, dst->info.guest_address, dst->info.guest_size, true);
+    }
+}
+
 /// The written image now holds what the source holds (or new GPU data) and no stale upload.
 void MarkCopied(VideoCore::Image* dst, VideoCore::ImageFlagBits modified) {
     dst->Content().flags |= modified;
     dst->Content().flags &= ~VideoCore::ImageFlagBits::Dirty;
+    MarkAttachmentContentsDefined(dst);
 }
 
 /// BB_INTERNAL_CRUMBS: the size a transfer's crumb names; the sum costs nothing while the flag
@@ -348,7 +364,7 @@ bool Runtime::Transit(VideoCore::Image* target, vk::ImageLayout new_layout,
     const size_t prev_count = barriers.size();
     target->GetBarriers(barriers, new_layout, dst_access_mask, dst_stage_mask, sub_range);
     const bool added = barriers.size() != prev_count;
-    if (V2Ready::DccBarrierFixEnabled() && target != nullptr && target->self_id &&
+    if (V2Ready::BarrierFixEnabled() && target != nullptr && target->self_id &&
         VideoCore::Image::tls_shadows == nullptr) {
         const auto ro_layout = target->info.props.is_depth
                                    ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
@@ -648,6 +664,7 @@ void Runtime::UploadImage(VideoCore::Image* target, const VideoCore::Buffer* sou
                      AccessBit::eTransferRead);
     }
     target->Content().flags &= ~VideoCore::ImageFlagBits::Dirty;
+    MarkAttachmentContentsDefined(target);
 }
 
 void Runtime::DownloadImage(VideoCore::Image* source, const VideoCore::Buffer* target,
@@ -875,6 +892,7 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
     blitter->ColorAsMsDepth(dst_info.size.width, dst_info.size.height, dst_info.num_samples,
                             src->info.pixel_format, dst_info.pixel_format, src->GetImage(),
                             dst->GetImage());
+    MarkAttachmentContentsDefined(dst);
 }
 
 void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
@@ -1034,7 +1052,7 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
     backing = target;
     if (changed) {
         VideoCore::BumpImageStateEpoch();
-        if (V2Ready::DccBarrierFixEnabled() && image->self_id) {
+        if (V2Ready::BarrierFixEnabled() && image->self_id) {
             V2Ready::NoteImageModified(image->self_id);
         }
     }
@@ -1173,7 +1191,7 @@ bool Runtime::EnsureBackingUsage(VideoCore::Image* image, vk::ImageUsageFlags ad
     image->usage_flags = new_usage;
     backing = target;
     VideoCore::BumpImageStateEpoch();
-    if (V2Ready::DccBarrierFixEnabled() && image->self_id) {
+    if (V2Ready::BarrierFixEnabled() && image->self_id) {
         V2Ready::NoteImageModified(image->self_id);
     }
     return true;

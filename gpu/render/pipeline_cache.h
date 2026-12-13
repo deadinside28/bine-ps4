@@ -372,6 +372,7 @@ private:
         u32 vs_perm = ~0u;
         u32 ps_perm = ~0u;
         u8 motion = 0;
+        u8 scene_mip_bias = 0;
         u64 table_formats = 0;
         u64 ready_fetch = 0;
         /// V2Ready::StageState of both stages as the draw keyed them: the published Ready state
@@ -411,6 +412,7 @@ private:
         u32 vs_perm = ~0u;
         u32 ps_perm = ~0u;
         u8 motion = 0;
+        u8 scene_mip_bias = 0;
         /// ShaderV2::TableFormatsState of both stages when the pipeline was selected: a v2
         /// module lowers those formats, so another format is another pipeline.
         u64 table_formats = 0;
@@ -486,7 +488,8 @@ private:
     static u64 FetchDrawSpec(const Shader::Gcn::FetchShaderData* bine_fetch);
     void RememberDrawVariant(RememberedHeader& bine_header, u64 bine_vsSpec, u64 bine_psSpec,
                              u64 bine_fetch, const GraphicsPipeline* bine_pipeline, u32 bine_vsPerm,
-                             u32 bine_psPerm, bool bine_motion, u64 bine_tableFormats,
+                             u32 bine_psPerm, bool bine_motion, bool bine_sceneMipBias,
+                             u64 bine_tableFormats,
                              bool bine_readyChecked = false, bool bine_gnmReadyChecked = false,
                              u64 bine_vsGateState = 0, u64 bine_psGateState = 0,
                              ShaderV2::ReadyRefusal bine_readyRefusal =

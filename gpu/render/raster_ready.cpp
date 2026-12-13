@@ -37,8 +37,11 @@ namespace {
 /// reset clear entries without changing the epoch), so the draw must not go Ready at all. When
 /// `block` is not null the walk's answers and stamps are stored there for the record phase.
 bool FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& push, u32 epoch,
-                        V2Ready::IndexBlock* block) {
+                        V2Ready::IndexBlock* block, bool* out_samples_proxy = nullptr) {
     bool missing_entry = false;
+    if (out_samples_proxy != nullptr) {
+        *out_samples_proxy = false;
+    }
     if (block != nullptr) {
         block->ClearEntries();
         block->epoch = epoch;
@@ -116,10 +119,14 @@ bool FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
                 ordinal >= Shader::AbiV2::ReadyIndexPerStage &&
                 ordinal < Shader::AbiV2::ReadyIndexPerStage + Shader::AbiV2::ReadyPsExtIndexCount;
             if (ordinal >= Shader::AbiV2::ReadyIndexPerStage && !is_ps_ext) {
+                if (image && out_samples_proxy != nullptr) {
+                    *out_samples_proxy = true;
+                }
                 continue;
             }
             std::array<u32, 8> words{};
             u32 index = Shader::AbiV2::ReadyNoIndex;
+            u32 image_id = ~0u;
             u32 reason = 0; // 0 pushed, 1 resolve failed, 2 spec mismatch, 3 no mirror entry
             bool resolved = false;
             bool matched = false;
@@ -171,11 +178,13 @@ bool FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
                     const u64 lookup_start = timed ? __rdtsc() : 0;
                     if (memo_state == V2Ready::IndexMemoResult::Hit) {
                         index = memo.index;
+                        image_id = memo.image_id;
                         resolved = index != Shader::AbiV2::ReadyNoIndex;
                     } else {
                         const u64 generation = memo_on ? V2Ready::IndexGeneration() : 0;
                         if (image) {
-                            resolved = V2Ready::LookupImageIndex(words, spec_key, epoch, index);
+                            resolved =
+                                V2Ready::LookupImageIndex(words, spec_key, epoch, index, &image_id);
                         } else {
                             resolved =
                                 V2Ready::LookupSamplerIndex(s4, spec_key, epoch, index);
@@ -184,7 +193,8 @@ bool FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
                             const V2Ready::IndexAnswer answer{
                                 .matched = matched,
                                 .spec_key = spec_key,
-                                .index = resolved ? index : Shader::AbiV2::ReadyNoIndex};
+                                .index = resolved ? index : Shader::AbiV2::ReadyNoIndex,
+                                .image_id = resolved ? image_id : ~0u};
                             if (image) {
                                 V2Ready::RememberImageIndex(words, descriptor.usage,
                                                             force_degamma, epoch, generation,
@@ -207,6 +217,16 @@ bool FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
                 }
                 if (!resolved) {
                     reason = matched ? 3 : 2;
+                }
+            }
+            if (image && out_samples_proxy != nullptr) {
+                if (resolved) {
+                    if (image_id != ~0u && V2Ready::IsImageTagSceneProxy(image_id + 1u)) {
+                        *out_samples_proxy = true;
+                    }
+                } else if (!resolved_words ||
+                           !Shader::AbiV2::ReadyIsNullTSharp(words[0], words[1], words[3])) {
+                    *out_samples_proxy = true;
                 }
             }
             if (!resolved) {
@@ -297,8 +317,12 @@ bool FillReadyIndexPush(const Pipeline& pipeline, Shader::AbiV2::ReadyPushData& 
 /// BB_V2_READY_GEOM_TESS: resolves HS/DS/GS T#/S# bindless indices into `out` (stored in the
 /// extended flat row at `flat_bda + 512`), returning true when a matched descriptor is missing
 /// from the host mirror at `epoch` (sending the draw to its non-Ready multistage fallback).
-bool FillReadyAuxIndex(const Pipeline& pipeline, u32 epoch, V2Ready::AuxIndexBlock& out) {
+bool FillReadyAuxIndex(const Pipeline& pipeline, u32 epoch, V2Ready::AuxIndexBlock& out,
+                       bool* out_samples_proxy = nullptr) {
     out = {};
+    if (out_samples_proxy != nullptr) {
+        *out_samples_proxy = false;
+    }
     if (!V2Ready::IndexUsable()) {
         return false;
     }
@@ -335,10 +359,14 @@ bool FillReadyAuxIndex(const Pipeline& pipeline, u32 epoch, V2Ready::AuxIndexBlo
             }
             const u32 ordinal = image ? image_ordinal++ : sampler_ordinal++;
             if (ordinal >= Shader::AbiV2::ReadyIndexPerStage) {
+                if (image && out_samples_proxy != nullptr) {
+                    *out_samples_proxy = true;
+                }
                 continue;
             }
             std::array<u32, 8> words{};
             u32 index = Shader::AbiV2::ReadyNoIndex;
+            u32 image_id = ~0u;
             u32 reason = 0;
             bool resolved = false;
             bool matched = false;
@@ -375,17 +403,20 @@ bool FillReadyAuxIndex(const Pipeline& pipeline, u32 epoch, V2Ready::AuxIndexBlo
                 if (matched) {
                     if (memo_state == V2Ready::IndexMemoResult::Hit) {
                         index = memo.index;
+                        image_id = memo.image_id;
                         resolved = index != Shader::AbiV2::ReadyNoIndex;
                     } else {
                         const u64 mem_gen = memo_on ? V2Ready::IndexGeneration() : 0;
-                        resolved = image
-                                       ? V2Ready::LookupImageIndex(words, spec_key, epoch, index)
-                                       : V2Ready::LookupSamplerIndex(s4, spec_key, epoch, index);
+                        resolved =
+                            image
+                                ? V2Ready::LookupImageIndex(words, spec_key, epoch, index, &image_id)
+                                : V2Ready::LookupSamplerIndex(s4, spec_key, epoch, index);
                         if (memo_on) {
                             const V2Ready::IndexAnswer answer{
                                 .matched = matched,
                                 .spec_key = spec_key,
-                                .index = resolved ? index : Shader::AbiV2::ReadyNoIndex};
+                                .index = resolved ? index : Shader::AbiV2::ReadyNoIndex,
+                                .image_id = resolved ? image_id : ~0u};
                             if (image) {
                                 V2Ready::RememberImageIndex(words, descriptor.usage,
                                                             force_degamma, epoch, mem_gen, answer);
@@ -399,6 +430,16 @@ bool FillReadyAuxIndex(const Pipeline& pipeline, u32 epoch, V2Ready::AuxIndexBlo
                 }
                 if (!resolved) {
                     reason = matched ? 3 : 2;
+                }
+            }
+            if (image && out_samples_proxy != nullptr) {
+                if (resolved) {
+                    if (image_id != ~0u && V2Ready::IsImageTagSceneProxy(image_id + 1u)) {
+                        *out_samples_proxy = true;
+                    }
+                } else if (reason == 1 ||
+                           !Shader::AbiV2::ReadyIsNullTSharp(words[0], words[1], words[3])) {
+                    *out_samples_proxy = true;
                 }
             }
             if (!resolved) {
@@ -425,7 +466,8 @@ bool FillReadyAuxIndex(const Pipeline& pipeline, u32 epoch, V2Ready::AuxIndexBlo
 /// context. A matched descriptor that the mirror no longer holds sends the draw to its non-Ready
 /// twin: pushing ReadyNoIndex for it would make the shader look up a GPU table entry that was
 /// cleared with the mirror entry (NoteImageDeleted, an epoch reset), i.e. a verify miss.
-bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingContext& ctx) {
+bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingContext& ctx,
+                                bool reject_scene_proxy) {
     ctx.ready_flat_row = {};
     ctx.gpu_prep = {};
     if (pipeline.IsMultiStageReady() && !V2Ready::FlatRootsUsable()) {
@@ -439,7 +481,8 @@ bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingCon
     // an unused input-ring slot or discard the admission worker's IndexBlock for it.
     bool gpu_prepared = false;
     const bool can_dispatch_single =
-        !scheduler.IsRendering() && !scheduler.InStream() && !scheduler.InSecondary() &&
+        !reject_scene_proxy && !scheduler.IsRendering() && !scheduler.InStream() &&
+        !scheduler.InSecondary() &&
         (ShaderV2::ReadyGpuFlatPrepSingleWanted() || ShaderV2::ReadyGpuFlatPrepVerify()) &&
         (!PassLight::Enabled() || ShaderV2::ReadyGpuFlatPrepVerify());
     if (V2Ready::GpuFlatPrepUsable() && can_dispatch_single) {
@@ -474,6 +517,9 @@ bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingCon
         }
     }
     if (!V2Ready::IndexUsable()) {
+        if (reject_scene_proxy) {
+            return false;
+        }
         if (!pipeline.IsMultiStageReady()) {
             return true;
         }
@@ -482,18 +528,20 @@ bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingCon
     }
     const u32 epoch = V2Ready::PublishedEpoch();
     const u64 generation = V2Ready::IndexGeneration();
-    if (!V2Ready::IndexBlockUsable(ctx.ready_index, epoch, generation)) {
+    if (reject_scene_proxy || !V2Ready::IndexBlockUsable(ctx.ready_index, epoch, generation)) {
         const bool timed = V2Ready::CpuEnabled();
         const u64 start = timed ? V2Ready::CpuNow() : 0;
         Shader::AbiV2::ReadyPushData push;
         V2Ready::IndexBlock block;
-        const bool missing = FillReadyIndexPush(pipeline, push, epoch, &block);
+        bool samples_proxy = false;
+        const bool missing = FillReadyIndexPush(
+            pipeline, push, epoch, &block, reject_scene_proxy ? &samples_proxy : nullptr);
         if (start != 0) {
             V2Ready::index_push_ticks.fetch_add(V2Ready::CpuNow() - start,
                                                 std::memory_order_relaxed);
             V2Ready::index_push_samples.fetch_add(1u, std::memory_order_relaxed);
         }
-        if (missing) {
+        if (missing || samples_proxy) {
             BbStats::v2_ready_index_gate_plain.fetch_add(1u, std::memory_order_relaxed);
             ctx.ready_index = {};
             ctx.ready_aux_index = {};
@@ -510,7 +558,10 @@ bool Rasterizer::GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingCon
         // commits — the draw then pays a second reservation and may even stall on the stream
         // map. Only the non-compact path needs it.
         const bool needs_flat_row = !V2Ready::GpuFlatPrepUsable();
-        if (FillReadyAuxIndex(pipeline, epoch, ctx.ready_aux_index) ||
+        bool aux_samples_proxy = false;
+        if (FillReadyAuxIndex(pipeline, epoch, ctx.ready_aux_index,
+                              reject_scene_proxy ? &aux_samples_proxy : nullptr) ||
+            aux_samples_proxy ||
             (needs_flat_row && !ctx.gpu_prep.enabled &&
              !V2Ready::ReserveMultiStageFlatRow(buffer_cache, scheduler.CurrentTick(),
                                                 ctx.ready_flat_row))) {
@@ -1127,6 +1178,12 @@ u32 Rasterizer::PublishReadyResources(bool republish_active_targets) {
     const bool prompts_active = prompts && prompts->Active();
     const bool force_aniso = ForceAnisoWanted();
     const auto border_base = Regs().ta_bc_base;
+    static const bool ready_proxy_views =
+        VideoCore::DeviceClassEnvOn("BB_READY_PROXY_VIEWS", instance.IsIntegrated());
+    const bool sample_proxies_active =
+        ready_proxy_views && scene_targets != nullptr && scene_targets->Reduced() &&
+        (!upscaler || !upscaler->Enabled() || upscaler->RasterScaling()) &&
+        !FastUpscalerInUiPhase() && !BbToggle::Disabled(BbToggle::SampleSceneProxies);
     u64 max_reg_seq = 0;
 
     const auto publish_image = [&](const V2Ready::PendingImageSlot& slot) {
@@ -1173,8 +1230,9 @@ u32 Rasterizer::PublishReadyResources(bool republish_active_targets) {
         const bool depth_or_stencil_write =
             written_target && image.info.props.is_depth &&
             (Regs().depth_control.depth_write_enable ||
-             (image.info.props.has_stencil && Regs().depth_control.stencil_enable));
+             (image.info.props.has_stencil && GameVkDirect::EffectiveStencilWrites(Regs())));
         bool requeue_written_target = false;
+        bool used_proxy = false;
         const vk::ImageView resolved_vk_view = *view.image_view;
         const VideoCore::ImageViewInfo* resolved_view_info = &view.info;
         const auto choice = V2BindImage::ResolveImageSlot<vk::ImageView, vk::ImageLayout>(
@@ -1197,6 +1255,15 @@ u32 Rasterizer::PublishReadyResources(bool republish_active_targets) {
             [&]() -> std::pair<vk::ImageView, vk::ImageLayout> {
                 image.Content().usage.texture = 1u;
                 if (written_target) {
+                    if (sample_proxies_active && image.scene_proxy &&
+                        !image.BindingState().force_general) {
+                        if (const auto proxy = scene_targets->SampleProxy(
+                                image, *resolved_view_info, /*no_transit=*/true)) {
+                            used_proxy = true;
+                            requeue_written_target = true;
+                            return {proxy->view, proxy->layout};
+                        }
+                    }
                     if (!image.info.props.is_depth) {
                         requeue_written_target = true;
                         return {resolved_vk_view, vk::ImageLayout::eShaderReadOnlyOptimal};
@@ -1229,6 +1296,14 @@ u32 Rasterizer::PublishReadyResources(bool republish_active_targets) {
                             sampled_compatible ? cur_layout
                                                : vk::ImageLayout::eDepthStencilReadOnlyOptimal};
                 }
+                if (sample_proxies_active && image.scene_proxy &&
+                    !image.BindingState().force_general) {
+                    if (const auto proxy =
+                            scene_targets->SampleProxy(image, *resolved_view_info)) {
+                        used_proxy = true;
+                        return {proxy->view, proxy->layout};
+                    }
+                }
                 TransitSampled(image, desc_entry.desc, image.BindingState(), false);
                 return {resolved_vk_view, image.GetStateLayout()};
             },
@@ -1237,15 +1312,17 @@ u32 Rasterizer::PublishReadyResources(bool republish_active_targets) {
                        inf_taa_fsr->RedirectSampled(image_id, *resolved_view_info, v, l);
             },
             [&](vk::ImageView& v, vk::ImageLayout& l) {
-                return upscaler && upscaler->Enabled() &&
+                static const bool display_redirect_no_rebind =
+                    !bb_env_off("BB_DISPLAY_REDIRECT_NO_REBIND_BUMP");
+                return !display_redirect_no_rebind && upscaler && upscaler->Enabled() &&
                        upscaler->RedirectSampled(image_id, *resolved_view_info, v, l);
             });
 
-        static const bool display_redirect_no_rebind =
-            !bb_env_off("BB_DISPLAY_REDIRECT_NO_REBIND_BUMP");
-        const bool suppress_rebind_gen =
-            display_redirect_no_rebind && upscaler != nullptr && upscaler->IsUiColor(image_id);
-        const bool external_view = choice.overridden;
+        // Scene proxy images are excluded from D1 host-prep (draw_samples_scene_proxy in
+        // game_vk_recorder_emit.cpp), so their per-frame proxy <-> native slot updates do not
+        // need to invalidate host-prepped G-buffer/static spans via global image_rebind_gen.
+        const bool suppress_rebind_gen = ready_proxy_views && image.scene_proxy;
+        const bool external_view = choice.overridden || used_proxy;
         const VideoCore::ImageViewId bound_view_id =
             (!view_memo.view_id && V2Ready::PartialTexFixEnabled()) ? view.self_id
                                                                     : view_memo.view_id;
@@ -1339,7 +1416,7 @@ void Rasterizer::PublishReadySubmissionInOrder() {
                 self.scheduler.EndRendering();
             }
             self.PublishReadyResources();
-            const bool has_barriers = V2Ready::DccBarrierFixEnabled()
+            const bool has_barriers = V2Ready::BarrierFixEnabled()
                                           ? self.runtime.HasPendingWriteBarriers()
                                           : self.runtime.HasPendingWrites();
             if (V2Ready::Available() && has_barriers) {

@@ -208,6 +208,42 @@ void TestEffectivePassScale() {
         Check(shadow_out.scene_size == 0u && Near(shadow_out.scale[0], 1.0f),
               "1e: shadow map outside kTilePadSlack stays scene_size=0, scale=1x1");
     }
+
+    // 1f. Double-buffered UI colour target (cb0_addr != env_ui_color_addr) during predicted UI
+    //     phase resolves UI scale while bb:GpuComm still reports non-zero env_scene_size, unless
+    //     the target matches a known scene RT address or mismatches guest UI dimensions.
+    {
+        PassScaleInput in{};
+        in.cb0_addr = 0x10800000ull; // alternate double-buffered UI target
+        in.raw_cb0_addr = 0x10800000ull;
+        in.active_color_count = 1;
+        in.target_width = 896;  // 64-px tile-padded pitch for 856x536
+        in.target_height = 544; // tile-padded height for 856x536
+        in.ui_phase_active = false;
+        in.ui_phase_predicted = true;
+        in.env_ui_color_addr = 0x10000000ull;
+        in.env_ui_guest_width = 856;
+        in.env_ui_guest_height = 536;
+        in.env_ui_output_width = 1280;
+        in.env_ui_output_height = 800;
+        in.env_ui_native_ui = true;
+        in.native_viewport = false;
+        in.env_scene_size = PackSize(1280, 720);
+        in.env_target_scale = {0.75f, 0.75f};
+
+        const PassScaleOutput ui_out = ResolveEffectivePassScale(in);
+        Check(Near(ui_out.scale[0], 1280.0f / 856.0f) &&
+                  Near(ui_out.scale[1], 800.0f / 536.0f) && ui_out.scene_size == 0u,
+              "1f: double-buffered UI target in predicted UI phase gets UI scale");
+
+        in.matches_scene_rt_addr = true;
+        in.scene_guest_width = 856;
+        in.scene_guest_height = 536;
+        const PassScaleOutput scene_rt_out = ResolveEffectivePassScale(in);
+        Check(Near(scene_rt_out.scale[0], 0.75f) && Near(scene_rt_out.scale[1], 0.75f) &&
+                  scene_rt_out.scene_size == PackSize(1280, 720),
+              "1f: known scene RT address is not treated as double-buffered UI target");
+    }
 }
 
 // ============================================================================

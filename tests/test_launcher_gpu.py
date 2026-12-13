@@ -102,7 +102,12 @@ class LauncherGpuTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("BB_DRAW_PIPE", None)
             os.environ.pop("BB_GAME_VK_DIRECT", None)
+            env_default = launcher.game_environment(self.settings)
+            self.assertEqual(env_default.get("BB_GAME_VK_DIRECT"), "1")
+            self.assertIsNone(env_default.get("BB_DRAW_PIPE"))
+            self.settings["game_vk_direct"] = False
             self.assertEqual(launcher.game_environment(self.settings).get("BB_DRAW_PIPE"), "1")
+        self.settings["game_vk_direct"] = True
         with mock.patch.dict(os.environ, {"BB_GAME_VK_DIRECT": "0"}, clear=False):
             os.environ.pop("BB_DRAW_PIPE", None)
             self.assertEqual(launcher.game_environment(self.settings).get("BB_DRAW_PIPE"), "1")

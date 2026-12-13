@@ -945,6 +945,7 @@ void Scheduler::MaybeSplit() {
     // draw and dispatch records itself.
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
+    V2SetSkip::Invalidate();
     CarryResume(false);
 }
 
@@ -968,6 +969,7 @@ void Scheduler::CutSegment() {
     active_worker.store(current_segment % workers.size(), std::memory_order_relaxed);
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
+    V2SetSkip::Invalidate();
     CarryResume(false);
     PassMt::NoteCut(bytes);
 }
@@ -1027,6 +1029,7 @@ bool Scheduler::ReservePassSegment(RecordStream& stream, RecordStream* prologue)
     active_worker.store(current_segment % workers.size(), std::memory_order_relaxed);
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
+    V2SetSkip::Invalidate();
     CarryResume(false);
     // What follows the reserved segment may have been recorded before it (the pass worker is
     // behind): a barrier between them.
@@ -1281,6 +1284,7 @@ bool Scheduler::EnterDirectMode() {
         direct_mode = true;
         direct_segment = true;
         S().dynamic_state.Invalidate();
+        V2SetSkip::Invalidate();
         CarryResume(false);
         return false;
     }
@@ -1316,6 +1320,7 @@ void Scheduler::LeaveDirectSegment() {
     active_worker.store(current_segment % workers.size(), std::memory_order_relaxed);
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
+    V2SetSkip::Invalidate();
     CarryResume(false);
 }
 
@@ -1811,6 +1816,7 @@ void Scheduler::AllocateWorkerCommandBuffers() {
     // Invalidate dynamic state so it gets applied to the new command buffer.
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
+    V2SetSkip::Invalidate();
 
 }
 
@@ -2217,6 +2223,7 @@ void Scheduler::InitDirectSubmitPool() {
     S().pass_split_pending = false;
     S().dynamic_state.Invalidate();
     InvalidateCommandDedup();
+    V2SetSkip::Invalidate();
     std::printf("GPU: direct command recording + bb:VkSubmit (%u DirectSubmitBatch slots, BB_VK_DIRECT_SUBMIT)\n",
                 kBatchPoolSize);
 }
@@ -2392,6 +2399,7 @@ u64 Scheduler::SubmitDirect(SubmitInfo& info) {
         S().pass_split_pending = false;
         S().dynamic_state.Invalidate();
         InvalidateCommandDedup();
+        V2SetSkip::Invalidate();
     }
     if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
         profiler->Mark(0x5B318ull, [] {

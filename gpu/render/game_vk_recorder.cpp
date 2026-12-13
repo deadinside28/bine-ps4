@@ -52,6 +52,18 @@ bool ReserveSpanOcclusionSlot(u32& out_slot) noexcept {
         return false;
     }
     std::scoped_lock lk{g_span_occ.mutex};
+    if (g_span_occ.free_slots.empty() && g_scheduler != nullptr) {
+        auto it = g_span_occ.in_flight.begin();
+        while (it != g_span_occ.in_flight.end()) {
+            if (!g_scheduler->IsFree(it->tick)) {
+                ++it;
+                continue;
+            }
+            g_span_occ.free_slots.insert(g_span_occ.free_slots.end(), it->slots.begin(),
+                                         it->slots.end());
+            it = g_span_occ.in_flight.erase(it);
+        }
+    }
     if (g_span_occ.free_slots.empty()) {
         return false;
     }
@@ -1485,10 +1497,18 @@ void RecycleSecondary(GameThreadCtx* owner, vk::CommandBuffer cmd, u64 retire_ti
     PushReturned(*owner, ReturnedCmd{cmd, retire_tick});
 }
 
+bool ResolveSubmitTickEnabled(const char* env_val) noexcept {
+    return Detail::ResolveSubmitTickEnabled(env_val);
+}
+
+bool SubmitTickEnabled() noexcept {
+    return Detail::SubmitTickEnabled();
+}
+
 void DeferSpanRetire(Scheduler& scheduler, GameThreadCtx* owner, vk::CommandBuffer cmd,
                      std::span<const SlotChunk> chunks, bool at_submission,
                      std::span<const u32> occlusion_slots) noexcept {
-    if (!at_submission && !SubmitTickEnabled()) {
+    if (!at_submission && !Detail::SubmitTickEnabled()) {
         // Old behaviour (default): the tick of the recording, not of the submission.
         const u64 tick = scheduler.CurrentTick();
         for (const SlotChunk& chunk : chunks) {

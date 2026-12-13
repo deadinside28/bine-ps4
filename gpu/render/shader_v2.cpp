@@ -1207,7 +1207,7 @@ bool ReadyLaneOpsWanted() {
 }
 
 bool ReadyMipBiasWanted() {
-    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_MIP_BIAS"); }();
+    static const bool on = [] { return ReadyWanted() && !bb_env_off("BB_V2_READY_MIP_BIAS"); }();
     return on;
 }
 

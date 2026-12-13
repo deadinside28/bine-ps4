@@ -571,6 +571,9 @@ struct RecordedSpan {
     bool any_depth_write = false;
     bool any_stencil_test = false;
     bool any_stencil_write = false;
+    bool any_ready_images = false;
+    bool any_written_target_image = false;
+    bool any_native_image_ops = false;
     bool occlusion_covers_all_draws = false;
     bool occlusion_open_at_end = false;
     std::vector<u32> occlusion_query_slots{};
@@ -697,6 +700,9 @@ struct RecordedSpan {
         any_depth_write = false;
         any_stencil_test = false;
         any_stencil_write = false;
+        any_ready_images = false;
+        any_written_target_image = false;
+        any_native_image_ops = false;
         occlusion_covers_all_draws = false;
         occlusion_open_at_end = false;
         occlusion_query_slots.clear();
@@ -789,6 +795,9 @@ void RecycleSecondary(GameThreadCtx* owner, vk::CommandBuffer cmd, u64 retire_ti
 /// letting the ring overwrite the secondary inside the GPU's IB2). With the flag off this is the
 /// old immediate retirement at CurrentTick(). `bine_atSubmission`: retire at the submission tick
 /// regardless (BB_GAME_VK_IDLE_FLUSH hands its spans over mid-DCB and cannot use a recording tick).
+[[nodiscard]] bool ResolveSubmitTickEnabled(const char* env_val) noexcept;
+[[nodiscard]] bool SubmitTickEnabled() noexcept;
+
 void DeferSpanRetire(Scheduler& scheduler, GameThreadCtx* owner, vk::CommandBuffer cmd,
                      std::span<const SlotChunk> chunks, bool bine_atSubmission = false,
                      std::span<const u32> occlusion_slots = {}) noexcept;
@@ -1224,6 +1233,8 @@ __attribute__((visibility("default"))) bool ConsumeHleStreamExactGapTest(
 
 void PublishScenePassEnv(u32 scene_size, const float target_scale[2],
                          const Gcn::Regs& regs, u32 guest_scene_size = 0) noexcept;
+void PublishConfiguredScenePassEnv(u32 scene_size, const float target_scale[2],
+                                   u32 guest_scene_size = 0) noexcept;
 void InvalidateScenePassEnv() noexcept;
 void PatchSpanPassParams(RecordedSpan& span, u32 live_scene_size, u32 live_motion_param,
                          u32 live_table_epoch, u32 live_table_masks) noexcept;

@@ -1327,8 +1327,15 @@ inline bool SubmitCloseOthersEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_SUBMIT_CLOSE");
     return enabled;
 }
+inline bool ResolveSubmitTickEnabled(const char* env_val) noexcept {
+    if (env_val != nullptr && env_val[0] != '\0') {
+        return env_val[0] != '0';
+    }
+    return true;
+}
 inline bool SubmitTickEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_SUBMIT_TICK");
+    static const bool enabled =
+        ResolveSubmitTickEnabled(bb_env("BB_GAME_VK_DIRECT_SUBMIT_TICK"));
     return enabled;
 }
 inline bool TickCheckEnabled() noexcept {
@@ -1406,6 +1413,16 @@ inline bool PrepNoZeroEnabled() noexcept {
 inline bool WitnessEnabled() noexcept {
     static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_WITNESS");
     return on;
+}
+inline bool MipBiasKeyEnabled() noexcept {
+    static const bool on = WitnessEnabled() && !bb_env_off("BB_GAME_VK_DIRECT_MIP_BIAS_KEY");
+    return on;
+}
+inline constexpr u64 kSceneMipBiasWitnessSalt = 0x53434E4D49504231ull;
+[[nodiscard]] inline u64 SaltWitnessForSceneMipBias(u64 witness,
+                                                    bool uses_scene_mip_bias) noexcept {
+    return (uses_scene_mip_bias && MipBiasKeyEnabled()) ? (witness ^ kSceneMipBiasWitnessSalt)
+                                                        : witness;
 }
 inline bool WitnessExtEnabledImpl() noexcept {
     const int ov = g_witness_ext_override.load(std::memory_order_relaxed);

@@ -123,6 +123,8 @@ public:
 
     /// Start of a frame in the command stream (display pass).
     bool OnFrameStart();
+    /// End of the display pass draw: clears `display_redirect` so it cannot leak into next frame.
+    void OnDisplayPassEnd() noexcept;
     [[nodiscard]] bool RasterScaling() const noexcept {
         return (fast_state_word_.load(std::memory_order_relaxed) & kFastProxiesReduced) != 0 &&
                !done_this_frame;
@@ -246,6 +248,7 @@ private:
     std::array<ViewEntry, 6> view_cache{};
     u64 view_uses = 0;
 
+    [[nodiscard]] bool CanRunHdrBeforePost() const noexcept;
     void Run();
     void RunScaled();
     void RunUiOnly(VideoCore::ImageId color, VideoCore::ImageId depth);
@@ -315,6 +318,7 @@ private:
     VideoCore::ImageId scene_color{};
     std::atomic<VAddr> scene_color_address{0}; ///< its guest address (SceneColorAddress)
     bool done_this_frame = false;
+    bool hdr_upscaled_this_frame = false;
     u32 preset_file_frames = 0; ///< BB_PRESET_FILE polling
     u32 applied_output = 0; ///< BbSettings::PackSize
     u32 startup_output = 0; ///< the output at launch (hybrid: the game's targets were patched for it)

@@ -944,8 +944,15 @@ void TestHotpathOptStaticsAndBatchWrite() {
           "Unchanged multi-word shader batch leaves dirty_lines clear");
     Check(stream.seed_version == seed_v1 && stream.static_regs_version == static_v1,
           "Unchanged multi-word shader batch leaves versions unchanged");
-    Check(delta.pending_writes.size() == 7u,
+    delta.CommitDraw();
+    std::vector<std::pair<u32, u32>> finalized_writes{};
+    bool has_ib = false, has_it = false, has_ni = false, has_th = false;
+    u64 ib_val = 0;
+    u32 it_val = 0, ni_val = 0;
+    delta.Finalize(finalized_writes, has_ib, ib_val, has_it, it_val, has_ni, ni_val, has_th, true);
+    Check(finalized_writes.size() == 7u,
           "Unchanged multi-word shader batch still records delta");
+    delta.Clear();
 
     // Modify one word (program address LO) -> marks dirty_lines and bumps seed_version.
     auto vs_regs2 = vs_regs;

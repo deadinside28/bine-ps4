@@ -201,6 +201,9 @@ public:
                                                    vk::PipelineLayout layout,
                                                    vk::PipelineCache cache = {});
 
+    [[nodiscard]] bool HasPreRaster(const GplPreRasterKey& key) const;
+    [[nodiscard]] bool HasFragmentShader(const GplFragmentShaderKey& key) const;
+
     [[nodiscard]] std::shared_ptr<vk::UniquePipeline> FindOptimized(
         const GplFullPipelineKey& key) const;
 
@@ -230,6 +233,9 @@ private:
                           std::shared_ptr<vk::UniquePipeline>>,
                NumShards>
         opt_shards_;
+    std::array<ValueShard<GplPreRasterKey, GplPreRasterKeyHash, u8>, NumShards> pr_known_shards_;
+    std::array<ValueShard<GplFragmentShaderKey, GplFragmentShaderKeyHash, u8>, NumShards>
+        fs_known_shards_;
 };
 
 } // namespace Vulkan

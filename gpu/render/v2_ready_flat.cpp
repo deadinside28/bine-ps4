@@ -535,13 +535,15 @@ void FillVSharp(RowContext& ctx, const Pipeline& pipeline, u32 stage, std::span<
         return;
     }
     if (VSharpPlanEnabled()) {
-        const auto& plans = pipeline.GetV2StageSummary(stage).vsharp_plans;
-        for (const auto& plan : plans) {
-            if (plan.descriptor_idx < descriptors.size()) {
-                FillVSharpPlanned(ctx, descriptors[plan.descriptor_idx], plan, ud, out, out_ext);
+        const auto& summary = pipeline.GetV2StageSummary(stage);
+        if (!summary.vsharp_plans.empty() || summary.non_image_descriptors.empty()) {
+            for (const auto& plan : summary.vsharp_plans) {
+                if (plan.descriptor_idx < descriptors.size()) {
+                    FillVSharpPlanned(ctx, descriptors[plan.descriptor_idx], plan, ud, out, out_ext);
+                }
             }
+            return;
         }
-        return;
     }
     if (FlatVsharpFastEnabled()) {
         const auto& non_image = pipeline.GetV2StageSummary(stage).non_image_descriptors;
@@ -706,8 +708,9 @@ u64 ResolveSnapshot(VideoCore::BufferCache& buffer_cache) noexcept {
     h ^= key.valid * 0xC2B2AE3D27D4EB4Full;
     h ^= key.source * 0xBF58476D1CE4E5B9ull;
     h ^= key.inv * 0x94D049BB133111EBull;
-    if (PartialTexFixEnabled() || DccBarrierFixEnabled() ||
-        GameVkDirect::ReadyStableSampledLayoutEnabled()) {
+    if (PartialTexFixEnabled() || BarrierFixEnabled() ||
+        GameVkDirect::ReadyStableSampledLayoutEnabled() ||
+        !bb_env_off("BB_GAME_VK_DIRECT_HOST_PREP")) {
         h ^= ImageRebindGeneration() * 0xD6E8FEB86659FD93ull;
     }
     return h ^ (h >> 31);

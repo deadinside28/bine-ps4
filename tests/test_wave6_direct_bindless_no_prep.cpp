@@ -667,6 +667,17 @@ void TestSlotChunkAndReadTicksElision() {
     ExpectEq(retire_chunks.size(), 4u,
              "retire_chunks still holds all 4 chunks for retire_tick");
 
+    // Both ranges need compute but their arena metadata can describe different recordings.
+    MarkSlotDirectReady(15u, false);
+    MarkSlotDirectReady(16u, false);
+    FilterAndCoalesceComputeChunks(chunks, compute_chunks, nullptr, false);
+    ExpectEq(compute_chunks.size(), 4u, "PreDispatch preserves adjacent arena chunks");
+    if (compute_chunks.size() == 4u) {
+        Expect(compute_chunks[0].first_slot == 15u && compute_chunks[0].count == 1u &&
+                   compute_chunks[1].first_slot == 16u && compute_chunks[1].count == 1u,
+               "Adjacent compute slots on opposite sides of the arena chunk boundary");
+    }
+
     // Verify NoteDrawChunkTicksImpl elision for direct_ready draws vs normal tracking for fallback.
     Vulkan::V2ReadyReads::SetChunkTicksEnabledForTest(1);
     Vulkan::V2ReadyReads::TestApi::ResetForTest();
@@ -1238,6 +1249,10 @@ void TestWave7SpanReadTickDedup600ChunksAndOverflow() {
 }
 
 int main() {
+    // Synthetic TestDirectPipeline populates v2_stage_summaries[].non_image_descriptors after the
+    // Pipeline base constructor ran, so precomputed vsharp_plan is empty unless disabled here.
+    setenv("BB_V2_READY_VSHARP_PLAN", "0", 1);
+    bb_env_invalidate_cache();
     TestBitwiseRowParityAndActivePrefix();
     TestSlotChunkAndReadTicksElision();
     TestEpochInvalidations();

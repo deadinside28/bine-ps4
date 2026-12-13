@@ -29,7 +29,7 @@ static int steam_pad_only(SDL_Gamepad *g) {
     return steam;
 }
 
-static void sample_host(PadData *d) {
+static void sample_host(PadData *d, double *out_mouse_dx, double *out_mouse_dy, int *out_captured) {
     report_guest_heap();
     memset(d,0,sizeof(*d));
     d->left_x=d->left_y=d->right_x=d->right_y=128;
@@ -49,7 +49,11 @@ static void sample_host(PadData *d) {
     int wheel_up=0, wheel_down=0;
     runtime_gpu_mouse_take(&mouse_dx,&mouse_dy,&wheel_up,&wheel_down);
     const int captured=runtime_gpu_mouse_captured();
-    if (runtime_gpu_overlay_captures_input()) { apply_mouse_look(d,0,0,d->timestamp,0); return; } /* menu open: neutral input */
+    if (runtime_gpu_overlay_captures_input()) {
+        *out_mouse_dx=0; *out_mouse_dy=0; *out_captured=0;
+        apply_mouse_look(d,0,0,d->timestamp,0);
+        return; /* menu open: neutral input */
+    }
     const bool *k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     mouse_buttons=captured && SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetMouseState(NULL,NULL) : 0;
     const int pad_only=steam_pad_only(g);
@@ -151,7 +155,9 @@ static void sample_host(PadData *d) {
     /* scePadSetMotionSensorState(0) zeroes the sensor fields whatever path produced them; the
      * emulation's View clicks and swipes are input, not motion, and stay. */
     if (!atomic_load_explicit(&pad_sensor_enabled,memory_order_relaxed)) sensor_output_zeros(d);
-    apply_mouse_look(d,mouse_dx,mouse_dy,d->timestamp,captured);
+    *out_mouse_dx=mouse_dx;
+    *out_mouse_dy=mouse_dy;
+    *out_captured=captured;
 }
 
 /* BB_PAD_FILE=<file>: scripted input for automated runs. The file holds whitespace-separated
@@ -333,7 +339,9 @@ static void release_overlay_presses(PadData *d) {
     if (held_from_overlay & BTN_R2) d->r2=0;
 }
 static void sample(PadData *d) {
-    sample_host(d);
+    double host_mouse_dx=0, host_mouse_dy=0;
+    int host_captured=0;
+    sample_host(d,&host_mouse_dx,&host_mouse_dy,&host_captured);
     if (runtime_gpu_overlay_captures_input()) { overlay_had_input=1; return; }
     record_sample(d);
     read_inject();
@@ -349,9 +357,21 @@ static void sample(PadData *d) {
      * every 1.2 s, by the read's own clock, 20 s after the first read. */
     static int tap_ms=-1; static uint64_t tap_start;
     if (tap_ms<0) { const char *v=bb_env("BB_PAD_TAP_TEST"); tap_ms=v && *v ? atoi(v) : 0; tap_start=d->timestamp+20000000; }
-    if (tap_ms>0 && d->timestamp>=tap_start && (d->timestamp-tap_start)%1200000<(uint64_t)tap_ms*1000) d->right_x=255;
-    if (injected.mouse[0]!=0 || injected.mouse[1]!=0)
-        apply_mouse_look(d,injected.mouse[0],injected.mouse[1],d->timestamp,1);
+    const int tap_active=tap_ms>0 && d->timestamp>=tap_start &&
+                         (d->timestamp-tap_start)%1200000<(uint64_t)tap_ms*1000;
+    if (tap_active) d->right_x=255;
+    const int injected_mouse=(injected.mouse[0]!=0 || injected.mouse[1]!=0);
+    const int scripted_rstick=!injected_mouse &&
+                              (injected.stick[2]>=0 || injected.stick[3]>=0 || tap_active ||
+                               (replay_armed==1 && (stick_moved(d->right_x) || stick_moved(d->right_y))));
+    if (injected_mouse) {
+        apply_mouse_look(d,host_mouse_dx+injected.mouse[0],host_mouse_dy+injected.mouse[1],
+                         d->timestamp,1);
+    } else if (scripted_rstick) {
+        apply_mouse_look(d,0,0,d->timestamp,0);
+    } else {
+        apply_mouse_look(d,host_mouse_dx,host_mouse_dy,d->timestamp,host_captured);
+    }
     /* Game modules (a menu pointer's presses). */
     const uint8_t sticks[4]={d->left_x,d->left_y,d->right_x,d->right_y};
     runtime_gpu_filter_pad(&d->buttons,sticks);

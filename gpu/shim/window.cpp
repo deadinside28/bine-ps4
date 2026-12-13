@@ -431,14 +431,24 @@ bool WindowSDL::PollEvents() {
         }
     }
     {
+        static const bool auto_capture_allowed = [] {
+            if (const char* ov = bb_env("BB_MOUSE_AUTO_CAPTURE"); ov && *ov) {
+                return std::strcmp(ov, "0") != 0 && std::strcmp(ov, "off") != 0 &&
+                       std::strcmp(ov, "false") != 0;
+            }
+            const char* pad_file = bb_env("BB_PAD_FILE");
+            const char* tap_test = bb_env("BB_PAD_TAP_TEST");
+            return !(pad_file && *pad_file) && !(tap_test && *tap_test);
+        }();
         const bool focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
-        const bool hold = focused && !mouse_user_released;
+        const bool hold = focused && !mouse_user_released && auto_capture_allowed;
         if (hold != mouse_grabbed) {
             mouse_grabbed = hold;
             SDL_SetWindowMouseGrab(window, hold);
         }
         // Taken for looking without a click once the window has focus (retried slowly: a
-        // compositor may refuse it).
+        // compositor may refuse it). Disabled under scripted BB_PAD_FILE / BB_PAD_TAP_TEST runs
+        // so native mouse look never hijacks or freezes scripted right-stick rotation.
         static u64 last_try_ms = 0;
         if (hold && !mouse_captured.load(std::memory_order_relaxed) &&
             mouse_look.load(std::memory_order_relaxed) && !BbOverlay::MenuOpen() && !text_active &&

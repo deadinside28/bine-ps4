@@ -235,7 +235,8 @@ u64 PipelineCache::FetchDrawSpec(const Shader::Gcn::FetchShaderData* fetch) {
 
 void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u64 ps_spec,
                                         u64 fetch, const GraphicsPipeline* pipeline, u32 vs_perm,
-                                        u32 ps_perm, bool motion, u64 table_formats,
+                                        u32 ps_perm, bool motion, bool scene_mip_bias,
+                                        u64 table_formats,
                                         bool ready_checked, bool gnm_ready_checked,
                                         u64 vs_gate_state, u64 ps_gate_state,
                                         ShaderV2::ReadyRefusal ready_refusal) {
@@ -251,6 +252,7 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
             candidate.pipeline->VertexPulled() == pipeline->VertexPulled() &&
             candidate.vs_spec == vs_spec && candidate.ps_spec == ps_spec &&
             candidate.fetch == fetch && candidate.motion == u8(motion) &&
+            candidate.scene_mip_bias == u8(scene_mip_bias) &&
             candidate.table_formats == table_formats) {
             slot = &candidate;
             same_state = true;
@@ -284,6 +286,7 @@ void PipelineCache::RememberDrawVariant(RememberedHeader& header, u64 vs_spec, u
              .vs_perm = vs_perm,
              .ps_perm = ps_perm,
              .motion = u8(motion),
+             .scene_mip_bias = u8(scene_mip_bias),
              .table_formats = table_formats,
              .vs_gate_state = upgrade ? vs_gate_state : 0,
              .ps_gate_state = upgrade ? ps_gate_state : 0,
@@ -546,6 +549,8 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             // draw, and the full selection would not take the sibling anyway while it refuses.
             // The vertex sharp set is not part of the memo key, so the sibling's ReadyFetchSpec
             // is compared first; a mismatch means this draw is another specialization.
+            const u8 want_scene_mip_bias =
+                u8(ShaderV2::ReadyMipBiasWanted() && V2Ready::SceneMipBiasActive());
             bool skip_upgrade = false;
             if (PlainUpgradeWanted() && !suppress_ready_ && V2Ready::Available()) {
                 RememberedVariant* plain_sibling = nullptr;
@@ -554,6 +559,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                     RememberedVariant& v = h.variants[variant];
                     if (v.pipeline == nullptr || v.vs_spec != vs_spec || v.ps_spec != ps_spec ||
                         v.fetch != fetch_spec || v.motion != u8(motion) ||
+                        v.scene_mip_bias != want_scene_mip_bias ||
                         v.table_formats != spec_table_formats) {
                         continue;
                     }
@@ -605,6 +611,7 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                 // fetch shader, the permutation pair, motion and the v2 table formats.
                 if (v.pipeline == nullptr || v.vs_spec != vs_spec || v.ps_spec != ps_spec ||
                     v.fetch != fetch_spec || v.motion != u8(motion) ||
+                    v.scene_mip_bias != want_scene_mip_bias ||
                     v.table_formats != spec_table_formats) {
                     continue;
                 }
@@ -764,11 +771,14 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         bool pulled_fetch_known = false;
         u64 pulled_fetch = 0;
         const bool want_pull = V2VertexPull::Wanted();
+        const u8 want_scene_mip_bias =
+            u8(ShaderV2::ReadyMipBiasWanted() && V2Ready::SceneMipBiasActive());
         for (size_t entry_way = 0; entry_way < RememberedEntryWays; ++entry_way) {
             RememberedEntry& e = remembered_entries[entry_base + entry_way];
             if (e.pipeline == nullptr || !(e.key == select_key) || e.vs != h.vs ||
                 e.ps != h.ps || e.vs_perm != vs_perm || e.ps_perm != ps_perm ||
-                e.motion != u8(motion) || e.table_formats != table_formats ||
+                e.motion != u8(motion) || e.scene_mip_bias != want_scene_mip_bias ||
+                e.table_formats != table_formats ||
                 e.vs_v2_state != vs_v2_state || e.ps_v2_state != ps_v2_state ||
                 e.pipeline->VertexPulled() != want_pull) {
                 continue;
@@ -834,9 +844,10 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             ++remembered_hits;
             if (have_spec) {
                 RememberDrawVariant(h, vs_spec, ps_spec, fetch_spec, chosen->pipeline, vs_perm,
-                                    ps_perm, motion, table_formats, chosen->ready_checked,
-                                    chosen->gnm_ready_checked, chosen->vs_gate_state,
-                                    chosen->ps_gate_state, chosen->ready_refusal);
+                                    ps_perm, motion, want_scene_mip_bias != 0, table_formats,
+                                    chosen->ready_checked, chosen->gnm_ready_checked,
+                                    chosen->vs_gate_state, chosen->ps_gate_state,
+                                    chosen->ready_refusal);
             }
             return chosen->pipeline;
         }
@@ -992,9 +1003,9 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
                                               false, ShaderV2::ReadyFlatOnlyWanted())
                         : 0;
     };
+    const bool scene_mip_bias = ShaderV2::ReadyMipBiasWanted() && V2Ready::SceneMipBiasActive();
     const bool ps_scene_mip_bias =
-        std::popcount(pipeline->GetGraphicsKey().mrt_mask & 0xffu) >= 5 &&
-        ShaderV2::ReadyMipBiasWanted() && V2Ready::SceneMipBiasActive();
+        std::popcount(pipeline->GetGraphicsKey().mrt_mask & 0xffu) >= 5 && scene_mip_bias;
     const u64 vs_gate_state =
         upgrade ? (sel.v2_ready_gate_states[u32(SwStage::Vertex)] != 0
                        ? sel.v2_ready_gate_states[u32(SwStage::Vertex)]
@@ -1014,8 +1025,8 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
         const u64 ps_spec = ps_prog != nullptr ? StageDrawSpec(ps_prog->info, nullptr) : 0;
         const u64 fetch_spec = FetchDrawSpec(Shader::Gcn::ParseFetchShaderRef(vs_prog->info));
         RememberDrawVariant(*header, vs_spec, ps_spec, fetch_spec, pipeline, vs_perm, ps_perm,
-                            motion, table_formats, ready_checked, gnm_ready_checked, vs_gate_state,
-                            ps_gate_state, refusal);
+                            motion, scene_mip_bias, table_formats, ready_checked, gnm_ready_checked,
+                            vs_gate_state, ps_gate_state, refusal);
     }
     const size_t entry_set = PermEntrySet(select_key, vs_perm, ps_perm, motion);
     const size_t entry_base = entry_set * RememberedEntryWays;
@@ -1032,6 +1043,7 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
             e.pipeline->VertexPulled() == pipeline->VertexPulled() &&
             e.key == select_key && e.vs == vs_prog && e.ps == ps_prog &&
             e.vs_perm == vs_perm && e.ps_perm == ps_perm && e.motion == u8(motion) &&
+            e.scene_mip_bias == u8(scene_mip_bias) &&
             e.table_formats == table_formats && e.vs_v2_state == vs_v2_state &&
             e.ps_v2_state == ps_v2_state && e.ready_fetch == ready_fetch) {
             e.pipeline = pipeline;
@@ -1053,6 +1065,7 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
          .vs_perm = vs_perm,
          .ps_perm = ps_perm,
          .motion = u8(motion),
+         .scene_mip_bias = u8(scene_mip_bias),
          .table_formats = table_formats,
          .vs_v2_state = vs_v2_state,
          .ps_v2_state = ps_v2_state,

@@ -514,11 +514,41 @@ void PublishScenePassEnv(u32 scene_size, const float target_scale[2],
     g_scene_env_seq.store(prev + 2ull, std::memory_order_release);
 }
 
+void PublishConfiguredScenePassEnv(u32 scene_size, const float target_scale[2],
+                                   u32 guest_scene_size) noexcept {
+    if (scene_size == 0 || target_scale == nullptr) {
+        return;
+    }
+    const u32 sw = scene_size & 0xFFFFu;
+    const u32 sh = scene_size >> 16;
+    if (sw == 0 || sh == 0) {
+        return;
+    }
+    const u32 gw = (guest_scene_size & 0xFFFFu) != 0 ? (guest_scene_size & 0xFFFFu) : sw;
+    const u32 gh = (guest_scene_size >> 16) != 0 ? (guest_scene_size >> 16) : sh;
+    ScenePassEnvSnapshot next{};
+    next.valid = true;
+    next.scene_guest_width = gw;
+    next.scene_guest_height = gh;
+    next.configured_scene_size = scene_size;
+    next.configured_scene_scale = {target_scale[0], target_scale[1]};
+    if (g_scene_env_data.valid && g_scene_env_data.scene_guest_width == gw &&
+        g_scene_env_data.scene_guest_height == gh) {
+        next.color_addrs = g_scene_env_data.color_addrs;
+        next.depth_addr = g_scene_env_data.depth_addr;
+    }
+    const u64 prev = g_scene_env_seq.load(std::memory_order_relaxed);
+    g_scene_env_seq.store(prev + 1ull, std::memory_order_release);
+    g_scene_env_data = next;
+    g_scene_env_seq.store(prev + 2ull, std::memory_order_release);
+}
+
 void InvalidateScenePassEnv() noexcept {
     const u64 prev = g_scene_env_seq.load(std::memory_order_relaxed);
     g_scene_env_seq.store(prev + 1ull, std::memory_order_release);
     g_scene_env_data = ScenePassEnvSnapshot{};
     g_scene_env_seq.store(prev + 2ull, std::memory_order_release);
+    Detail::BumpScaleSceneEpoch();
 }
 
 void PatchSpanPassParams(RecordedSpan& span, u32 live_scene_size, u32 live_motion_param,
@@ -1328,7 +1358,8 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
                         }
                         MarkChunkHostPrepped(build.slots.first, build.slots.host_table_epoch,
                                              build.slots.host_inv_epoch, build.slots.host_ready_set,
-                                             build.slots.host_resolve_snapshot);
+                                             build.slots.host_resolve_snapshot,
+                                             build.chunk_inputs_omitted);
                     } else {
                         if (V2DirectBindless::FastEnabled()) {
                             FlushRows(build.slots.first, build.slots.used);
@@ -1399,7 +1430,8 @@ void PublishBuild(GameThreadCtx& ctx) noexcept {
         // Queue the prep chunks now that every slot of them is flushed: the GPU thread may
         // dispatch them ahead of the next pass instead of inside the batch flush.
         if (PreDispatchEnabled() && (!HostPrepEnabled() || span.any_gpu_prep_needed) &&
-            span.dynamic_motion.empty() && span.ce_draws.empty()) {
+            span.dynamic_motion.empty() && span.ce_draws.empty() &&
+            !span.any_written_target_image) {
             // The live invalidation epoch, not the span's recording one: a bump between
             // recording and publication stales the rows, and dispatching them now against the
             // current tables makes them ready for the pass that is about to open.
@@ -2192,7 +2224,7 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
                         u64 vs_hash, std::array<float, 2>& out_scale,
                         u32& out_scene_size) noexcept {
     static const bool scale_predict = !bb_env_off("BB_GAME_VK_DIRECT_SCALE_PREDICT");
-    static const bool ui_scale_fix = bb_env_on("BB_GAME_VK_DIRECT_UI_SCALE_FIX");
+    static const bool ui_scale_fix = !bb_env_off("BB_GAME_VK_DIRECT_UI_SCALE_FIX");
     static const bool depth_no_ui_scale = !bb_env_off("BB_GAME_VK_DIRECT_DEPTH_NO_UI_SCALE");
     const bool hotpath_opt = GameVkHotpathOptEnabled();
     const DcbStream& stream = ctx.streams.Active();
@@ -2273,13 +2305,44 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
         target_h = regs.depth_buffer.Height();
     }
     const auto& vp = regs.viewports[0];
+    const bool explicit_native_viewport =
+        UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2);
     const bool native_viewport =
-        UiComposition::NativeViewport(vp.xscale * 2, vp.yscale * 2) ||
+        explicit_native_viewport ||
         (regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
          !regs.viewport_control.yscale_enable);
+    const bool special_pass_op =
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::EliminateFastClear ||
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::FmaskDecompress ||
+        regs.color_control.mode == Gcn::ColorControl::OperationMode::Resolve ||
+        regs.primitive_type == Gcn::PrimitiveType::None;
 
+    ScenePassEnvSnapshot scene_env{};
+    u64 used_scene_seq = cur_scene_seq;
+    const bool have_scene_env =
+        (sliced_fix || ui_scale_fix)
+            ? (hotpath_opt ? ReadScenePassEnvCached(ctx, scene_env, used_scene_seq)
+                           : ReadScenePassEnv(scene_env))
+            : false;
+    bool matches_scene_rt_addr = false;
+    if (have_scene_env && cb0_addr != 0) {
+        for (const u64 ca : scene_env.color_addrs) {
+            if (ca != 0 && ca == cb0_addr) {
+                matches_scene_rt_addr = true;
+                break;
+            }
+        }
+    }
+
+    constexpr u32 kUiTilePadSlack = 128u;
+    const bool target_size_known = target_w != 0 && target_h != 0;
+    const bool target_size_ok =
+        env.ui_guest_width == 0 || env.ui_guest_height == 0 || !target_size_known ||
+        (target_w >= env.ui_guest_width && target_w <= env.ui_guest_width + kUiTilePadSlack &&
+         target_h >= env.ui_guest_height && target_h <= env.ui_guest_height + kUiTilePadSlack);
     if (env.ui_phase_active != ctx.last_env_ui_phase) {
         ctx.last_env_ui_phase = env.ui_phase_active;
+        ctx.last_ui_env_frame = env.frame;
         if (env.ui_phase_active != 0) {
             ctx.predicted_ui_phase = true;
             ctx.ui_phase_overridden_by_scene = false;
@@ -2291,28 +2354,34 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
         ctx.last_ui_env_frame = env.frame;
         if (env.ui_phase_active == 0) {
             ctx.predicted_ui_phase = false;
+            ctx.ui_phase_overridden_by_scene = false;
         }
     }
-    if (env.scene_size != 0 || active_color_count >= 5u) {
+    const bool stream_left_ui =
+        active_color_count >= 2u ||
+        (target_size_known && !target_size_ok && (cb0_addr != 0 || db_addr != 0)) ||
+        (cb0_addr != 0 && matches_scene_rt_addr && cb0_addr != env.ui_color_addr);
+    if (stream_left_ui || (!ui_scale_fix && env.scene_size != 0)) {
         ctx.predicted_ui_phase = false;
         if (env.ui_phase_active != 0) {
             ctx.ui_phase_overridden_by_scene = true;
         }
     }
-    const bool depth_ok =
-        (db_addr == 0) || (env.ui_depth_addr == 0) || (db_addr == env.ui_depth_addr);
-    const bool target_size_ok =
-        env.ui_guest_width == 0 || env.ui_guest_height == 0 ||
-        (target_w >= env.ui_guest_width && target_w < env.ui_guest_width + 8u &&
-         target_h >= env.ui_guest_height && target_h < env.ui_guest_height + 8u);
+    // TemporalUpscaler::OnDraw adopts any bound UI depth (PrepareUiDepth) when color == ui_color,
+    // and triggers RunScaled/RunUiOnly on any render-size RGBA8 target (even double-buffered LDR).
+    const bool color_matches_ui =
+        cb0_addr != 0 &&
+        (cb0_addr == env.ui_color_addr ||
+         (env.ui_scaled_session != 0 && target_size_ok &&
+          (regs.color_buffers[0].GetNumberFmt() == Gcn::NumberFormat::Unorm ||
+           regs.color_buffers[0].GetNumberFmt() == Gcn::NumberFormat::Srgb)));
     const bool could_be_ui_trigger =
         env.ui_output_width != 0 && env.ui_output_height != 0 &&
-        active_color_count <= 1u && cb0_addr != 0 && cb0_addr == env.ui_color_addr && depth_ok &&
-        target_size_ok;
+        active_color_count <= 1u && color_matches_ui && target_size_ok;
     const bool is_ui_trigger_draw =
-        could_be_ui_trigger && vs_hash != 0 &&
+        !special_pass_op && could_be_ui_trigger && vs_hash != 0 &&
         (vs_hash == env.ui_trigger_vs || UiComposition::MovieShader(vs_hash) ||
-         (env.ui_scaled_session != 0 && native_viewport));
+         (env.ui_scaled_session != 0 && explicit_native_viewport));
     if (is_ui_trigger_draw) {
         ctx.predicted_ui_phase = true;
         ctx.ui_phase_overridden_by_scene = false;
@@ -2370,33 +2439,23 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
         }
         in.inferred_width = inf_w;
         in.inferred_height = inf_h;
-        ScenePassEnvSnapshot scene_env{};
-        u64 used_scene_seq = cur_scene_seq;
-        const bool have_scene_env =
-            hotpath_opt ? ReadScenePassEnvCached(ctx, scene_env, used_scene_seq)
-                        : ReadScenePassEnv(scene_env);
-        if (have_scene_env) {
-            in.scene_guest_width = scene_env.scene_guest_width;
-            in.scene_guest_height = scene_env.scene_guest_height;
-            if (in.env_configured_scene_size == 0) {
-                if (scene_env.configured_scene_size != 0) {
-                    in.env_configured_scene_size = scene_env.configured_scene_size;
-                    in.env_configured_scene_scale = scene_env.configured_scene_scale;
-                } else if (scene_env.scene_guest_width != 0 && scene_env.scene_guest_height != 0) {
-                    in.env_configured_scene_size = (scene_env.scene_guest_height << 16) |
-                                                   (scene_env.scene_guest_width & 0xFFFFu);
-                    in.env_configured_scene_scale = scene_env.configured_scene_scale;
-                }
-            }
-            if (cb0_addr != 0) {
-                for (const u64 ca : scene_env.color_addrs) {
-                    if (ca != 0 && ca == cb0_addr) {
-                        in.matches_scene_rt_addr = true;
-                        break;
-                    }
-                }
+    }
+    if (have_scene_env) {
+        in.scene_guest_width = scene_env.scene_guest_width;
+        in.scene_guest_height = scene_env.scene_guest_height;
+        if (in.env_configured_scene_size == 0) {
+            if (scene_env.configured_scene_size != 0) {
+                in.env_configured_scene_size = scene_env.configured_scene_size;
+                in.env_configured_scene_scale = scene_env.configured_scene_scale;
+            } else if (scene_env.scene_guest_width != 0 && scene_env.scene_guest_height != 0) {
+                in.env_configured_scene_size = (scene_env.scene_guest_height << 16) |
+                                               (scene_env.scene_guest_width & 0xFFFFu);
+                in.env_configured_scene_scale = scene_env.configured_scene_scale;
             }
         }
+        in.matches_scene_rt_addr = matches_scene_rt_addr;
+    }
+    if (sliced_fix || ui_scale_fix) {
         if (can_memo && used_scene_seq == cur_scene_seq) {
             // Only populate memo when scene_env_seq did not race mid-call.
         } else if (hotpath_opt) {
@@ -2406,7 +2465,8 @@ void EffectivePassScale(GameThreadCtx& ctx, const Gcn::Regs& regs, const PassEnv
     const PassScaleOutput res = ResolveEffectivePassScale(in);
     out_scale = res.scale;
     out_scene_size = res.scene_size;
-    if (can_memo && (!sliced_fix || g_scene_env_seq.load(std::memory_order_acquire) == cur_scene_seq)) {
+    if (can_memo && (!(sliced_fix || ui_scale_fix) ||
+                     g_scene_env_seq.load(std::memory_order_acquire) == cur_scene_seq)) {
         auto& m = ctx.pass_scale_memo;
         m.valid = true;
         m.clear_state_seen = stream.clear_state_seen;
@@ -2697,6 +2757,7 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
     auto stage_ud = [](const Gcn::ShaderProgram* prog) -> std::span<const u32> {
         return prog ? std::span<const u32>{prog->user_data} : std::span<const u32>{};
     };
+    const bool uses_scene_mip_bias = graphics.UsesReadySceneMipBias();
     u64 pre_witness = 0;
     bool pre_witness_ok = !(WitnessEnabled() && WitnessKeyEnabled());
     if (!pre_witness_ok) {
@@ -2708,6 +2769,9 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
             vs_pgm_addr, ps_pgm_addr, hs_pgm_addr, ds_pgm_addr, gs_pgm_addr, fetch_addr,
             progs.vertex_prog->user_data, ps_ud, hs_ud, ds_ud, gs_ud, nullptr, pre_witness);
         pre_witness_ok = (check == WitnessCheck::Match);
+        if (pre_witness_ok) {
+            pre_witness = SaltWitnessForSceneMipBias(pre_witness, uses_scene_mip_bias);
+        }
     }
     // The GPU thread calls this for every draw of the pipeline. While an eligible entry already
     // describes this draw's static state and either its dynamic state or the bounded refresh
@@ -2859,7 +2923,9 @@ void NotePublishPipeline(const Pipeline& pipeline, const GraphicsPipeline& graph
                 ds_pgm_addr != 0 ? &ds_witness : nullptr, gs_pgm_addr != 0 ? &gs_witness : nullptr,
                 progs.vertex_prog->user_data, stage_ud(progs.ps_prog), hs_ud, ds_ud, gs_ud,
                 nullptr, witness, /*use_expected_spec=*/true);
-            entry->witness = witness;
+            entry->witness = witness_ok
+                                 ? SaltWitnessForSceneMipBias(witness, entry->scene_mip_bias)
+                                 : witness;
         }
         entry->witness_valid = witness_ok;
         if (fetch_addr != 0) {
@@ -2938,6 +3004,7 @@ const PublishedPipeline* FindPublishedForGraphics(const GraphicsPipeline& graphi
         if (check != WitnessCheck::Match) {
             return nullptr;
         }
+        witness = SaltWitnessForSceneMipBias(witness, graphics.UsesReadySceneMipBias());
     }
     const bool has_motion = graphics.GetGraphicsKey().motion_vectors != 0;
     return FindPipeline(progs.vertex_pgm, progs.ps_pgm, static_regs_hash, fetch_addr, has_motion,

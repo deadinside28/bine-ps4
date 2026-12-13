@@ -356,7 +356,9 @@ def elf_read(elf, vaddr, size):
 def graphics_heap_writes(elf, size, full=False):
     """The graphics heaps sized for the scene `size` (`full`: the patch's sizes, a texture pack),
     or None when the eboot's table differs."""
-    scale=1.0 if full else min(1.0,max(0.0,(size[0]*size[1]/(OUTPUT_SIZE[0]*OUTPUT_SIZE[1])-1)/3))
+    above_1080p=size[0]*size[1]>OUTPUT_SIZE[0]*OUTPUT_SIZE[1]
+    proportional=os.environ.get('BB_SCALED_GRAPHICS_HEAPS')=='1'
+    scale=1.0 if (full or (above_1080p and not proportional)) else min(1.0,max(0.0,(size[0]*size[1]/(OUTPUT_SIZE[0]*OUTPUT_SIZE[1])-1)/3))
     writes=[]
     for address,original,full in GRAPHICS_HEAPS:
         offset=address-EBOOT_BASE

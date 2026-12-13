@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <thread>
 #include <cstdlib>
 #include <limits>
@@ -92,6 +93,21 @@ bool PresentDirectPathEnabled() noexcept {
     cached_state.store((static_cast<u64>(ep) << 32) | 2ull | (on ? 1ull : 0ull),
                        std::memory_order_relaxed);
     return on;
+}
+
+bool PresentPaceGpuEnabled(vk::PresentModeKHR mode) noexcept {
+    static std::atomic<u64> cached_state{0};
+    const u32 ep = bb_env_cache_epoch();
+    const u64 cur = cached_state.load(std::memory_order_relaxed);
+    if (static_cast<u32>(cur >> 32) == ep && (cur & 4ull) != 0ull) {
+        const u64 policy = cur & 3ull;
+        return policy == 1 || (policy == 2 && mode == vk::PresentModeKHR::eMailbox);
+    }
+    const u64 policy = bb_env_off("BB_PRESENT_PACE_GPU") ? 0
+                       : bb_env_on("BB_PRESENT_PACE_GPU") ? 1 : 2;
+    cached_state.store((static_cast<u64>(ep) << 32) | 4ull | policy,
+                       std::memory_order_relaxed);
+    return policy == 1 || (policy == 2 && mode == vk::PresentModeKHR::eMailbox);
 }
 
 /// BB_FRAMES_AHEAD (default 1, or 2 under BB_PACING_OVERLAP=1 when LowLatency is inactive):
@@ -233,6 +249,7 @@ void Presenter::SetHDR(bool bine_enable) {
         // Changing HDR recreates the swapchain and waits for the device: exclude queue submits.
         SubmitLock bine_lock{Scheduler::submit_mutex, "presenter.SetHDR"};
         swapchain.SetHDR(bine_enable);
+        image_present_ticks_.clear();
     }
     hdr.store(bine_enable, std::memory_order_relaxed);
 }
@@ -963,6 +980,7 @@ bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine
     const auto bine_recreate = [&] {
         SubmitLock bine_lock{Scheduler::submit_mutex, "presenter.recreate"};
         swapchain.Recreate(bine_width, bine_height);
+        image_present_ticks_.clear();
     };
     // A resized window (or one minimised at the last try) needs a new swapchain.
     if (bine_width != swapchain.GetWidth() || bine_height != swapchain.GetHeight() ||
@@ -972,15 +990,30 @@ bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine
             return false;
         }
     }
-    BbTimeline::Note(BbTimeline::AcquireBegin);
-    const bool bine_acquired = swapchain.AcquireNextImage();
-    BbTimeline::Note(BbTimeline::AcquireEnd);
-    if (!bine_acquired) {
+    const auto acquire = [&] {
+        BbTimeline::Note(BbTimeline::AcquireBegin);
+        BbStats::WaitTimer timer{BbStats::present_wait_ns};
+        const bool ok = swapchain.AcquireNextImage();
+        BbTimeline::Note(BbTimeline::AcquireEnd);
+        return ok;
+    };
+    if (!acquire()) {
         bine_recreate();
-        if (!swapchain.AcquireNextImage()) {
+        if (!acquire()) {
             // Resized faster than the swapchain can follow: this frame is skipped.
             LOG_WARNING(Render_Vulkan, "Skipping a frame: no swapchain image");
             return false;
+        }
+    }
+
+    const vk::Image bine_swapImage = swapchain.Image();
+    for (const auto& bine_slot : image_present_ticks_) {
+        if (bine_slot.image == bine_swapImage && bine_slot.tick != 0) {
+            if (!present_scheduler.IsFree(bine_slot.tick)) {
+                BbStats::WaitTimer bine_imgTimer{BbStats::present_wait_ns};
+                present_scheduler.Wait(bine_slot.tick);
+            }
+            break;
         }
     }
 
@@ -1027,7 +1060,7 @@ bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine
                           bine_source ? "interp" : "real");
         }
     }
-    RecordPresent(bine_cmdbuf, bine_blank ? nullptr : bine_frame, swapchain.Image(), bine_extent, bine_source);
+    RecordPresent(bine_cmdbuf, bine_blank ? nullptr : bine_frame, bine_swapImage, bine_extent, bine_source);
 
     // The frame's submission goes out from a recording thread (BB_ASYNC_SUBMIT); the present
     // one, waiting for it on the same queue, must not get there first.
@@ -1070,32 +1103,59 @@ bool Presenter::PresentImage(Frame* bine_frame, vk::Image bine_source, bool bine
     bine_info.AddSignal(swapchain.GetPresentReadySemaphore());
     const u64 bine_presentId = !bine_blank && bine_last && !bine_source ? bine_frame->present_id : 0;
     bine_info.present_id = bine_presentId; // low latency: the frame's own present
-    if (PresentDirectPathEnabled()) {
+    const auto bine_noteImageTick = [&](u64 bine_tick) {
+        for (auto& bine_slot : image_present_ticks_) {
+            if (bine_slot.image == bine_swapImage) {
+                bine_slot.tick = bine_tick;
+                return;
+            }
+        }
+        image_present_ticks_.push_back({bine_swapImage, bine_tick});
+    };
+    const bool bine_paceGpu = !bine_blank && PresentPaceGpuEnabled(swapchain.GetPresentMode());
+    if (PresentDirectPathEnabled() && !bine_paceGpu) {
         bool bine_ok = true;
         {
             SubmitLock bine_lock{Scheduler::submit_mutex, "presenter.submit-and-present"};
             const u64 bine_presentTick = present_scheduler.FlushLocked(bine_info);
+            bine_noteImageTick(bine_presentTick);
             if (bine_generated) {
                 bine_generatedTick = bine_presentTick;
             }
             BbStats::WaitTimer bine_timer{BbStats::present_call_ns};
             if (!swapchain.Present(bine_presentId)) {
                 swapchain.Recreate(bine_width, bine_height);
+                image_present_ticks_.clear();
                 bine_ok = false;
             }
         }
         present_scheduler.PopPendingOperations();
         return bine_ok;
     }
-    const u64 bine_presentTick = present_scheduler.Flush(bine_info);
+    u64 bine_presentTick = 0;
+    if (PresentDirectPathEnabled()) {
+        {
+            SubmitLock bine_lock{Scheduler::submit_mutex, "presenter.submit"};
+            bine_presentTick = present_scheduler.FlushLocked(bine_info);
+        }
+        present_scheduler.PopPendingOperations();
+    } else {
+        bine_presentTick = present_scheduler.Flush(bine_info);
+    }
+    bine_noteImageTick(bine_presentTick);
     if (bine_generated) {
         bine_generatedTick = bine_presentTick;
+    }
+    if (bine_paceGpu && bine_presentTick != 0 && !present_scheduler.IsFree(bine_presentTick)) {
+        BbStats::WaitTimer bine_paceTimer{BbStats::present_wait_ns};
+        present_scheduler.Wait(bine_presentTick);
     }
     {
         SubmitLock bine_lock{Scheduler::submit_mutex, "presenter.present"};
         BbStats::WaitTimer bine_timer{BbStats::present_call_ns};
         if (!swapchain.Present(bine_presentId)) {
             swapchain.Recreate(bine_width, bine_height);
+            image_present_ticks_.clear();
             return false;
         }
     }

@@ -920,7 +920,7 @@ bool InfTaaFsr::OnTaaDraw(
                    vk::AccessFlagBits2::eShaderWrite);
     ui_layout = vk::ImageLayout::eGeneral;
 
-    if (V2Ready::DccBarrierFixEnabled()) {
+    if (V2Ready::BarrierFixEnabled()) {
         runtime.Transit(&color, vk::ImageLayout::eShaderReadOnlyOptimal,
                         vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead);

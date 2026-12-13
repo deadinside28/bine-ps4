@@ -259,6 +259,12 @@ void MarkProgramUnready(u64 program_hash);
 
 /// Records a render-target or depth-target image written by the current draw/pass.
 void NoteWrittenTarget(VideoCore::ImageId image_id, u64 image_uid = 0) noexcept;
+/// True when `image_tag` (`image_id.index + 1`) has been bound as a written render/depth target.
+[[nodiscard]] bool IsImageTagEverWrittenTarget(u32 image_tag) noexcept;
+/// Records that `image_tag` (`image_id.index + 1`) has an active SceneTargets reduced proxy.
+void NoteImageTagSceneProxy(u32 image_tag) noexcept;
+/// True when `image_tag` (`image_id.index + 1`) has been marked as a SceneTargets proxy image.
+[[nodiscard]] bool IsImageTagSceneProxy(u32 image_tag) noexcept;
 
 /// Records CPU/GPU modifications to an image in TextureCache.
 void NoteImageModified(VideoCore::ImageId image_id) noexcept;
@@ -270,6 +276,9 @@ void NoteImageModified(VideoCore::ImageId image_id) noexcept;
 [[nodiscard]] bool IsMirrorSettledOrGpuModified(VAddr va, u64 size, u64 ready_tick) noexcept;
 [[nodiscard]] bool ResolveDccBarrierFixEnabled(const char* dcc_fix_env, bool dcc_rt_on) noexcept;
 [[nodiscard]] bool DccBarrierFixEnabled() noexcept;
+[[nodiscard]] bool ResolveBarrierFixEnabled(const char* barrier_fix_env,
+                                            bool dcc_barrier_fix_on) noexcept;
+[[nodiscard]] bool BarrierFixEnabled() noexcept;
 [[nodiscard]] bool PartialTexFixEnabled() noexcept;
 [[nodiscard]] u64 ImageRebindGeneration() noexcept;
 void BumpImageRebindGeneration() noexcept;

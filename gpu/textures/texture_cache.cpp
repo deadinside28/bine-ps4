@@ -470,12 +470,18 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& bine
     Image& bine_cached = slot_images[bine_cacheId];
     const ImageInfo& bine_old = bine_cached.info;
     const bool bine_stale = CurrentTick() - bine_cached.tick_accessed_last > TicksBeforeRemoval;
+    static const bool evict_recycled_rt = !bb_env_off("BB_RT_OVERLAP_EVICT");
+    const bool bine_canEvictOverlap =
+        bine_stale || (evict_recycled_rt && !bine_cached.BindingState().is_target &&
+                       !bine_cached.BindingState().is_bound &&
+                       (bine_cached.Content().usage.render_target ||
+                        bine_cached.Content().usage.depth_target));
 
     if (bine_info.guest_address == bine_old.guest_address) {
         // Different block layouts at one address: most likely memory reused from a pool.
         if (bine_info.BlockDim() != bine_old.BlockDim() ||
             bine_info.num_bits * bine_info.num_samples != bine_old.num_bits * bine_old.num_samples) {
-            if (bine_stale) {
+            if (bine_canEvictOverlap) {
                 FreeImage(bine_cacheId);
             }
             return {bine_mergedId, -1, -1};
@@ -508,7 +514,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& bine
         }
         // Larger only by its tiling: the address reused for another image.
         if (bine_info.tile_mode != bine_old.tile_mode) {
-            if (bine_stale) {
+            if (bine_canEvictOverlap) {
                 FreeImage(bine_cacheId);
             }
             return {bine_mergedId, -1, -1};
@@ -539,7 +545,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& bine
             }
         }
         // A chance overlap.
-        if (bine_stale) {
+        if (bine_canEvictOverlap) {
             FreeImage(bine_cacheId);
         }
         return {{}, -1, -1};
@@ -764,6 +770,18 @@ ImageView& TextureCache::FindTexture(ImageId bine_imageId, const ImageDesc& bine
     return bine_view;
 }
 
+void TextureCache::RegisterTargetMeta(VAddr address, MetaType type, u64 image_uid, s32 clear_mask) {
+    auto [meta, inserted] = surface_metas.emplace(address, MetaInfo{type, clear_mask, image_uid});
+    if (!inserted) {
+        // Aliases share guest clear state. Only the most recently bound target may remove it.
+        if (meta.value().type != type) {
+            meta.value() = MetaInfo{type, clear_mask, image_uid};
+        } else {
+            meta.value().image_uid = image_uid;
+        }
+    }
+}
+
 ImageView& TextureCache::FindRenderTarget(ImageId bine_imageId, const ImageDesc& bine_desc) {
     // Pass workers (binding_lane != 0) find and create images at once: the whole entry point
     // holds the cache lock (one lock: two locks taken in either order deadlocked).
@@ -793,11 +811,11 @@ ImageView& TextureCache::FindRenderTarget(ImageId bine_imageId, const ImageDesc&
     UpdateImage(bine_imageId);
     // Its metadata surfaces.
     if (const VAddr bine_cmask = bine_desc.info.meta_info.cmask_addr) {
-        surface_metas.emplace(bine_cmask, MetaInfo{.type = MetaType::CMask});
+        RegisterTargetMeta(bine_cmask, MetaType::CMask, bine_image.image_uid);
         bine_image.info.meta_info.cmask_addr = bine_cmask;
     }
     if (const VAddr bine_fmask = bine_desc.info.meta_info.fmask_addr) {
-        surface_metas.emplace(bine_fmask, MetaInfo{.type = MetaType::FMask});
+        RegisterTargetMeta(bine_fmask, MetaType::FMask, bine_image.image_uid);
         bine_image.info.meta_info.fmask_addr = bine_fmask;
     }
     ImageView& bine_view = bine_image.FindView(bine_desc.view_info, false);
@@ -835,8 +853,8 @@ ImageView& TextureCache::FindDepthTarget(ImageId bine_imageId, const ImageDesc& 
     bine_image.Content().usage.depth_target = 1;
     UpdateImage(bine_imageId);
     if (const VAddr bine_htile = bine_desc.info.meta_info.htile_addr) {
-        surface_metas.emplace(bine_htile, MetaInfo{.type = MetaType::HTile,
-                                              .clear_mask = bine_image.info.meta_info.htile_clear_mask});
+        RegisterTargetMeta(bine_htile, MetaType::HTile, bine_image.image_uid,
+                           bine_image.info.meta_info.htile_clear_mask);
         bine_image.info.meta_info.htile_addr = bine_htile;
     }
     // The stencil surface: an image of its own (a placeholder of no format) linked to the depth.

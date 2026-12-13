@@ -897,6 +897,8 @@ if (_bine_ps4_full_engine)
     target_include_directories(task2-compact-regs-hook-direct-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
     target_link_libraries(task2-compact-regs-hook-direct-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME task2-compact-regs-hook-direct-test COMMAND task2-compact-regs-hook-direct-test)
+    set_tests_properties(task2-compact-regs-hook-direct-test PROPERTIES
+        ENVIRONMENT "BB_GAME_VK_DIRECT=1")
 
     add_executable(hook-direct-auto-fallback-test
         tests/test_hook_direct_auto_fallback.cpp
@@ -1212,6 +1214,40 @@ target_include_directories(wave8-narrow-barriers-dcc-store-none-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
 target_link_libraries(wave8-narrow-barriers-dcc-store-none-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
 add_test(NAME wave8-narrow-barriers-dcc-store-none-test COMMAND wave8-narrow-barriers-dcc-store-none-test)
+
+if (TARGET bbgpu)
+    add_executable(fire-fog-flicker-fixes-test
+        tests/test_fire_fog_flicker_fixes.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(fire-fog-flicker-fixes-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter -Wno-narrowing)
+    target_include_directories(fire-fog-flicker-fixes-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(fire-fog-flicker-fixes-test PRIVATE bbgpu Threads::Threads)
+else()
+    add_executable(fire-fog-flicker-fixes-test
+        tests/test_fire_fog_flicker_fixes.cpp
+        gpu/render/worker_command_stream.cpp
+        gpu/render/target_view_directory.cpp
+        gpu/render/worker_inline_ops.cpp
+        gpu/render/compute_dispatch_cache.cpp
+        gpu/gcn/regs.cpp
+        gpu/memory/chunk_epoch.cpp
+        gpu/shim/bine_host_bridge.cpp)
+    target_compile_definitions(fire-fog-flicker-fixes-test PRIVATE
+        BINE_FIRE_FOG_STANDALONE_TEST
+        BINE_COMPUTE_CACHE_STANDALONE_TEST)
+    target_compile_options(fire-fog-flicker-fixes-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(fire-fog-flicker-fixes-test PRIVATE
+        ${BINE_SDK_INCLUDE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platforms/ps4
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/half/include)
+    target_link_libraries(fire-fog-flicker-fixes-test PRIVATE Vulkan::Headers PkgConfig::XXHASH Threads::Threads)
+endif()
+add_test(NAME fire-fog-flicker-fixes-test COMMAND fire-fog-flicker-fixes-test)
 
 add_executable(wave7b-layer-snapshot-raster-flags-test
     tests/test_wave7b_layer_snapshot_raster_flags.cpp

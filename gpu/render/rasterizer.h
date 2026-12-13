@@ -818,6 +818,8 @@ private:
 
     bool FilterDraw();
     bool FilterDrawPasses() const;
+    [[nodiscard]] bool ScenePassUsesProxies(const GraphicsPipeline& pipeline) const noexcept;
+    [[nodiscard]] bool PrepareNativeReadyImages(const GraphicsPipeline& pipeline);
     /// Parts of DrawRecord and DrawIndirectRecord: the upscaler's view of the draw, the push
     /// data scaled to the target drawn into, and the pipeline bind, dynamic state and render
     /// pass (`jitter_eligible`: not a full-screen pass).
@@ -1451,7 +1453,8 @@ private:
     /// BB_V2_READY_TSHARP_INDEX: resolves the draw's T#/S# index in the prepare phase (or takes
     /// the admission worker's block) and returns false when a matched descriptor has no mirror
     /// entry: the caller must draw the non-Ready twin, before anything is bound.
-    [[nodiscard]] bool GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingContext& ctx);
+    [[nodiscard]] bool GateReadyIndex(const GraphicsPipeline& pipeline, DrawBindingContext& ctx,
+                                      bool reject_scene_proxy = false);
     /// BB_V2_GPU_FLAT_PREP: fills a host-visible ReadyGpuDrawRow with the CPU-built flat args,
     /// user data and T#/S# indices; returns the row's arena base and id.
     [[nodiscard]] bool FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingContext& ctx,

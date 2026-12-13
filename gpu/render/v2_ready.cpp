@@ -92,6 +92,7 @@ struct PendingSmpHash {
 
 struct RetiredTable {
     u64 tick = 0;
+    std::shared_ptr<std::atomic<u64>> submit_tick;
     vk::DescriptorPool pool{};
     vk::DescriptorSet set{};
     std::unique_ptr<VideoCore::Buffer> buffer;
@@ -329,7 +330,9 @@ void ReclaimRetiredLocked(State& s) {
     }
     const vk::Device device = s.instance->GetDevice();
     for (auto it = s.retired_tables.begin(); it != s.retired_tables.end();) {
-        if (it->tick == 0 || s.scheduler->IsFree(it->tick)) {
+        const u64 retire_tick =
+            it->submit_tick ? it->submit_tick->load(std::memory_order_acquire) : it->tick;
+        if (retire_tick == 0 || (retire_tick != ~u64{0} && s.scheduler->IsFree(retire_tick))) {
             if (it->set && it->pool) {
                 (void)device.freeDescriptorSets(it->pool, it->set);
             }
@@ -351,6 +354,40 @@ void ReclaimRetiredLocked(State& s) {
 
 constexpr u32 kMaxTrackedImageTags = 1u << 16;
 std::array<std::atomic<u32>, kMaxTrackedImageTags> g_image_last_used_sec{};
+std::array<std::atomic<u64>, kMaxTrackedImageTags / 64u> g_ever_written_target_tags{};
+std::array<std::atomic<u64>, kMaxTrackedImageTags / 64u> g_scene_proxy_tags{};
+
+inline void SetEverWrittenTargetTag(u32 image_tag, bool written) noexcept {
+    if (image_tag == 0 || image_tag >= kMaxTrackedImageTags) {
+        return;
+    }
+    const u32 word = image_tag >> 6;
+    const u64 bit = 1ull << (image_tag & 63u);
+    auto& slot = g_ever_written_target_tags[word];
+    if (written) {
+        if ((slot.load(std::memory_order_relaxed) & bit) == 0ull) {
+            slot.fetch_or(bit, std::memory_order_release);
+        }
+    } else if ((slot.load(std::memory_order_relaxed) & bit) != 0ull) {
+        slot.fetch_and(~bit, std::memory_order_release);
+    }
+}
+
+inline void SetSceneProxyTag(u32 image_tag, bool is_proxy) noexcept {
+    if (image_tag == 0 || image_tag >= kMaxTrackedImageTags) {
+        return;
+    }
+    const u32 word = image_tag >> 6;
+    const u64 bit = 1ull << (image_tag & 63u);
+    auto& slot = g_scene_proxy_tags[word];
+    if (is_proxy) {
+        if ((slot.load(std::memory_order_relaxed) & bit) == 0ull) {
+            slot.fetch_or(bit, std::memory_order_release);
+        }
+    } else if ((slot.load(std::memory_order_relaxed) & bit) != 0ull) {
+        slot.fetch_and(~bit, std::memory_order_release);
+    }
+}
 
 void EnsureEpochLocked(State& s) {
     const u32 bindless_ep = s.scheduler != nullptr ? u32(BindlessEpochForReady()) : 0u;
@@ -590,6 +627,9 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
     if (s.context_unavailable) {
         return false;
     }
+    if (written_target && image_id) {
+        SetEverWrittenTargetTag(image_id.index + 1u, true);
+    }
     const u32 new_flags = ReadyEntryValid | (written_target ? ReadyEntryWrittenTarget : 0u);
     const u32 cur_epoch = s.current_epoch.load(std::memory_order_relaxed);
     for (;;) {
@@ -621,13 +661,14 @@ bool InsertImageLocked(State& s, const std::array<u32, 8>& tsharp, u32 spec_key,
                 s.image_views[base + w] = view_handle;
                 TagImageLocked(s, base + w, image_id, image_uid);
                 NoteBucketDirty(s.dirty_image_buckets, bucket);
-                if (slot_changed && (PartialTexFixEnabled() || DccBarrierFixEnabled() ||
+                if (slot_changed && (PartialTexFixEnabled() || BarrierFixEnabled() ||
                                      GameVkDirect::ReadyStableSampledLayoutEnabled())) {
                     static const bool no_layout_rebind_bump =
                         !bb_env_off("BB_V2_READY_NO_LAYOUT_REBIND_BUMP");
                     // A host-prepared D1 row embeds the slot, so a change must invalidate it
                     // even if both descriptors name the same VkImageView.
                     const bool suppress_legacy_relayout =
+                        !GameVkDirect::HostPrepEnabled() &&
                         !GameVkDirect::ReadyStableSampledLayoutEnabled() &&
                         no_layout_rebind_bump && old_bindless != 0u && bindless_index != 0u &&
                         view_handle != 0ull && old_view == view_handle &&
@@ -695,6 +736,8 @@ bool InsertSamplerLocked(State& s, const std::array<u32, 4>& ssharp, u32 spec_ke
                 }
                 e.bindless_index = bindless_index;
                 NoteBucketDirty(s.dirty_sampler_buckets, bucket);
+                BbResources::ReadyValues::NoteMemoEpoch();
+                s.image_rebind_gen.fetch_add(1u, std::memory_order_release);
                 s.dirty_any = true;
                 UpdatePendingFlushFlagLocked(s);
                 return true;
@@ -1511,6 +1554,22 @@ bool DccBarrierFixEnabled() noexcept {
     return on;
 }
 
+bool ResolveBarrierFixEnabled(const char* barrier_fix_env, bool dcc_barrier_fix_on) noexcept {
+    if (barrier_fix_env != nullptr && barrier_fix_env[0] != '\0') {
+        if (barrier_fix_env[0] == '0' && barrier_fix_env[1] == '\0') {
+            return dcc_barrier_fix_on;
+        }
+        return barrier_fix_env[0] != '0';
+    }
+    return true;
+}
+
+bool BarrierFixEnabled() noexcept {
+    static const bool on =
+        ResolveBarrierFixEnabled(bb_env("BB_V2_READY_BARRIER_FIX"), DccBarrierFixEnabled());
+    return on;
+}
+
 bool PartialTexFixEnabled() noexcept {
     static const bool on = !bb_env_off("BB_V2_READY_PARTIAL_TEX_FIX");
     return on;
@@ -1533,8 +1592,8 @@ bool HasPendingWork() noexcept {
     const State& s = *state;
     const bool pending_rt =
         s.runtime != nullptr &&
-        (DccBarrierFixEnabled() ? s.runtime->HasPendingWriteBarriers()
-                                : s.runtime->HasPendingWrites());
+        (BarrierFixEnabled() ? s.runtime->HasPendingWriteBarriers()
+                             : s.runtime->HasPendingWrites());
     if (s.dirty_or_pending_flush.load(std::memory_order_acquire) ||
         s.has_pending_admissions.load(std::memory_order_acquire) ||
         s.modified_images_pending.load(std::memory_order_acquire) || pending_rt) {
@@ -1562,8 +1621,8 @@ u32 PendingWorkMask() noexcept {
         mask |= PendingWrittenTargets;
     }
     if (s.runtime != nullptr &&
-        (DccBarrierFixEnabled() ? s.runtime->HasPendingWriteBarriers()
-                                : s.runtime->HasPendingWrites())) {
+        (BarrierFixEnabled() ? s.runtime->HasPendingWriteBarriers()
+                             : s.runtime->HasPendingWrites())) {
         mask |= PendingRuntimeWrites;
     }
     if (s.buffer_cache != nullptr && s.buffer_cache->LayerHasReadyPageTablePending()) {
@@ -1959,20 +2018,28 @@ bool FlushDirtyTables(bool inside_pass) {
         const vk::DescriptorSet new_set = AllocateReadySetLocked(s, device, new_pool);
         const vk::DescriptorPool old_pool = std::exchange(s.set_pool, new_pool);
         const vk::DescriptorSet old_set = std::exchange(s.set, new_set);
+        const auto pending_submit_tick =
+            s.scheduler != nullptr ? std::make_shared<std::atomic<u64>>(~u64{0}) : nullptr;
         bool wrote_table_transfer = false;
         if (new_img) {
             auto old_buf = std::exchange(s.image_table_buffer, std::move(new_img));
-            s.retired_tables.push_back({tick, old_pool, old_set, std::move(old_buf)});
+            s.retired_tables.push_back(
+                {tick, pending_submit_tick, old_pool, old_set, std::move(old_buf)});
             s.runtime->FillBuffer(s.image_table_buffer.get(), 0, image_bytes, 0u);
             wrote_table_transfer = true;
         } else if (old_set) {
-            s.retired_tables.push_back({tick, old_pool, old_set, nullptr});
+            s.retired_tables.push_back({tick, pending_submit_tick, old_pool, old_set, nullptr});
         }
         if (new_smp) {
             auto old_buf = std::exchange(s.sampler_table_buffer, std::move(new_smp));
-            s.retired_tables.push_back({tick, {}, {}, std::move(old_buf)});
+            s.retired_tables.push_back({tick, pending_submit_tick, {}, {}, std::move(old_buf)});
             s.runtime->FillBuffer(s.sampler_table_buffer.get(), 0, sampler_bytes, 0u);
             wrote_table_transfer = true;
+        }
+        if (pending_submit_tick && s.scheduler != nullptr) {
+            s.scheduler->DeferToSubmission([pending_submit_tick](u64 submit_tick) {
+                pending_submit_tick->store(submit_tick, std::memory_order_release);
+            });
         }
         if (wrote_table_transfer) {
             GameVkDirect::NotePrepTransferDirty();
@@ -2359,6 +2426,8 @@ void NoteImageDeleted(VideoCore::ImageId image_id, bool idle_gc) {
         const u32 tag = image_id.index + 1u;
         if (tag < kMaxTrackedImageTags) {
             g_image_last_used_sec[tag].store(0, std::memory_order_relaxed);
+            SetEverWrittenTargetTag(tag, false);
+            SetSceneProxyTag(tag, false);
         }
     }
     if (!Available() || !image_id) {
@@ -2411,6 +2480,8 @@ void NoteImageDeleted(VideoCore::ImageId image_id, bool idle_gc) {
     if (!(idle_gc && SurgicalReleaseEnabled())) {
         s.warmup_epoch.fetch_add(1, std::memory_order_release);
         NoteTableInvalidated(s);
+    } else {
+        s.image_rebind_gen.fetch_add(1u, std::memory_order_release);
     }
     UpdatePendingFlushFlagLocked(s);
 }
@@ -2437,7 +2508,30 @@ bool IsProgramUnready(u64 program_hash) {
     return state->unready_programs.contains(program_hash);
 }
 
+bool IsImageTagEverWrittenTarget(u32 image_tag) noexcept {
+    if (image_tag == 0 || image_tag >= kMaxTrackedImageTags) {
+        return false;
+    }
+    const u64 word = g_ever_written_target_tags[image_tag >> 6].load(std::memory_order_acquire);
+    return (word & (1ull << (image_tag & 63u))) != 0ull;
+}
+
+void NoteImageTagSceneProxy(u32 image_tag) noexcept {
+    SetSceneProxyTag(image_tag, true);
+}
+
+bool IsImageTagSceneProxy(u32 image_tag) noexcept {
+    if (image_tag == 0 || image_tag >= kMaxTrackedImageTags) {
+        return false;
+    }
+    const u64 word = g_scene_proxy_tags[image_tag >> 6].load(std::memory_order_acquire);
+    return (word & (1ull << (image_tag & 63u))) != 0ull;
+}
+
 void NoteWrittenTarget(VideoCore::ImageId image_id, u64 image_uid) noexcept {
+    if (image_id) {
+        SetEverWrittenTargetTag(image_id.index + 1u, true);
+    }
     if (!Available() || !image_id) {
         return;
     }
@@ -2488,7 +2582,7 @@ void NoteImageModified(VideoCore::ImageId image_id) noexcept {
     if (!image_id) {
         return;
     }
-    if (PartialTexFixEnabled() || DccBarrierFixEnabled()) {
+    if (PartialTexFixEnabled() || BarrierFixEnabled()) {
         BbResources::ReadyValues::NoteImageWritten(image_id.index);
     }
     if (!Available()) {
@@ -2643,8 +2737,8 @@ bool PreparePass(Rasterizer& rasterizer, bool republish_active_targets) {
     // The barrier is the coarse-coherence contract of Ready writes: a page-table upload or a
     // shader write through the table must be visible before the next draw reads it.
     const bool barrier =
-        updated || (DccBarrierFixEnabled() ? state->runtime->HasPendingWriteBarriers()
-                                           : state->runtime->HasPendingWrites());
+        updated || (BarrierFixEnabled() ? state->runtime->HasPendingWriteBarriers()
+                                        : state->runtime->HasPendingWrites());
     if (barrier) {
         state->runtime->FlushBarriers();
     }
@@ -3239,6 +3333,12 @@ void PrintSummary(bool final) {
 
 void InitializeForUnitTest() noexcept {
     Shutdown();
+    for (auto& w : g_ever_written_target_tags) {
+        w.store(0, std::memory_order_relaxed);
+    }
+    for (auto& w : g_scene_proxy_tags) {
+        w.store(0, std::memory_order_relaxed);
+    }
     auto created = std::make_unique<State>();
     created->current_epoch.store(1, std::memory_order_relaxed);
     created->published_epoch.store(1, std::memory_order_relaxed);

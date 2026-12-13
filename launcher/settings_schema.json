@@ -1559,6 +1559,37 @@
           }
         },
         {
+          "key": "game_vk_direct",
+          "type": "bool",
+          "store": "settings",
+          "default": true,
+          "platforms": [
+            "linux",
+            "windows"
+          ],
+          "title": {
+            "ru": "Прямая запись команд Vulkan потоками игры (BB_GAME_VK_DIRECT)",
+            "en": "Direct Vulkan recording on game threads (BB_GAME_VK_DIRECT)",
+            "pt_BR": "Gravação direta de Vulkan nas threads do jogo (BB_GAME_VK_DIRECT)",
+            "zh_CN": "游戏线程直接录制 Vulkan 命令 (BB_GAME_VK_DIRECT)",
+            "fr_FR": "Enregistrement Vulkan direct par les threads du jeu (BB_GAME_VK_DIRECT)"
+          },
+          "description": {
+            "ru": "Быстрее и стабильнее старого конвейера команд (BB_DRAW_PIPE). Выключите или передайте BB_GAME_VK_DIRECT=0 для отката.",
+            "en": "Faster and steadier than the legacy draw pipeline (BB_DRAW_PIPE). Disable or pass BB_GAME_VK_DIRECT=0 to roll back.",
+            "pt_BR": "Mais rápido e estável que o pipeline antigo (BB_DRAW_PIPE). Desative ou passe BB_GAME_VK_DIRECT=0 para reverter.",
+            "zh_CN": "比旧版绘制管线 (BB_DRAW_PIPE) 更快更稳定。关闭或传入 BB_GAME_VK_DIRECT=0 可回退。",
+            "fr_FR": "Plus rapide et plus stable que l'ancien pipeline (BB_DRAW_PIPE). Désactivez ou passez BB_GAME_VK_DIRECT=0 pour revenir en arrière."
+          },
+          "group": {
+            "ru": "Шейдеры",
+            "en": "Shaders",
+            "pt_BR": "Shaders",
+            "zh_CN": "着色器",
+            "fr_FR": "Shaders"
+          }
+        },
+        {
           "key": "shader_precompile_gpl",
           "type": "choice",
           "store": "settings",

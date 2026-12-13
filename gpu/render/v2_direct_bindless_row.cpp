@@ -952,7 +952,7 @@ void ResetArenaSlotTrackingForTest() noexcept {
 void FilterAndCoalesceComputeChunks(
     std::span<const GameVkDirect::SlotChunk> input_chunks,
     std::vector<GameVkDirect::SlotChunk>& out_compute_chunks,
-    std::vector<GameVkDirect::SlotChunk>* out_retire_chunks) noexcept {
+    std::vector<GameVkDirect::SlotChunk>* out_retire_chunks, bool coalesce) noexcept {
     out_compute_chunks.clear();
     if (out_retire_chunks != nullptr) {
         out_retire_chunks->clear();
@@ -963,7 +963,8 @@ void FilterAndCoalesceComputeChunks(
     }
 
     const bool fast_on = FastEnabled();
-    std::vector<GameVkDirect::SlotChunk> remaining;
+    std::vector<GameVkDirect::SlotChunk> coalesce_input;
+    auto& remaining = coalesce ? coalesce_input : out_compute_chunks;
     remaining.reserve(input_chunks.size());
     u64 elided_chunks = 0;
 
@@ -1009,7 +1010,9 @@ void FilterAndCoalesceComputeChunks(
     if (elided_chunks != 0u) {
         g_stats.compute_chunks_elided.fetch_add(elided_chunks, std::memory_order_relaxed);
     }
-    GameVkDirect::CoalesceSlotChunks(remaining, out_compute_chunks);
+    if (coalesce) {
+        GameVkDirect::CoalesceSlotChunks(remaining, out_compute_chunks);
+    }
 }
 
 vk::MemoryBarrier2 BuildHostToGraphicsBarrier(bool include_transfer) noexcept {

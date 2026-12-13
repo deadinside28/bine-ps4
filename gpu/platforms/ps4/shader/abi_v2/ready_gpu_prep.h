@@ -415,7 +415,7 @@ static_assert(sizeof(ReadyGpuPrepDispatchPush) == 40);
 
 /// The verify control buffer (host-cached): the compute shader counts rows that disagree with
 /// the CPU reference row, and the last mismatch's draw id.
-inline constexpr u32 ReadyGpuPrepControlDwords = 8;
+inline constexpr u32 ReadyGpuPrepControlDwords = 12;
 struct ReadyGpuPrepControl {
     u32 mismatch_count = 0; ///< word 0: atomicAdd on a word/value disagreement
     u32 checked_count = 0;  ///< word 1: rows compared
@@ -424,6 +424,10 @@ struct ReadyGpuPrepControl {
     u32 expected = 0;       ///< word 4
     u32 actual = 0;         ///< word 5
     u32 reserved[2]{}; ///< word 6: verify-flagged invocations, word 7: those with a reference
+    u32 first_stage_mask = 0;
+    u32 first_row_stride = 0;
+    u32 first_input_ps2 = 0;
+    u32 ps2_only_count = 0; ///< rows differing only at PS user data[2]
 };
 static_assert(sizeof(ReadyGpuPrepControl) == ReadyGpuPrepControlDwords * sizeof(u32));
 

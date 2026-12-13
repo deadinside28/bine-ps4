@@ -282,6 +282,10 @@ std::atomic<u64> PipelineCache::fetch_shader_skips{0};
 
 PipelineCache::~PipelineCache() {
     StopGplBackgroundTasks();
+    if (deferred_compiler) {
+        deferred_compiler->Discard();
+        deferred_compiler.reset();
+    }
     if (gpl_manager) {
         gpl_manager->Shutdown();
     }

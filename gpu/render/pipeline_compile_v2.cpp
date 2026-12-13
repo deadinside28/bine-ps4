@@ -263,7 +263,15 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
     }
     const u32 sw_stage = u32(info.sw_stage);
     const bool save_ready = ready && ShaderV2::ReadyModuleCacheWanted();
-    if (ready && GplManager::IsEnabledByEnv() &&
+    // Never persist SPIR-V containing session-specific BDA addresses (object motion buffers or
+    // non-dynamic scene jitter) into gpl_spirv_runtime.bin: on the next launch those addresses
+    // are unmapped and cause an immediate GPUVM fault.
+    const bool has_session_bda =
+        (vertex != nullptr &&
+         (vertex->motion_vectors ||
+          (vertex->scene_jitter && !V2JitterShader::DynamicBinding()))) ||
+        (fragment != nullptr && fragment->motion_vectors);
+    if (ready && !has_session_bda && GplManager::IsEnabledByEnv() &&
         (info.sw_stage == Shader::SwStage::Vertex ||
          info.sw_stage == Shader::SwStage::Fragment)) {
         ShaderV2::GplSpirvCacheEntry rec{};
@@ -273,7 +281,7 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
         rec.pgm_hash = info.pgm_hash;
         rec.stage_state_hash = stage_state;
         rec.subgroup_size = subgroup_size;
-        rec.spirv = save_ready ? generated.spirv : std::move(generated.spirv);
+        rec.spirv = generated.spirv;
         ShaderV2::GplSpirvCache::RecordRuntimeEntry(std::move(rec));
     }
     const bool auto_wave32 = ShaderV2::AutoWave32Enabled() &&

@@ -265,6 +265,9 @@ public:
     [[nodiscard]] bool UsesReadyImages() const noexcept {
         return uses_ready_images;
     }
+    [[nodiscard]] bool UsesNativeImageOps() const noexcept {
+        return uses_native_image_ops;
+    }
     [[nodiscard]] bool UsesReadySceneMipBias() const noexcept {
         return uses_ready_scene_mip_bias;
     }
@@ -445,6 +448,7 @@ protected:
     bool uses_table = false;   ///< the v2 stages read the set-2 per-draw row (BB_V2_TABLE)
     vk::PipelineLayout ready_layout{}; ///< owned by V2Ready for the whole session
     bool uses_ready_images = false;
+    bool uses_native_image_ops = false;
     bool uses_ready_scene_mip_bias = false;
     std::array<u64, Shader::MaxStageTypes> v2_ready_stage_states{};
     std::array<bool, Shader::MaxStageTypes> v2_ready_stage_has_resources{};
@@ -662,7 +666,8 @@ private:
     bool BuildWithGpl(GplManager& gpl_manager,
                       std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
                       const std::array<vk::ShaderModule, MaxShaderStages>& modules,
-                      SerializationSupport& serialization, vk::PipelineCache cache);
+                      SerializationSupport& serialization, vk::PipelineCache cache,
+                      bool defer_on_stage_miss = false, bool* out_would_miss = nullptr);
 
     struct GplLtoState {
         std::atomic<bool> alive{true};

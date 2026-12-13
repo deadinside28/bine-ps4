@@ -35,6 +35,7 @@ struct ImageEntry {
     ImageKey key{};
     u32 spec_key = 0;
     u32 index = 0;
+    u32 image_id = ~0u;
     u32 epoch = 0;
     u64 generation = 0;
     u8 matched = 0;
@@ -85,6 +86,7 @@ template <typename Entry>
 [[nodiscard]] IndexMemoResult Recall(const Entry& entry, u32 epoch, IndexAnswer& out) noexcept {
     out.matched = entry.matched != 0;
     out.spec_key = entry.spec_key;
+    out.image_id = ~0u;
     if (entry.matched == 0) {
         out.index = Shader::AbiV2::ReadyNoIndex;
         return IndexMemoResult::Hit; // the derivation is pure: the mirror never had an entry
@@ -93,6 +95,9 @@ template <typename Entry>
         return IndexMemoResult::IndexStale;
     }
     out.index = entry.index;
+    if constexpr (requires { entry.image_id; }) {
+        out.image_id = entry.image_id;
+    }
     return IndexMemoResult::Hit;
 }
 
@@ -129,6 +134,7 @@ void RememberImageIndex(const std::array<u32, 8>& tsharp, u32 usage, bool force_
     entry.key = key;
     entry.spec_key = answer.spec_key;
     entry.index = answer.index;
+    entry.image_id = answer.image_id;
     entry.epoch = epoch;
     entry.generation = generation;
     entry.matched = answer.matched ? 1u : 0u;

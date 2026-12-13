@@ -177,7 +177,11 @@ void Rasterizer::ResolveTargetsFull(const GraphicsPipeline* bine_pipeline, DrawB
         bine_regs.color_control.mode == Gcn::ColorControl::OperationMode::Disable;
     const bool bine_keepTmaskZero =
         GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported();
-    for (s32 bine_cb = 0; bine_cb < std::bit_width(bine_key.mrt_mask); ++bine_cb) {
+    const s32 bine_numMrt = std::bit_width(bine_key.mrt_mask);
+    for (s32 bine_cb = bine_numMrt; bine_cb < s32(Gcn::NUM_COLOR_BUFFERS); ++bine_cb) {
+        bine_cbDescs[bine_cb].first = {};
+    }
+    for (s32 bine_cb = 0; bine_cb < bine_numMrt; ++bine_cb) {
         auto& [image_id, desc] = bine_cbDescs[bine_cb];
         const auto& bine_colBuf = bine_regs.color_buffers[bine_cb];
         const u32 bine_targetMask = bine_regs.color_target_mask.GetMask(bine_cb);
@@ -389,6 +393,9 @@ bool Rasterizer::TryFastPassTargets(const GraphicsPipeline* bine_pipeline,
             return false;
         }
     }
+    for (u32 bine_cb = bine_numColor; bine_cb < Gcn::NUM_COLOR_BUFFERS; ++bine_cb) {
+        bine_cbDescs[bine_cb].first = {};
+    }
     for (u32 bine_cb = 0; bine_cb < bine_numColor; ++bine_cb) {
         auto& bine_imageId = bine_cbDescs[bine_cb].first;
         const auto& bine_colBuf = bine_regs.color_buffers[bine_cb];
@@ -423,7 +430,8 @@ bool Rasterizer::TryFastPassTargets(const GraphicsPipeline* bine_pipeline,
             auto& db_img = texture_cache.GetImage(bine_dbDesc.first);
             db_img.BindingState().is_target = 1u;
             if (bine_regs.depth_control.depth_write_enable ||
-                (db_img.info.props.has_stencil && bine_regs.depth_control.stencil_enable)) {
+                (db_img.info.props.has_stencil &&
+                 GameVkDirect::EffectiveStencilWrites(bine_regs))) {
                 V2Ready::NoteWrittenTarget(bine_dbDesc.first, db_img.image_uid);
             }
         }
@@ -500,7 +508,7 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
         GameVkDirect::TmaskInPassEnabled() && instance.IsDynamicColorWriteMaskSupported();
     const u64 reg_gen = texture_cache.RegistryGeneration();
     const bool upscaler_on = FastUpscalerEnabled();
-    const bool raster_scale = FastUpscalerRasterScaling();
+    const bool raster_scale = upscaler != nullptr && upscaler->RasterScaling();
     const u64 up_state = upscaler->RedirectState();
     const u64 taa_state = inf_taa_fsr->RedirectState();
     const u8 cam_mode = static_cast<u8>(V2Camera::GetMode());
@@ -576,7 +584,7 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
             continue;
         }
         const VideoCore::Image* img = texture_cache.TryGetImage(id, match->cb_uids[bine_cb]);
-        if (img == nullptr || img->backing != match->cb_backings[bine_cb] ||
+        if (img == nullptr || img->backing != match->cb_backings[bine_cb] || img->scene_proxy ||
             img->HasReplacement() || img->BindingState().is_bound ||
             img->BindingState().needs_rebind ||
             (u32(img->Content().flags) & u32(VideoCore::ImageFlagBits::Dirty)) != 0) {
@@ -599,7 +607,7 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
     if (match->db_id) {
         const VideoCore::Image* db_img =
             texture_cache.TryGetImage(match->db_id, match->db_uid);
-        if (db_img == nullptr || db_img->backing != match->db_backing ||
+        if (db_img == nullptr || db_img->backing != match->db_backing || db_img->scene_proxy ||
             db_img->HasReplacement() || db_img->BindingState().is_bound ||
             db_img->BindingState().needs_rebind ||
             (u32(db_img->Content().flags) & u32(VideoCore::ImageFlagBits::Dirty)) != 0) {
@@ -618,6 +626,9 @@ bool Rasterizer::TryClosedPassTargets(const GraphicsPipeline* bine_pipeline,
     auto& bine_cbDescs = bine_ctx.cb_descs;
     auto& bine_dbDesc = bine_ctx.db_desc;
     auto& bine_boundImages = bine_ctx.bound_images;
+    for (u32 bine_cb = bine_numColor; bine_cb < Gcn::NUM_COLOR_BUFFERS; ++bine_cb) {
+        bine_cbDescs[bine_cb].first = {};
+    }
     for (u32 bine_cb = 0; bine_cb < bine_numColor; ++bine_cb) {
         const VideoCore::ImageId id = match->cb_ids[bine_cb];
         bine_cbDescs[bine_cb].first = id;
@@ -993,6 +1004,7 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* bine_pipel
             }
             VideoCore::Image* img = texture_cache.TryGetImage(id, hit->cb_uids[cb]);
             hit_usable = img != nullptr && img->backing == hit->cb_backings[cb] &&
+                         !img->scene_proxy &&
                          !img->HasReplacement() && !img->BindingState().is_bound &&
                          !img->BindingState().needs_rebind &&
                          (u32(img->Content().flags) & u32(VideoCore::ImageFlagBits::Dirty)) == 0 &&
@@ -1002,6 +1014,7 @@ const RenderState& Rasterizer::BeginRendering(const GraphicsPipeline* bine_pipel
         if (hit_usable && hit->db_id) {
             VideoCore::Image* db_img = texture_cache.TryGetImage(hit->db_id, hit->db_uid);
             hit_usable = db_img != nullptr && db_img->backing == hit->db_backing &&
+                         !db_img->scene_proxy &&
                          !db_img->HasReplacement() && !db_img->BindingState().is_bound &&
                          !db_img->BindingState().needs_rebind &&
                          (u32(db_img->Content().flags) & u32(VideoCore::ImageFlagBits::Dirty)) == 0 &&
@@ -1292,7 +1305,7 @@ void Rasterizer::BindColorAttachments(RenderState& bine_state, const GraphicsPip
             ASSERT_MSG(!bine_image->BindingState().force_general,
                        "Having image both as storage and render target is unsupported");
             runtime.FlushBarriers();
-            if (V2Ready::DccBarrierFixEnabled() &&
+            if (V2Ready::BarrierFixEnabled() &&
                 instance.IsAttachmentFeedbackLoopLayoutSupported() &&
                 !(bine_image->usage_flags & vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT)) {
                 runtime.EnsureBackingUsage(bine_image,
