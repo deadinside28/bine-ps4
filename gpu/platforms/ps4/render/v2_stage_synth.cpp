@@ -1452,12 +1452,12 @@ bool CanSynthesizeMotionVariant(const GcnV2::FrontEnd& front, GcnV2::Spirv::Stag
     const bool explicit_on = bb_env_on("BB_PRECOMPILE_MOTION_VARIANTS") != 0;
     const bool explicit_off = mv_env != nullptr && !explicit_on;
     const bool targeted_auto =
-        mv_env == nullptr && UnifySynthEnabled() && bb_env_on("BB_V2_READY_MOTION") != 0;
+        mv_env == nullptr && UnifySynthEnabled() && !bb_env_off("BB_V2_READY_MOTION");
     if (explicit_off || (!explicit_on && !targeted_auto) || !front.ok) {
         return false;
     }
     if (stage == GcnV2::Spirv::Stage::Vertex) {
-        if (!explicit_on || canonical_vs == nullptr || canonical_vs->clip_disabled ||
+        if (canonical_vs == nullptr || canonical_vs->clip_disabled ||
             Shader::MotionVectors::params_address == 0 ||
             Shader::MotionVectors::positions_address == 0) {
             return false;

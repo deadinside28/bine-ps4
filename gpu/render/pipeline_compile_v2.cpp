@@ -491,6 +491,71 @@ int PipelineCache::StorePrecompiledReadyV2Module(
     compiled.elided_tcs_factors = generated.elided_tcs_factors;
     compiled.subgroup_size = subgroup_size;
     compiled.auto_wave32 = auto_wave32;
+    if (!bb_env_off("BB_GPL_PREPUBLISH_READY") && !compiled.ready_resources.empty()) {
+        std::vector<BineReadyResourceSlot> abi_resources;
+        abi_resources.reserve(compiled.ready_resources.size());
+        for (const auto& r : compiled.ready_resources) {
+            BineReadyResourceSlot slot{};
+            slot.binding.kind = static_cast<uint8_t>(r.binding.kind);
+            slot.binding.dwords = r.binding.dwords;
+            slot.binding.usage = r.binding.usage;
+            slot.binding.slot = 0;
+            slot.binding.binding = r.binding.binding;
+            slot.binding.table_mask = r.binding.table_mask;
+            slot.binding.nested_mask = r.binding.nested_mask;
+            slot.binding.sampler_edits = r.binding.sampler_edits;
+            for (size_t i = 0; i < 8; ++i) {
+                slot.binding.source[i] = r.binding.source[i];
+                slot.binding.table_offset[i] = r.binding.table_offset[i];
+                slot.binding.ptr_offset[i] = r.binding.ptr_offset[i];
+                slot.binding.immediate[i] = r.binding.immediate[i];
+            }
+            slot.binding.apply_scene_mip_bias = r.binding.apply_scene_mip_bias ? 1u : 0u;
+            slot.plan_slot = r.plan_slot;
+            slot.ordinal = r.ordinal;
+            slot.expected_spec_key = r.expected_spec_key;
+            slot.bindless_kind = r.bindless_kind;
+            slot.is_depth = r.is_depth ? 1u : 0u;
+            abi_resources.push_back(slot);
+        }
+        u32 eff_mrt = 0;
+        if (sw_stage == u32(Shader::SwStage::Fragment)) {
+            for (u32 mid = 0; mid < translation.ir.MemCount(); ++mid) {
+                const auto mem = translation.ir.Mem(mid);
+                if (mem.kind == GcnV2::Ps4Abi::MemKind::Export && mem.exp_target < 8u &&
+                    mem.exp_en != 0u) {
+                    eff_mrt |= (1u << mem.exp_target);
+                }
+            }
+            if (fragment != nullptr && fragment->motion_vectors) {
+                eff_mrt |= (1u << Shader::MotionVectors::Output);
+            }
+        }
+        const bool pulled = vertex != nullptr && !vertex->pulled.empty();
+        const bool motion = (vertex != nullptr && vertex->motion_vectors) ||
+                            (fragment != nullptr && fragment->motion_vectors);
+        BbGnmReady::PublishPrecompiledReadyStage({
+            .pgm_addr = 0,
+            .pgm_hash = pgm_hash,
+            .sw_stage = sw_stage,
+            .stage_state = stage_state_hash,
+            .root_ptr_mask = compiled.ready_root_mask,
+            .cpu_root_ptr_mask = compiled.ready_cpu_root_mask,
+            .root_read_bytes = compiled.ready_root_bytes,
+            .sharp_ud_mask = compiled.ready_sharp_ud_mask,
+            .force_degamma = compiled.ready_force_degamma,
+            .uses_scene_mip_bias = compiled.ready_scene_mip_bias,
+            .has_images = true,
+            .ready = true,
+            .flags = BbGnmReady::kStageReady |
+                     (compiled.uses_flat_ud ? BbGnmReady::kStageFlatUd : 0u) |
+                     (compiled.table ? BbGnmReady::kStageTable : 0u) |
+                     (pulled ? BbGnmReady::kStageVertexPulled : 0u) |
+                     (motion ? BbGnmReady::kStageMotion : 0u),
+            .mrt_mask = eff_mrt,
+            .resources = abi_resources,
+        });
+    }
     if (BbToggle::GplMissDiagEnabled()) {
         GplRuntimeStageDiag diag{};
         diag.valid = true;

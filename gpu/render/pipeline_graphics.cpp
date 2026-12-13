@@ -936,9 +936,10 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     pipeline = gpl_manager.LinkFast(vi_lib, pr_lib, fs_lib, fo_lib, layout, cache);
     // A real vkCreateGraphicsPipelines link (the optimized-cache hit above returned early).
     // The background LTO link (LinkOptimized) is cache preparation, not this count.
-    // Only increment g_bb_compiles / g_bb_compiles_total on an actual stage library miss so
-    // ~2.8 us LinkFast hits do not spam the HUD shader-compile counter.
-    if (vi_miss || pr_miss || fs_miss || fo_miss) {
+    // Only increment g_bb_compiles / g_bb_compiles_total on an actual shader stage library miss
+    // (PreRaster / FragmentShader) so ~2.8 us LinkFast hits and shaderless vi/fo state-lib misses
+    // do not spam the HUD shader-compile counter.
+    if (pr_miss || fs_miss) {
         ++g_bb_compiles;
         g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
     }
