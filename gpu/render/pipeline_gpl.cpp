@@ -1108,7 +1108,7 @@ std::string FormatGplFragmentMissDiag(
                    fmt::format("sample_shading_enable({}->{})", int(best->sample_shading_enable),
                                int(fs_key.sample_shading_enable)));
     }
-    if (!fs_key.has_spec_constants) {
+    if (!BbToggle::GplFsDynamicSpec() && !fs_key.has_spec_constants) {
         AppendPart(key_diffs, "has_spec_constants(1->0)");
     }
     if (fs_desc.fs_subgroup_size.has_value() &&
