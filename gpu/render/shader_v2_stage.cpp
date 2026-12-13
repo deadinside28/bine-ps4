@@ -600,6 +600,7 @@ struct PlanImageSlot {
 struct PlanImageSet {
     bool built = false;
     bool requires_wave64 = true;
+    bool has_bary_interp = false;
     std::array<u64, 4> live_entry_vgpr_words{};
     u32 interp_attr_mask = 0;
     std::array<u8, 3> pos_export_comp_mask{};
@@ -639,23 +640,55 @@ std::shared_ptr<const PlanImageSet> DecodePlanImages(const Shader::Info& info,
             const u32 val_count = ir.ValueCount();
             std::vector<u8> live_val(val_count, 0u);
             const u32 bcount = ir.BlockCount();
+            const bool unify = !bb_env_off("BB_GPL_UNIFY_SYNTH");
+            const auto is_side_effecting = [](GcnV2::Ps4Abi::Op op) noexcept {
+                using Op = GcnV2::Ps4Abi::Op;
+                switch (op) {
+                case Op::BufferStore:
+                case Op::BufferAtomic:
+                case Op::ImageStore:
+                case Op::ImageAtomic:
+                case Op::SharedStore:
+                case Op::SharedAtomic:
+                case Op::DataAppend:
+                case Op::DataConsume:
+                case Op::Export:
+                case Op::CacheOp:
+                case Op::Barrier:
+                case Op::EmitVertex:
+                case Op::EndPrimitive:
+                case Op::Demote:
+                case Op::Opaque:
+                case Op::LaneRegionBegin:
+                case Op::LaneRegionEnd:
+                    return true;
+                default:
+                    return false;
+                }
+            };
             for (u32 bi = 0; bi < bcount; ++bi) {
                 const auto blk = ir.Block(bi);
                 if (blk.branch_cond != GcnV2::Ps4Abi::NoValue && blk.branch_cond < val_count) {
                     live_val[blk.branch_cond] = 1u;
                 }
-                for (u32 pi = 0; pi < blk.phi_count; ++pi) {
-                    const auto phi = ir.Phi(bi, pi);
-                    for (const u32 inc : ir.Incoming(phi)) {
-                        if (inc != GcnV2::Ps4Abi::NoValue && inc < val_count) {
-                            live_val[inc] = 1u;
+                if (!unify) {
+                    for (u32 pi = 0; pi < blk.phi_count; ++pi) {
+                        const auto phi = ir.Phi(bi, pi);
+                        for (const u32 inc : ir.Incoming(phi)) {
+                            if (inc != GcnV2::Ps4Abi::NoValue && inc < val_count) {
+                                live_val[inc] = 1u;
+                            }
                         }
                     }
                 }
                 for (u32 ii = 0; ii < blk.inst_count; ++ii) {
                     const auto inst = ir.Inst(bi, ii);
-                    if (inst.op == GcnV2::Ps4Abi::Op::Copy ||
-                        inst.op == GcnV2::Ps4Abi::Op::Bitcast) {
+                    if (unify) {
+                        if (!is_side_effecting(inst.op)) {
+                            continue;
+                        }
+                    } else if (inst.op == GcnV2::Ps4Abi::Op::Copy ||
+                               inst.op == GcnV2::Ps4Abi::Op::Bitcast) {
                         continue;
                     }
                     const auto inst_args = ir.Args(inst);
@@ -674,17 +707,44 @@ std::shared_ptr<const PlanImageSet> DecodePlanImages(const Shader::Info& info,
             bool changed = true;
             while (changed) {
                 changed = false;
+                if (unify) {
+                    for (u32 vid = 0; vid < val_count; ++vid) {
+                        if (live_val[vid] == 0u) {
+                            continue;
+                        }
+                        const auto val = ir.Value(vid);
+                        if (val.kind == GcnV2::Ps4Abi::ValueKind::Phi &&
+                            val.block != GcnV2::Ps4Abi::NoBlock) {
+                            const auto phi = ir.Phi(val.block, val.index);
+                            for (const u32 inc : ir.Incoming(phi)) {
+                                if (inc != GcnV2::Ps4Abi::NoValue && inc < val_count &&
+                                    live_val[inc] == 0u) {
+                                    live_val[inc] = 1u;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 for (u32 bi = 0; bi < bcount; ++bi) {
                     const u32 icount = ir.Block(bi).inst_count;
                     for (u32 ii = 0; ii < icount; ++ii) {
                         const auto inst = ir.Inst(bi, ii);
-                        if ((inst.op != GcnV2::Ps4Abi::Op::Copy &&
-                             inst.op != GcnV2::Ps4Abi::Op::Bitcast) ||
-                            inst.result == GcnV2::Ps4Abi::NoValue || inst.result >= val_count ||
+                        if (!unify && inst.op != GcnV2::Ps4Abi::Op::Copy &&
+                            inst.op != GcnV2::Ps4Abi::Op::Bitcast) {
+                            continue;
+                        }
+                        if (inst.result == GcnV2::Ps4Abi::NoValue || inst.result >= val_count ||
                             live_val[inst.result] == 0u) {
                             continue;
                         }
-                        for (const u32 arg : ir.Args(inst)) {
+                        const auto inst_args = ir.Args(inst);
+                        for (u32 ai = 0; ai < inst_args.size(); ++ai) {
+                            if (inst.op == GcnV2::Ps4Abi::Op::Interp && ai == 1u &&
+                                inst.imm < ir.MemCount() && ir.Mem(inst.imm).interp_mode == 0u) {
+                                continue;
+                            }
+                            const u32 arg = inst_args[ai];
                             if (arg != GcnV2::Ps4Abi::NoValue && arg < val_count &&
                                 live_val[arg] == 0u) {
                                 live_val[arg] = 1u;
@@ -715,6 +775,9 @@ std::shared_ptr<const PlanImageSet> DecodePlanImages(const Shader::Info& info,
                 const auto mem = ir.Mem(mid);
                 if (mem.kind == GcnV2::Ps4Abi::MemKind::Interp && mem.attr < 32u) {
                     set->interp_attr_mask |= (1u << mem.attr);
+                    if (mem.interp_mode != 2u) {
+                        set->has_bary_interp = true;
+                    }
                 } else if (mem.kind == GcnV2::Ps4Abi::MemKind::Export &&
                            mem.exp_target >= 13u && mem.exp_target <= 15u) {
                     set->pos_export_comp_mask[mem.exp_target - 13u] |= u8(mem.exp_en & 0xFu);
@@ -934,6 +997,7 @@ void CanonicalizeFragmentStageInfoForIr(const Shader::Info& info, std::span<cons
     at += out.linear_centroid ? 2u : 0u;
     at += out.line_stipple ? 1u : 0u;
 
+    const u32 bary_end = at;
     const u32 at_px = out.pos_x ? at++ : ~0u;
     const u32 at_py = out.pos_y ? at++ : ~0u;
     const u32 at_pz = out.pos_z ? at++ : ~0u;
@@ -981,6 +1045,22 @@ void CanonicalizeFragmentStageInfoForIr(const Shader::Info& info, std::span<cons
     }
     if (!out.sample_coverage || !out.en_sample_coverage) {
         out.num_samples = 1u;
+    }
+    if (!bb_env_off("BB_GPL_UNIFY_SYNTH") && !set->has_bary_interp && !out.pos_x && !out.pos_y &&
+        !out.pos_z && !out.pos_w && !out.front_face && !out.ancillary && !out.sample_coverage) {
+        bool any_bary_live = false;
+        for (u32 v = 0; v < bary_end; ++v) {
+            if (set->IsEntryVgprLive(v)) {
+                any_bary_live = true;
+                break;
+            }
+        }
+        if (!any_bary_live) {
+            out.persp_sample = out.persp_center = out.persp_centroid = false;
+            out.persp_pull_model = false;
+            out.linear_sample = out.linear_center = out.linear_centroid = false;
+            out.line_stipple = false;
+        }
     }
 
     if (!out.clip_distance_emulation) {

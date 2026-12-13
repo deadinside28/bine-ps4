@@ -371,15 +371,17 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         graphics_key.z_format = Gcn::DepthBuffer::ZFormat::Invalid;
     }
     const bool ext = GameVkDirect::StaticsExtEnabled();
+    const bool depth_dyn_ext = GameVkDirect::DynamicDepthClipClampEnabled();
     graphics_key.depth_clamp_enable =
-        (ext && instance.IsDynamicDepthClampEnableSupported())
+        (depth_dyn_ext && instance.IsDynamicDepthClampEnableSupported())
             ? false
             : !regs.depth_render_override.disable_viewport_clamp;
     graphics_key.depth_clip_enable =
-        (ext && instance.IsDynamicDepthClipEnableSupported()) ? false
-                                                              : regs.clipper_control.ZclipEnable();
+        (depth_dyn_ext && instance.IsDynamicDepthClipEnableSupported())
+            ? false
+            : regs.clipper_control.ZclipEnable();
     graphics_key.clip_space =
-        (ext && instance.IsDynamicDepthClipNegativeOneToOneSupported())
+        (depth_dyn_ext && instance.IsDynamicDepthClipNegativeOneToOneSupported())
             ? Gcn::ClipSpace::ZeroToW
             : regs.clipper_control.clip_space;
     graphics_key.provoking_vtx_last = regs.polygon_control.provoking_vtx_last;

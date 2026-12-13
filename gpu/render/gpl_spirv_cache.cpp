@@ -9,6 +9,7 @@
 #include "common/elf_info.h"
 #include "common/path_util.h"
 #include "render/render_abi_loader.h"
+#include "shim/bbport_toggles.h"
 
 namespace Vulkan::ShaderV2 {
 
@@ -23,7 +24,7 @@ namespace {
     BineGpuGplCacheKey abi{};
     bine_gpu_gpl_cache_key_init(&abi);
     abi.v2_module_version = key.v2_module_version;
-    abi.header_flags = 0u;
+    abi.header_flags = BbToggle::GplFsDynamicSpec() ? BINE_GPU_GPL_CACHE_FLAG_FS_DYNAMIC_SPEC : 0u;
     abi.translator_hash = key.translator_hash;
     abi.ready_flags = key.ready_flags;
     abi.game_scan_fingerprint = key.game_scan_fingerprint;
@@ -33,14 +34,19 @@ namespace {
 [[nodiscard]] BineGpuGplSpirvEntry ToAbiSpirvEntry(const GplSpirvCacheEntry& e) noexcept {
     BineGpuGplSpirvEntry out{};
     bine_gpu_gpl_spirv_entry_init(&out);
+    const bool use_spec =
+        e.has_spec_constants &&
+        !(e.stage == GplSpirvCacheEntry::StageFragment && BbToggle::GplFsDynamicSpec());
     out.stage = e.stage;
     out.sample_shading_enable = e.sample_shading_enable ? 1u : 0u;
-    out.has_spec_constants = e.has_spec_constants ? 1u : 0u;
+    out.has_spec_constants = use_spec ? 1u : 0u;
     out.subgroup_size = e.subgroup_size;
     out.pgm_hash = e.pgm_hash;
     out.stage_state_hash = e.stage_state_hash;
-    for (u32 i = 0; i < GplMaxSpecConstants; ++i) {
-        out.spec_values[i] = e.spec_values[i];
+    if (use_spec) {
+        for (u32 i = 0; i < GplMaxSpecConstants; ++i) {
+            out.spec_values[i] = e.spec_values[i];
+        }
     }
     out.spirv_word_count = static_cast<uint32_t>(e.spirv.size());
     out.spirv_words = e.spirv.empty() ? nullptr : e.spirv.data();
@@ -53,15 +59,20 @@ void VisitSpirvEntryTrampoline(void* user_data, const BineGpuGplSpirvEntry* entr
         if (out_vec == nullptr || entry == nullptr) {
             return;
         }
+        const bool use_spec =
+            (entry->has_spec_constants != 0u) &&
+            !(entry->stage == GplSpirvCacheEntry::StageFragment && BbToggle::GplFsDynamicSpec());
         GplSpirvCacheEntry item{};
         item.stage = entry->stage;
         item.sample_shading_enable = entry->sample_shading_enable != 0u;
-        item.has_spec_constants = entry->has_spec_constants != 0u;
+        item.has_spec_constants = use_spec;
         item.pgm_hash = entry->pgm_hash;
         item.stage_state_hash = entry->stage_state_hash;
         item.subgroup_size = entry->subgroup_size;
-        for (u32 i = 0; i < GplMaxSpecConstants; ++i) {
-            item.spec_values[i] = entry->spec_values[i];
+        if (use_spec) {
+            for (u32 i = 0; i < GplMaxSpecConstants; ++i) {
+                item.spec_values[i] = entry->spec_values[i];
+            }
         }
         if (entry->spirv_words != nullptr && entry->spirv_word_count != 0u) {
             item.spirv.assign(entry->spirv_words, entry->spirv_words + entry->spirv_word_count);

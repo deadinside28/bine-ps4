@@ -26,6 +26,7 @@
 
 #include "bbgpu.h"
 #include "common/hash.h"
+#include "render/stage_info_serdes.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
 #include "cp/command_processor.h"
@@ -974,9 +975,11 @@ uint64_t RdyStageStateHash(uint64_t base_stage_hash, uint64_t pgm_hash, uint32_t
                            int32_t flat_only, int32_t stage_flags) {
     u64 state = base_stage_hash;
     state ^= (stage_flags & 1) != 0 ? (1ull << 63) : 0ull;
-    state = HashCombine(state, u64(u32(stage_flags) >> 1));
-    // Canonical stages have no formatted V# or constant-table format specialization (0, 0).
-    state = HashCombine(state, 0ull);
+    // Low bits encode FloatModesHash. Unified synthesis also supplies the buffer count.
+    const u32 packed = u32(stage_flags);
+    const bool unified = BbToggle::GplUnifySynthEnabled();
+    state = HashCombine(state, u64((packed >> 1) & 0x7fffu));
+    state = HashCombine(state, unified ? u64(packed >> 16) : 0ull);
     state = HashCombine(state, 0ull);
     if (sw_stage == u32(Shader::SwStage::Fragment)) {
         state = Vulkan::ShaderV2::BindlessStageStateForFragment(pgm_hash, state);

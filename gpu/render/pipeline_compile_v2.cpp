@@ -45,6 +45,7 @@
 #include "shader/v2/inject.h"
 #include "shader/v2/spirv/spirv.h"
 #include "shim/bb_env.h"
+#include "shim/bbport_toggles.h"
 #include "upscale/upscaler_hints.h"
 #include "vulkan/instance.h"
 #include "vulkan/shader_module.h"
@@ -60,6 +61,37 @@ std::string FormatPairMissingModuleReason(bool vs_present, bool fs_present, bool
 } // namespace ShaderV2
 
 namespace {
+
+/// Under BB_GPL_UNIFY_SYNTH=1, Ready modules decode BUFFER_LOAD_FORMAT_* V#[3] formats at
+/// runtime instead of specializing SPIR-V per V# format, so their pre-Ready base stage hash
+/// hashes only `info.buffers.size()` and `0` (matching ShaderScanner's RdyStageStateHash).
+u64 ComputeReadyCanonicalBaseState(const Shader::Info& info, const Shader::Profile& profile,
+                                   std::span<const u32> code, u64 fallback_state_hash,
+                                   const GcnV2::Spirv::VertexStageInfo* vertex,
+                                   const GcnV2::Spirv::FragmentStageInfo* fragment,
+                                   const GcnV2::Spirv::FloatModes& modes) {
+    if (!BbToggle::GplUnifySynthEnabled()) {
+        return fallback_state_hash;
+    }
+    u64 state = (info.sw_stage == Shader::SwStage::Vertex && vertex != nullptr)
+                    ? ShaderV2::VertexStageHash(*vertex)
+                : (info.sw_stage == Shader::SwStage::Fragment && fragment != nullptr)
+                    ? ShaderV2::FragmentStageHash(*fragment)
+                    : 0ULL;
+    if (state == 0ULL) {
+        return fallback_state_hash;
+    }
+    state ^= profile.needs_buffer_offsets ? (1ull << 63) : 0ull;
+    state = HashCombine(state, ShaderV2::FloatModesHash(modes));
+    state = HashCombine(state, u64(info.buffers.size()));
+    state = HashCombine(state, 0ull);
+    if (info.sw_stage == Shader::SwStage::Fragment) {
+        state = ShaderV2::BindlessStageStateForFragment(info.pgm_hash, state);
+    }
+    state = HashCombine(state, u64(ShaderV2::EffectiveSubgroupSize(info, code, profile)));
+    return state;
+}
+
 /// A v2 translator refusal class for the pipeline census (the detail stays in the program
 /// registry). The Ready-specific classes first, then the generic module refusals.
 ShaderV2::ReadyRefusal RefusalClass(std::string_view text) noexcept {
@@ -206,6 +238,29 @@ void PipelineCache::CompileV2Module(const Shader::Info& info, std::span<const u3
                         static_cast<unsigned>(info.hw_stage), detail.c_str());
         }
         return; // ShaderV2 counted the refusal
+    }
+    if (ready && BbToggle::GplMissDiagEnabled()) {
+        GplRuntimeStageDiag diag{};
+        diag.valid = true;
+        diag.ready = true;
+        diag.pulled = pulled;
+        diag.needs_buffer_offsets = profile.needs_buffer_offsets;
+        diag.sw_stage = u32(info.sw_stage);
+        diag.subgroup_size = subgroup_size;
+        diag.num_buffers = static_cast<u32>(info.buffers.size());
+        diag.pgm_hash = info.pgm_hash;
+        diag.stage_state_hash = stage_state;
+        diag.buffer_formats_state = ShaderV2::BufferFormatsState(info);
+        diag.table_formats_state = ShaderV2::TableFormatsState(info, code);
+        diag.float_modes = float_modes;
+        diag.ready_info = ready_info;
+        if (vertex != nullptr) {
+            diag.vertex_info = *vertex;
+        }
+        if (fragment != nullptr) {
+            diag.fragment_info = *fragment;
+        }
+        RecordGplRuntimeStageDiag(std::move(diag));
     }
     if (ready && GplManager::IsEnabledByEnv()) {
         ShaderV2::GplStageStateEntry gpl_entry{};
@@ -436,6 +491,26 @@ int PipelineCache::StorePrecompiledReadyV2Module(
     compiled.elided_tcs_factors = generated.elided_tcs_factors;
     compiled.subgroup_size = subgroup_size;
     compiled.auto_wave32 = auto_wave32;
+    if (BbToggle::GplMissDiagEnabled()) {
+        GplRuntimeStageDiag diag{};
+        diag.valid = true;
+        diag.ready = true;
+        diag.pulled = vertex != nullptr && !vertex->pulled.empty();
+        diag.needs_buffer_offsets = profile.needs_buffer_offsets;
+        diag.sw_stage = sw_stage;
+        diag.subgroup_size = subgroup_size;
+        diag.num_buffers = static_cast<u32>(generated.descriptors.size());
+        diag.pgm_hash = pgm_hash;
+        diag.stage_state_hash = stage_state_hash;
+        diag.ready_info = ready_info;
+        if (vertex != nullptr) {
+            diag.vertex_info = *vertex;
+        }
+        if (fragment != nullptr) {
+            diag.fragment_info = *fragment;
+        }
+        RecordGplRuntimeStageDiag(std::move(diag));
+    }
     ShaderV2::NoteModuleSubgroupSize(key, subgroup_size, auto_wave32);
     std::unique_lock lk{v2_mutex};
     v2_checked.insert(key);
@@ -679,8 +754,10 @@ void PipelineCache::TryV2DepthOnly(PipelineSelection& selection,
                                   injection != nullptr);
     } else {
         u64 ready_key = 0;
+        const u64 ready_vs_base = ComputeReadyCanonicalBaseState(
+            *vs, profile, vs_code, vs_state_hash, &vs_state, nullptr, vs_float_modes);
         if (const auto* ready =
-                ReadyVertexModule(*vs, vs_code, vs_state_hash, vs_state, vs_float_modes, worker,
+                ReadyVertexModule(*vs, vs_code, ready_vs_base, vs_state, vs_float_modes, worker,
                                   ready_key, vs_pulled, &ready_refusal)) {
             vs_module = ready;
             vs_key = ready_key;
@@ -909,10 +986,14 @@ bool PipelineCache::TryV2PairReady(
     u64 ready_fs_key = 0;
     ShaderV2::ReadyRefusal vs_refusal = ShaderV2::ReadyRefusal::Unknown;
     ShaderV2::ReadyRefusal fs_refusal = ShaderV2::ReadyRefusal::Unknown;
+    const u64 ready_vs_base = ComputeReadyCanonicalBaseState(
+        vs, profile, vs_code, vs_state_hash, &vs_state, nullptr, vs_float_modes);
+    const u64 ready_fs_base = ComputeReadyCanonicalBaseState(
+        fs, profile, fs_code, fs_state_hash, nullptr, &fs_state, fs_float_modes);
     const auto* ready_vs =
-        ReadyVertexModule(vs, vs_code, vs_state_hash, vs_state, vs_float_modes, worker,
+        ReadyVertexModule(vs, vs_code, ready_vs_base, vs_state, vs_float_modes, worker,
                           ready_vs_key, vs_pulled, &vs_refusal);
-    const auto* ready_fs = ReadyModule(fs, fs_code, fs_state_hash, nullptr, &fs_state,
+    const auto* ready_fs = ReadyModule(fs, fs_code, ready_fs_base, nullptr, &fs_state,
                                        fs_float_modes, worker, ready_fs_key, &fs_refusal);
     if (ready_vs && ready_fs) {
         vs_module = ready_vs;

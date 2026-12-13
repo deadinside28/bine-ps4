@@ -7,9 +7,11 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "shader/abi_v2/bindings.h"
@@ -26,6 +28,779 @@
 namespace GcnV2::Spirv {
 
 namespace {
+
+struct DynamicFsSpecMrtHelperIds {
+    u32 fallback_fn_id = 0u;
+    u32 word_fn_id = 0u;
+    u32 entry_label_id = 0u;
+    u32 sentinel_select_res_id = 0u;
+    u32 cond_id = 0u;
+    u32 fast_word_id = 0u;
+};
+
+struct DynamicFsSpecContextState {
+    bool enabled = false;
+    bool gpu_flat_prep = false;
+    bool is_fragment = false;
+    u32 active_mrt_mask = 0u;
+    u32 push_var_id = 0u;
+    u32 draw_member_const_id = 0u;
+    u32 masked_row_fn_id = 0u;
+    u32 masked_row_raw_load_id = 0u;
+    u32 raw_push_fn_id = 0u;
+    u32 raw_push_load_id = 0u;
+    std::array<DynamicFsSpecMrtHelperIds, ::Shader::MaxColorBuffers> mrts{};
+    std::array<u32, ::Shader::AbiV2::SpecConstantCount> main_u32_ids{};
+    std::array<u32, ::Shader::AbiV2::SpecConstantCount> main_bool_ids{};
+    std::array<u32, ::Shader::AbiV2::SpecConstantCount> main_s32_ids{};
+};
+
+std::mutex g_dyn_fs_ctx_mutex;
+std::vector<std::pair<const Ps4SpirvContext*, DynamicFsSpecContextState>> g_dyn_fs_ctxs;
+
+void RegisterDynamicFsSpecContext(const Ps4SpirvContext* ctx,
+                                  const DynamicFsSpecContextState& state) {
+    std::lock_guard lock{g_dyn_fs_ctx_mutex};
+    for (auto& [k, v] : g_dyn_fs_ctxs) {
+        if (k == ctx) {
+            v = state;
+            return;
+        }
+    }
+    g_dyn_fs_ctxs.emplace_back(ctx, state);
+}
+
+void UnregisterDynamicFsSpecContext(const Ps4SpirvContext* ctx) noexcept {
+    std::lock_guard lock{g_dyn_fs_ctx_mutex};
+    for (std::size_t i = 0; i < g_dyn_fs_ctxs.size(); ++i) {
+        if (g_dyn_fs_ctxs[i].first == ctx) {
+            g_dyn_fs_ctxs[i] = g_dyn_fs_ctxs.back();
+            g_dyn_fs_ctxs.pop_back();
+            return;
+        }
+    }
+}
+
+[[nodiscard]] bool GetDynamicFsSpecContext(const Ps4SpirvContext* ctx,
+                                           DynamicFsSpecContextState& out) noexcept {
+    std::lock_guard lock{g_dyn_fs_ctx_mutex};
+    for (const auto& [k, v] : g_dyn_fs_ctxs) {
+        if (k == ctx) {
+            out = v;
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename Fn>
+void UpdateDynamicFsSpecContext(const Ps4SpirvContext* ctx, Fn&& fn) {
+    std::lock_guard lock{g_dyn_fs_ctx_mutex};
+    for (auto& [k, v] : g_dyn_fs_ctxs) {
+        if (k == ctx) {
+            fn(v);
+            return;
+        }
+    }
+}
+
+struct DynamicFsSpecContextGuard {
+    const Ps4SpirvContext* ctx = nullptr;
+    ~DynamicFsSpecContextGuard() {
+        if (ctx != nullptr) {
+            UnregisterDynamicFsSpecContext(ctx);
+        }
+    }
+};
+
+[[nodiscard]] u32 ComputeFragmentColorExportMask(const Ir::Program& program) noexcept {
+    u32 mask = 0u;
+    const u32 mem_count = program.MemCount();
+    for (u32 i = 0; i < mem_count; ++i) {
+        const Ir::MemInfo mem = program.Mem(i);
+        if (mem.kind == Ir::MemKind::Export && mem.exp_target < ::Shader::MaxColorBuffers) {
+            mask |= (1u << u32(mem.exp_target));
+        }
+    }
+    return mask;
+}
+
+[[nodiscard]] constexpr u32 MrtIndexOfColorSpecId(u32 spec_id) noexcept {
+    if (spec_id < ::Shader::AbiV2::ColorExportFormatBase) {
+        return (spec_id - ::Shader::AbiV2::ColorSwizzleBase) / 4u;
+    }
+    if (spec_id < ::Shader::AbiV2::ColorConversionBase) {
+        return spec_id - ::Shader::AbiV2::ColorExportFormatBase;
+    }
+    if (spec_id < ::Shader::AbiV2::ColorSelfScaleBase) {
+        return spec_id - ::Shader::AbiV2::ColorConversionBase;
+    }
+    return spec_id - ::Shader::AbiV2::ColorSelfScaleBase;
+}
+
+[[nodiscard]] constexpr std::pair<u32, u32> BitSliceOfColorSpecId(u32 spec_id) noexcept {
+    if (spec_id < ::Shader::AbiV2::ColorExportFormatBase) {
+        const u32 comp = (spec_id - ::Shader::AbiV2::ColorSwizzleBase) % 4u;
+        return {comp * 4u, 4u};
+    }
+    if (spec_id < ::Shader::AbiV2::ColorConversionBase) {
+        return {16u, 5u};
+    }
+    if (spec_id < ::Shader::AbiV2::ColorSelfScaleBase) {
+        return {21u, 4u};
+    }
+    return {25u, 1u};
+}
+
+// Visits only true input <id> operands of an instruction inside an OpFunction body,
+// never ResultType, ResultId, or literal immediate operands.
+template <typename Callback>
+void ForEachFunctionInstIdOperand(std::vector<u32>& words, std::size_t i, u32 wc, u32 op_raw,
+                                  Callback&& cb) {
+    const auto op = static_cast<spv::Op>(op_raw);
+    switch (op) {
+    case spv::Op::OpFunction:
+    case spv::Op::OpFunctionParameter:
+    case spv::Op::OpFunctionEnd:
+    case spv::Op::OpLabel:
+    case spv::Op::OpKill:
+    case spv::Op::OpReturn:
+    case spv::Op::OpUnreachable:
+    case spv::Op::OpNoLine:
+    case spv::Op::OpDemoteToHelperInvocation:
+    case spv::Op::OpTerminateInvocation:
+        return;
+    case spv::Op::OpLine:
+        if (wc >= 2u) {
+            cb(words[i + 1u]);
+        }
+        return;
+    case spv::Op::OpVariable:
+        if (wc >= 5u) {
+            cb(words[i + 4u]);
+        }
+        return;
+    case spv::Op::OpLoad:
+        if (wc >= 4u) {
+            cb(words[i + 3u]);
+        }
+        return;
+    case spv::Op::OpStore:
+        if (wc >= 3u) {
+            cb(words[i + 1u]);
+            cb(words[i + 2u]);
+        }
+        return;
+    case spv::Op::OpCopyMemory:
+        if (wc >= 3u) {
+            cb(words[i + 1u]);
+            cb(words[i + 2u]);
+        }
+        return;
+    case spv::Op::OpCopyMemorySized:
+        if (wc >= 4u) {
+            cb(words[i + 1u]);
+            cb(words[i + 2u]);
+            cb(words[i + 3u]);
+        }
+        return;
+    case spv::Op::OpExtInst:
+        for (u32 k = 5u; k < wc; ++k) {
+            cb(words[i + k]);
+        }
+        return;
+    case spv::Op::OpVectorShuffle:
+    case spv::Op::OpCompositeInsert:
+        if (wc >= 5u) {
+            cb(words[i + 3u]);
+            cb(words[i + 4u]);
+        }
+        return;
+    case spv::Op::OpCompositeExtract:
+        if (wc >= 4u) {
+            cb(words[i + 3u]);
+        }
+        return;
+    case spv::Op::OpSelectionMerge:
+        if (wc >= 2u) {
+            cb(words[i + 1u]);
+        }
+        return;
+    case spv::Op::OpLoopMerge:
+        if (wc >= 3u) {
+            cb(words[i + 1u]);
+            cb(words[i + 2u]);
+        }
+        return;
+    case spv::Op::OpBranch:
+    case spv::Op::OpReturnValue:
+        if (wc >= 2u) {
+            cb(words[i + 1u]);
+        }
+        return;
+    case spv::Op::OpBranchConditional:
+        if (wc >= 4u) {
+            cb(words[i + 1u]);
+            cb(words[i + 2u]);
+            cb(words[i + 3u]);
+        }
+        return;
+    case spv::Op::OpPhi:
+        for (u32 k = 3u; k < wc; k += 2u) {
+            cb(words[i + k]);
+        }
+        return;
+    case spv::Op::OpSwitch:
+        if (wc >= 3u) {
+            cb(words[i + 1u]);
+            cb(words[i + 2u]);
+            for (u32 k = 4u; k < wc; k += 2u) {
+                cb(words[i + k]);
+            }
+        }
+        return;
+    case spv::Op::OpImageWrite:
+        if (wc >= 4u) {
+            cb(words[i + 1u]);
+            cb(words[i + 2u]);
+            cb(words[i + 3u]);
+            for (u32 k = 5u; k < wc; ++k) {
+                cb(words[i + k]);
+            }
+        }
+        return;
+    case spv::Op::OpImageSampleImplicitLod:
+    case spv::Op::OpImageSampleExplicitLod:
+    case spv::Op::OpImageFetch:
+    case spv::Op::OpImageRead:
+        if (wc >= 5u) {
+            cb(words[i + 3u]);
+            cb(words[i + 4u]);
+            for (u32 k = 6u; k < wc; ++k) {
+                cb(words[i + k]);
+            }
+        }
+        return;
+    case spv::Op::OpImageSampleDrefImplicitLod:
+    case spv::Op::OpImageSampleDrefExplicitLod:
+    case spv::Op::OpImageGather:
+    case spv::Op::OpImageDrefGather:
+        if (wc >= 6u) {
+            cb(words[i + 3u]);
+            cb(words[i + 4u]);
+            cb(words[i + 5u]);
+            for (u32 k = 7u; k < wc; ++k) {
+                cb(words[i + k]);
+            }
+        }
+        return;
+    case spv::Op::OpMemoryBarrier:
+        if (wc >= 3u) {
+            cb(words[i + 1u]);
+            cb(words[i + 2u]);
+        }
+        return;
+    case spv::Op::OpControlBarrier:
+        if (wc >= 4u) {
+            cb(words[i + 1u]);
+            cb(words[i + 2u]);
+            cb(words[i + 3u]);
+        }
+        return;
+    case spv::Op::OpAtomicStore:
+        for (u32 k = 1u; k < wc; ++k) {
+            cb(words[i + k]);
+        }
+        return;
+    case spv::Op::OpGroupNonUniformIAdd:
+    case spv::Op::OpGroupNonUniformFAdd:
+    case spv::Op::OpGroupNonUniformIMul:
+    case spv::Op::OpGroupNonUniformFMul:
+    case spv::Op::OpGroupNonUniformSMin:
+    case spv::Op::OpGroupNonUniformUMin:
+    case spv::Op::OpGroupNonUniformFMin:
+    case spv::Op::OpGroupNonUniformSMax:
+    case spv::Op::OpGroupNonUniformUMax:
+    case spv::Op::OpGroupNonUniformFMax:
+    case spv::Op::OpGroupNonUniformBitwiseAnd:
+    case spv::Op::OpGroupNonUniformBitwiseOr:
+    case spv::Op::OpGroupNonUniformBitwiseXor:
+    case spv::Op::OpGroupNonUniformLogicalAnd:
+    case spv::Op::OpGroupNonUniformLogicalOr:
+    case spv::Op::OpGroupNonUniformLogicalXor:
+        if (wc >= 6u) {
+            cb(words[i + 3u]);
+            for (u32 k = 5u; k < wc; ++k) {
+                cb(words[i + k]);
+            }
+        }
+        return;
+    default:
+        // Standard value-producing SPIR-V instructions: [op|wc, ResultType, ResultId, Operands...]
+        for (u32 k = 3u; k < wc; ++k) {
+            cb(words[i + k]);
+        }
+        return;
+    }
+}
+
+void PostProcessDynamicColorSpecSpirv(std::vector<u32>& words,
+                                      const DynamicFsSpecContextState& state) {
+    if (!state.enabled || words.size() <= 5u) {
+        return;
+    }
+    const auto spv_op = [](spv::Op op, u32 wc) noexcept {
+        return (wc << 16) | static_cast<u32>(op);
+    };
+
+    // 1. Non-multidraw single-stage Ready draws: mask bits [18..31] off draw_id loads.
+    if (state.gpu_flat_prep && state.masked_row_fn_id != 0u && state.push_var_id != 0u &&
+        state.draw_member_const_id != 0u) {
+        std::vector<u32> draw_id_acs;
+        std::size_t i = 5u;
+        while (i < words.size()) {
+            const u32 wc = words[i] >> 16;
+            const u32 op = words[i] & 0xFFFFu;
+            if (wc == 0u || i + wc > words.size()) {
+                break;
+            }
+            if (op == static_cast<u32>(spv::Op::OpAccessChain) && wc == 5u &&
+                words[i + 3u] == state.push_var_id &&
+                words[i + 4u] == state.draw_member_const_id) {
+                draw_id_acs.push_back(words[i + 2u]);
+            }
+            i += wc;
+        }
+        if (!draw_id_acs.empty()) {
+            const auto is_ac = [&](u32 id) noexcept {
+                for (const u32 ac : draw_id_acs) {
+                    if (ac == id) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            i = 5u;
+            while (i < words.size()) {
+                const u32 wc = words[i] >> 16;
+                const u32 op = words[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > words.size()) {
+                    break;
+                }
+                if (op == static_cast<u32>(spv::Op::OpLoad) && wc == 4u) {
+                    const u32 res_id = words[i + 2u];
+                    const u32 ptr_id = words[i + 3u];
+                    if (is_ac(ptr_id) && res_id != state.masked_row_raw_load_id &&
+                        res_id != state.raw_push_load_id) {
+                        words[i] = spv_op(spv::Op::OpFunctionCall, 4u);
+                        words[i + 3u] = state.masked_row_fn_id;
+                    }
+                }
+                i += wc;
+            }
+        }
+    }
+
+    if (!state.is_fragment) {
+        return;
+    }
+
+    u32 bound = words[3];
+    u32 t_bool = 0u;
+    u32 t_u32 = 0u;
+    u32 t_i32 = 0u;
+    u32 entry_fn_id = 0u;
+    std::vector<std::pair<u32, u32>> spec_id_map; // (result_id, spec_id 0..55)
+    std::vector<std::pair<u32, u32>> spec_type_map;
+
+    // 2. Strip OpDecorate SpecId 0..55 and convert OpSpecConstant* -> OpConstant*.
+    {
+        std::vector<u32> stripped;
+        stripped.reserve(words.size() + 128u);
+        for (std::size_t h = 0; h < 5u; ++h) {
+            stripped.push_back(words[h]);
+        }
+        std::size_t i = 5u;
+        while (i < words.size()) {
+            const u32 wc = words[i] >> 16;
+            const u32 op = words[i] & 0xFFFFu;
+            if (wc == 0u || i + wc > words.size()) {
+                return;
+            }
+            if (op == static_cast<u32>(spv::Op::OpEntryPoint) && wc >= 3u &&
+                words[i + 1u] == static_cast<u32>(spv::ExecutionModel::Fragment) &&
+                entry_fn_id == 0u) {
+                entry_fn_id = words[i + 2u];
+            } else if (op == static_cast<u32>(spv::Op::OpDecorate) && wc == 4u &&
+                       words[i + 2u] == static_cast<u32>(spv::Decoration::SpecId) &&
+                       words[i + 3u] < ::Shader::AbiV2::SpecConstantCount) {
+                spec_id_map.emplace_back(words[i + 1u], words[i + 3u]);
+                i += wc;
+                continue;
+            } else if (op == static_cast<u32>(spv::Op::OpTypeBool) && wc == 2u && t_bool == 0u) {
+                t_bool = words[i + 1u];
+            } else if (op == static_cast<u32>(spv::Op::OpTypeInt) && wc == 4u &&
+                       words[i + 2u] == 32u) {
+                if (words[i + 3u] == 0u && t_u32 == 0u) {
+                    t_u32 = words[i + 1u];
+                } else if (words[i + 3u] == 1u && t_i32 == 0u) {
+                    t_i32 = words[i + 1u];
+                }
+            }
+            const auto find_spec = [&](u32 id) noexcept -> int {
+                for (const auto& [tid, sid] : spec_id_map) {
+                    if (tid == id) {
+                        return static_cast<int>(sid);
+                    }
+                }
+                return -1;
+            };
+            if (op == static_cast<u32>(spv::Op::OpSpecConstant) && wc == 4u &&
+                find_spec(words[i + 2u]) >= 0) {
+                spec_type_map.emplace_back(words[i + 2u], words[i + 1u]);
+                stripped.push_back(spv_op(spv::Op::OpConstant, 4u));
+                for (u32 k = 1u; k < wc; ++k) {
+                    stripped.push_back(words[i + k]);
+                }
+                i += wc;
+                continue;
+            }
+            if ((op == static_cast<u32>(spv::Op::OpSpecConstantTrue) ||
+                 op == static_cast<u32>(spv::Op::OpSpecConstantFalse)) &&
+                wc == 3u && find_spec(words[i + 2u]) >= 0) {
+                spec_type_map.emplace_back(words[i + 2u], words[i + 1u]);
+                const spv::Op new_op = (op == static_cast<u32>(spv::Op::OpSpecConstantTrue))
+                                           ? spv::Op::OpConstantTrue
+                                           : spv::Op::OpConstantFalse;
+                stripped.push_back(spv_op(new_op, 3u));
+                stripped.push_back(words[i + 1u]);
+                stripped.push_back(words[i + 2u]);
+                i += wc;
+                continue;
+            }
+            for (u32 k = 0u; k < wc; ++k) {
+                stripped.push_back(words[i + k]);
+            }
+            i += wc;
+        }
+        words.swap(stripped);
+    }
+
+    if (!state.gpu_flat_prep) {
+        return;
+    }
+
+    // 3. Rewrite sentinel OpSelect + OpReturnValue in each mrt_word_fn[cb] into structured
+    //    OpSelectionMerge + OpBranchConditional so Tier-1 draws execute zero BDA row loads.
+    if (t_u32 != 0u) {
+        for (u32 cb = 0u; cb < ::Shader::MaxColorBuffers; ++cb) {
+            const auto& m = state.mrts[cb];
+            if (m.sentinel_select_res_id == 0u || m.fallback_fn_id == 0u ||
+                m.entry_label_id == 0u) {
+                continue;
+            }
+            std::size_t i = 5u;
+            while (i < words.size()) {
+                const u32 wc = words[i] >> 16;
+                const u32 op = words[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > words.size()) {
+                    break;
+                }
+                if (op == static_cast<u32>(spv::Op::OpSelect) && wc == 6u &&
+                    words[i + 2u] == m.sentinel_select_res_id && i + 8u <= words.size()) {
+                    const u32 next_wc = words[i + 6u] >> 16;
+                    const u32 next_op = words[i + 6u] & 0xFFFFu;
+                    if (next_op == static_cast<u32>(spv::Op::OpReturnValue) && next_wc == 2u &&
+                        words[i + 7u] == m.sentinel_select_res_id) {
+                        const u32 fb_lbl_id = bound++;
+                        const u32 merge_lbl_id = bound++;
+                        const u32 fb_val_id = bound++;
+                        const std::array<u32, 26> cfg_words{
+                            spv_op(spv::Op::OpSelectionMerge, 3u), merge_lbl_id, 0u,
+                            spv_op(spv::Op::OpBranchConditional, 4u),
+                            m.cond_id, fb_lbl_id, merge_lbl_id,
+                            spv_op(spv::Op::OpLabel, 2u), fb_lbl_id,
+                            spv_op(spv::Op::OpFunctionCall, 4u), t_u32, fb_val_id, m.fallback_fn_id,
+                            spv_op(spv::Op::OpBranch, 2u), merge_lbl_id,
+                            spv_op(spv::Op::OpLabel, 2u), merge_lbl_id,
+                            spv_op(spv::Op::OpPhi, 7u), t_u32, m.sentinel_select_res_id,
+                            fb_val_id, fb_lbl_id, m.fast_word_id, m.entry_label_id,
+                            spv_op(spv::Op::OpReturnValue, 2u), m.sentinel_select_res_id,
+                        };
+                        words.erase(words.begin() + static_cast<std::ptrdiff_t>(i),
+                                    words.begin() + static_cast<std::ptrdiff_t>(i + 8u));
+                        words.insert(words.begin() + static_cast<std::ptrdiff_t>(i),
+                                     cfg_words.begin(), cfg_words.end());
+                        break;
+                    }
+                }
+                i += wc;
+            }
+        }
+    }
+
+    if (spec_id_map.empty() || state.active_mrt_mask == 0u) {
+        words[3] = bound;
+        return;
+    }
+
+    const auto lookup_spec_id = [&](u32 id) noexcept -> int {
+        for (const auto& [tid, sid] : spec_id_map) {
+            if (tid == id) {
+                const u32 cb = MrtIndexOfColorSpecId(sid);
+                if (cb < ::Shader::MaxColorBuffers &&
+                    (state.active_mrt_mask & (1u << cb)) != 0u) {
+                    return static_cast<int>(sid);
+                }
+                return -1;
+            }
+        }
+        return -1;
+    };
+    const auto lookup_spec_type = [&](u32 id) noexcept -> u32 {
+        for (const auto& [tid, ty] : spec_type_map) {
+            if (tid == id) {
+                return ty;
+            }
+        }
+        return t_u32;
+    };
+    const auto is_internal_helper = [&](u32 fn_id) noexcept -> bool {
+        if (fn_id == 0u) {
+            return false;
+        }
+        if (fn_id == state.raw_push_fn_id || fn_id == state.masked_row_fn_id) {
+            return true;
+        }
+        for (const auto& m : state.mrts) {
+            if (fn_id == m.fallback_fn_id || fn_id == m.word_fn_id) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Locate first OpFunction and collect existing OpConstant %u32 literals for helper injection.
+    std::size_t first_fn_idx = 0u;
+    std::vector<std::pair<u32, u32>> u32_consts; // (literal_val, const_id)
+    {
+        std::size_t i = 5u;
+        while (i < words.size()) {
+            const u32 wc = words[i] >> 16;
+            const u32 op = words[i] & 0xFFFFu;
+            if (wc == 0u || i + wc > words.size()) {
+                break;
+            }
+            if (op == static_cast<u32>(spv::Op::OpFunction)) {
+                first_fn_idx = i;
+                break;
+            }
+            if (op == static_cast<u32>(spv::Op::OpConstant) && wc == 4u &&
+                words[i + 1u] == t_u32) {
+                u32_consts.emplace_back(words[i + 3u], words[i + 2u]);
+            }
+            i += wc;
+        }
+    }
+
+    std::vector<u32> extra_global_consts;
+    const auto ensure_u32_const = [&](u32 lit) -> u32 {
+        for (const auto& [v, cid] : u32_consts) {
+            if (v == lit) {
+                return cid;
+            }
+        }
+        const u32 cid = bound++;
+        u32_consts.emplace_back(lit, cid);
+        extra_global_consts.insert(extra_global_consts.end(),
+                                   {spv_op(spv::Op::OpConstant, 4u), t_u32, cid, lit});
+        return cid;
+    };
+
+    // 4. Walk functions: rewrite main() uses to prologue SSA IDs, and inject local unpacks into
+    //    any non-main helper OpFunction that directly references SpecId 0..55.
+    std::size_t i = (first_fn_idx != 0u) ? first_fn_idx : 5u;
+    while (i < words.size()) {
+        const u32 wc = words[i] >> 16;
+        const u32 op = words[i] & 0xFFFFu;
+        if (wc == 0u || i + wc > words.size()) {
+            break;
+        }
+        if (op != static_cast<u32>(spv::Op::OpFunction) || wc < 5u) {
+            i += wc;
+            continue;
+        }
+        const u32 fn_id = words[i + 2u];
+        std::size_t fn_end = i + wc;
+        while (fn_end < words.size()) {
+            const u32 fwc = words[fn_end] >> 16;
+            const u32 fop = words[fn_end] & 0xFFFFu;
+            if (fwc == 0u || fn_end + fwc > words.size()) {
+                break;
+            }
+            fn_end += fwc;
+            if (fop == static_cast<u32>(spv::Op::OpFunctionEnd)) {
+                break;
+            }
+        }
+
+        if (is_internal_helper(fn_id)) {
+            i = fn_end;
+            continue;
+        }
+
+        if (fn_id == entry_fn_id) {
+            std::size_t cur = i + wc;
+            while (cur < fn_end) {
+                const u32 iwc = words[cur] >> 16;
+                const u32 iop = words[cur] & 0xFFFFu;
+                if (iwc == 0u || cur + iwc > fn_end) {
+                    break;
+                }
+                ForEachFunctionInstIdOperand(words, cur, iwc, iop, [&](u32& operand) {
+                    const int sid = lookup_spec_id(operand);
+                    if (sid < 0) {
+                        return;
+                    }
+                    const u32 ty = lookup_spec_type(operand);
+                    u32 repl = state.main_u32_ids[static_cast<std::size_t>(sid)];
+                    if (ty != 0u && ty == t_bool) {
+                        repl = state.main_bool_ids[static_cast<std::size_t>(sid)];
+                    } else if (ty != 0u && ty == t_i32) {
+                        repl = state.main_s32_ids[static_cast<std::size_t>(sid)];
+                    }
+                    if (repl != 0u) {
+                        operand = repl;
+                    }
+                });
+                cur += iwc;
+            }
+            i = fn_end;
+            continue;
+        }
+
+        // Non-main helper function: check if any SpecId 0..55 is referenced.
+        std::array<bool, ::Shader::AbiV2::SpecConstantCount> used_sids{};
+        u32 used_mrts = 0u;
+        bool any_used = false;
+        std::size_t entry_insert_pos = 0u;
+        bool in_entry_block = false;
+        bool past_vars = false;
+        {
+            std::size_t cur = i + wc;
+            while (cur < fn_end) {
+                const u32 iwc = words[cur] >> 16;
+                const u32 iop = words[cur] & 0xFFFFu;
+                if (iwc == 0u || cur + iwc > fn_end) {
+                    break;
+                }
+                if (iop == static_cast<u32>(spv::Op::OpLabel) && entry_insert_pos == 0u) {
+                    in_entry_block = true;
+                    entry_insert_pos = cur + iwc;
+                } else if (in_entry_block && !past_vars) {
+                    if (iop == static_cast<u32>(spv::Op::OpVariable) ||
+                        iop == static_cast<u32>(spv::Op::OpLine) ||
+                        iop == static_cast<u32>(spv::Op::OpNoLine)) {
+                        entry_insert_pos = cur + iwc;
+                    } else {
+                        past_vars = true;
+                    }
+                }
+                ForEachFunctionInstIdOperand(words, cur, iwc, iop, [&](u32& operand) {
+                    const int sid = lookup_spec_id(operand);
+                    if (sid >= 0) {
+                        used_sids[static_cast<std::size_t>(sid)] = true;
+                        used_mrts |= (1u << MrtIndexOfColorSpecId(static_cast<u32>(sid)));
+                        any_used = true;
+                    }
+                });
+                cur += iwc;
+            }
+        }
+        if (any_used && entry_insert_pos != 0u && t_u32 != 0u) {
+            std::vector<u32> inject;
+            std::array<u32, ::Shader::MaxColorBuffers> local_word_ids{};
+            for (u32 cb = 0u; cb < ::Shader::MaxColorBuffers; ++cb) {
+                if ((used_mrts & (1u << cb)) != 0u && state.mrts[cb].word_fn_id != 0u) {
+                    const u32 wid = bound++;
+                    local_word_ids[cb] = wid;
+                    inject.insert(inject.end(),
+                                  {spv_op(spv::Op::OpFunctionCall, 4u), t_u32, wid,
+                                   state.mrts[cb].word_fn_id});
+                }
+            }
+            std::array<u32, ::Shader::AbiV2::SpecConstantCount> local_u32{};
+            std::array<u32, ::Shader::AbiV2::SpecConstantCount> local_bool{};
+            std::array<u32, ::Shader::AbiV2::SpecConstantCount> local_i32{};
+            for (u32 sid = 0u; sid < ::Shader::AbiV2::SpecConstantCount; ++sid) {
+                if (!used_sids[sid]) {
+                    continue;
+                }
+                const u32 cb = MrtIndexOfColorSpecId(sid);
+                const u32 wid = local_word_ids[cb];
+                if (wid == 0u) {
+                    continue;
+                }
+                const auto [bit_off, bit_cnt] = BitSliceOfColorSpecId(sid);
+                const u32 c_off = ensure_u32_const(bit_off);
+                const u32 c_cnt = ensure_u32_const(bit_cnt);
+                const u32 uid = bound++;
+                local_u32[sid] = uid;
+                inject.insert(inject.end(),
+                              {spv_op(spv::Op::OpBitFieldUExtract, 6u), t_u32, uid, wid, c_off,
+                               c_cnt});
+                if (t_bool != 0u) {
+                    const u32 c_zero = ensure_u32_const(0u);
+                    const u32 bid = bound++;
+                    local_bool[sid] = bid;
+                    inject.insert(inject.end(),
+                                  {spv_op(spv::Op::OpINotEqual, 5u), t_bool, bid, uid, c_zero});
+                }
+                if (t_i32 != 0u) {
+                    const u32 iid = bound++;
+                    local_i32[sid] = iid;
+                    inject.insert(inject.end(),
+                                  {spv_op(spv::Op::OpBitcast, 4u), t_i32, iid, uid});
+                }
+            }
+            words.insert(words.begin() + static_cast<std::ptrdiff_t>(entry_insert_pos),
+                         inject.begin(), inject.end());
+            fn_end += inject.size();
+            std::size_t cur = entry_insert_pos + inject.size();
+            while (cur < fn_end) {
+                const u32 iwc = words[cur] >> 16;
+                const u32 iop = words[cur] & 0xFFFFu;
+                if (iwc == 0u || cur + iwc > fn_end) {
+                    break;
+                }
+                ForEachFunctionInstIdOperand(words, cur, iwc, iop, [&](u32& operand) {
+                    const int sid = lookup_spec_id(operand);
+                    if (sid < 0) {
+                        return;
+                    }
+                    const u32 ty = lookup_spec_type(operand);
+                    u32 repl = local_u32[static_cast<std::size_t>(sid)];
+                    if (ty != 0u && ty == t_bool) {
+                        repl = local_bool[static_cast<std::size_t>(sid)];
+                    } else if (ty != 0u && ty == t_i32) {
+                        repl = local_i32[static_cast<std::size_t>(sid)];
+                    }
+                    if (repl != 0u) {
+                        operand = repl;
+                    }
+                });
+                cur += iwc;
+            }
+        }
+        i = fn_end;
+    }
+
+    if (!extra_global_consts.empty() && first_fn_idx != 0u) {
+        words.insert(words.begin() + static_cast<std::ptrdiff_t>(first_fn_idx),
+                     extra_global_consts.begin(), extra_global_consts.end());
+    }
+    words[3] = bound;
+}
 
 [[nodiscard]] u8 ToCoreStageByte(Stage stage) noexcept {
     switch (stage) {
@@ -430,7 +1205,7 @@ std::vector<BineShaderResourceBinding> ConvertResources(
 
         const bool dyn_graphics_bda =
             stage != Stage::Compute && ready == nullptr &&
-            !bb_env_off("BB_V2_GRAPHICS_DYNAMIC_BDA");
+            bb_env_on("BB_V2_GRAPHICS_DYNAMIC_BDA") != 0;
         if (res.kind == Plan::ResourceKind::Constant && ready == nullptr &&
             ((stage == Stage::Compute && IsDynamicComputePlanResource(res)) ||
              (dyn_graphics_bda && IsDynamicReadOnlyGraphicsPlanResource(res)))) {
@@ -1181,7 +1956,7 @@ Ps4SpirvContext::Ps4SpirvContext(
             }
         }
     } else if (stage_ != Stage::Compute && ready_ == nullptr &&
-               !bb_env_off("BB_V2_GRAPHICS_DYNAMIC_BDA")) {
+               bb_env_on("BB_V2_GRAPHICS_DYNAMIC_BDA") != 0) {
         for (const auto& dyn : plan.dynamic) {
             if (dyn.kind == Plan::ResourceKind::Constant ||
                 dyn.kind == Plan::ResourceKind::Buffer) {
@@ -1285,9 +2060,13 @@ void Ps4SpirvContext::DeclareReadyMultiDraw() {
         const Sirit::Id pinned_bits =
             module_.OpBitwiseAnd(u32_type, pushed, ConstU32(ReadyMultiDrawPinnedRowBit));
         const Sirit::Id is_pinned = module_.OpINotEqual(b1, pinned_bits, ConstU32(0u));
+        const bool dyn_fs_spec = !bb_env_off("BB_GPL_FS_DYNAMIC_SPEC") && !ready_->multistage;
+        const u32 row_mask = dyn_fs_spec ? ::Shader::AbiV2::DynamicColorSpecRowMask
+                                         : ~ReadyMultiDrawPinnedRowBit;
         const Sirit::Id unpinned =
-            module_.OpBitwiseAnd(u32_type, pushed, ConstU32(~ReadyMultiDrawPinnedRowBit));
-        const Sirit::Id sum = module_.OpIAdd(u32_type, pushed, draw_idx);
+            module_.OpBitwiseAnd(u32_type, pushed, ConstU32(row_mask));
+        const Sirit::Id sum =
+            module_.OpIAdd(u32_type, dyn_fs_spec ? unpinned : pushed, draw_idx);
         const Sirit::Id resolved = module_.OpSelect(
             u32_type, is_no_row, ConstU32(::Shader::AbiV2::ReadyCompactNoRow),
             module_.OpSelect(u32_type, is_pinned, unpinned, sum));
@@ -1335,6 +2114,13 @@ void Ps4SpirvContext::PostProcessMultiDrawSpirv(std::vector<u32>& words) const {
         }
         return false;
     };
+    u32 dyn_raw_push_load_id = 0u;
+    {
+        DynamicFsSpecContextState dyn_state{};
+        if (GetDynamicFsSpecContext(this, dyn_state)) {
+            dyn_raw_push_load_id = dyn_state.raw_push_load_id;
+        }
+    }
     i = 5u;
     while (i < words.size()) {
         const u32 wc = words[i] >> 16;
@@ -1345,7 +2131,8 @@ void Ps4SpirvContext::PostProcessMultiDrawSpirv(std::vector<u32>& words) const {
         if (op == static_cast<u32>(spv::Op::OpLoad) && wc == 4u) {
             const u32 res_id = words[i + 2u];
             const u32 ptr_id = words[i + 3u];
-            if (is_draw_ac(ptr_id) && res_id != ready_md_raw_load_id_) {
+            if (is_draw_ac(ptr_id) && res_id != ready_md_raw_load_id_ &&
+                res_id != dyn_raw_push_load_id) {
                 if (stage_ == Stage::Vertex && ready_md_row_fn_.value != 0u) {
                     words[i] = (4u << 16) | static_cast<u32>(spv::Op::OpFunctionCall);
                     words[i + 3u] = ready_md_row_fn_.value;
@@ -1438,6 +2225,128 @@ void Ps4SpirvContext::DeclareFunctions() {
         DeclareReadyMultiDraw();
     }
     if (ready_ != nullptr) {
+        DynamicFsSpecContextState dyn_state{};
+        if (GetDynamicFsSpecContext(this, dyn_state) && dyn_state.enabled &&
+            dyn_state.gpu_flat_prep) {
+            const Sirit::Id u32_type = T(Basic::U32);
+            const Sirit::Id b1 = T(Basic::Bool);
+            const Sirit::Id fn_type = module_.TypeFunction(u32_type);
+            const Sirit::Id push_var = ReadyPush();
+            const u32 draw_member = ready_->PassParamsBdaActive() ? 1u : 12u;
+            dyn_state.push_var_id = push_var.value;
+            dyn_state.draw_member_const_id = ConstU32(draw_member).value;
+
+            if (!ready_multi_draw_) {
+                const Sirit::Id mask_fn =
+                    module_.OpFunction(u32_type, spv::FunctionControlMask::Inline, fn_type);
+                module_.Name(mask_fn, "ready_masked_draw_row");
+                module_.AddLabel(module_.OpLabel());
+                const Sirit::Id pushed = ReadyCompactWord(12u);
+                dyn_state.masked_row_raw_load_id = pushed.value;
+                const Sirit::Id is_no_row =
+                    module_.OpIEqual(b1, pushed, ConstU32(::Shader::AbiV2::ReadyCompactNoRow));
+                const Sirit::Id masked = module_.OpBitwiseAnd(
+                    u32_type, pushed, ConstU32(::Shader::AbiV2::DynamicColorSpecRowMask));
+                const Sirit::Id resolved = module_.OpSelect(
+                    u32_type, is_no_row, ConstU32(::Shader::AbiV2::ReadyCompactNoRow), masked);
+                module_.OpReturnValue(resolved);
+                module_.OpFunctionEnd();
+                dyn_state.masked_row_fn_id = mask_fn.value;
+            }
+
+            if (dyn_state.is_fragment && dyn_state.active_mrt_mask != 0u) {
+                const Sirit::Id raw_fn =
+                    module_.OpFunction(u32_type, spv::FunctionControlMask::Inline, fn_type);
+                module_.Name(raw_fn, "ready_dyn_color_raw_push");
+                module_.AddLabel(module_.OpLabel());
+                const Sirit::Id raw_pushed = ReadyCompactWord(12u);
+                dyn_state.raw_push_load_id = raw_pushed.value;
+                module_.OpReturnValue(raw_pushed);
+                module_.OpFunctionEnd();
+                dyn_state.raw_push_fn_id = raw_fn.value;
+
+                const auto& presets = ::Shader::AbiV2::DynamicColorSpecPresetWords();
+                std::array<Sirit::Id, ::Shader::AbiV2::DynamicColorSpecPresetCount> preset_ids{};
+                for (u32 p = 0u; p < ::Shader::AbiV2::DynamicColorSpecPresetCount; ++p) {
+                    preset_ids[p] = ConstU32(presets[p]);
+                }
+
+                for (u32 cb = 0u; cb < ::Shader::MaxColorBuffers; ++cb) {
+                    if ((dyn_state.active_mrt_mask & (1u << cb)) == 0u) {
+                        continue;
+                    }
+                    const Sirit::Id fb_fn =
+                        module_.OpFunction(u32_type, spv::FunctionControlMask::Inline, fn_type);
+                    module_.Name(fb_fn, "ready_dyn_color_fb_mrt" + std::to_string(cb));
+                    module_.AddLabel(module_.OpLabel());
+                    // The fallback function cannot load main's Function-local row variable.
+                    const auto row = ReadyRowBdaInline();
+                    const auto offset = ::Shader::AbiV2::ReadyGpuRowClipPlanesOffset(false) +
+                        (::Shader::AbiV2::DynamicColorSpecRowClipDwordBase + cb) * sizeof(u32);
+                    const auto address = module_.OpSelect(
+                        T(Basic::U64), module_.OpINotEqual(b1, row, ConstU64(0)),
+                        module_.OpIAdd(T(Basic::U64), row, ConstU64(offset)), ReadyZeroBda());
+                    const auto row_word = ReadyBdaLoad(u32_type, address, 4u);
+                    module_.OpReturnValue(row_word);
+                    module_.OpFunctionEnd();
+
+                    const Sirit::Id word_fn =
+                        module_.OpFunction(u32_type, spv::FunctionControlMask::Inline, fn_type);
+                    module_.Name(word_fn, "ready_dyn_color_word_mrt" + std::to_string(cb));
+                    const Sirit::Id entry_lbl = module_.OpLabel();
+                    module_.AddLabel(entry_lbl);
+                    const Sirit::Id raw = module_.OpFunctionCall(u32_type, raw_fn);
+                    const Sirit::Id is_no_row = module_.OpIEqual(
+                        b1, raw, ConstU32(::Shader::AbiV2::DynamicColorSpecNoRow));
+                    const Sirit::Id fb_bits = module_.OpBitwiseAnd(
+                        u32_type, raw, ConstU32(::Shader::AbiV2::DynamicColorSpecRowFallbackBit));
+                    const Sirit::Id safe_fb_bits =
+                        module_.OpSelect(u32_type, is_no_row, ConstU32(0u), fb_bits);
+                    const Sirit::Id use_fb =
+                        module_.OpINotEqual(b1, safe_fb_bits, ConstU32(0u));
+
+                    Sirit::Id fast_word = preset_ids[0];
+                    if (cb < 4u) {
+                        const u32 shift = ::Shader::AbiV2::DynamicColorSpecInlineShift + cb * 3u;
+                        const Sirit::Id idx = module_.OpBitFieldUExtract(
+                            u32_type, raw, ConstU32(shift), ConstU32(3u));
+                        const Sirit::Id bit0 = module_.OpINotEqual(
+                            b1, module_.OpBitwiseAnd(u32_type, idx, ConstU32(1u)), ConstU32(0u));
+                        const Sirit::Id bit1 = module_.OpINotEqual(
+                            b1, module_.OpBitwiseAnd(u32_type, idx, ConstU32(2u)), ConstU32(0u));
+                        const Sirit::Id bit2 = module_.OpINotEqual(
+                            b1, module_.OpBitwiseAnd(u32_type, idx, ConstU32(4u)), ConstU32(0u));
+                        const Sirit::Id p01 =
+                            module_.OpSelect(u32_type, bit0, preset_ids[1], preset_ids[0]);
+                        const Sirit::Id p23 =
+                            module_.OpSelect(u32_type, bit0, preset_ids[3], preset_ids[2]);
+                        const Sirit::Id p45 =
+                            module_.OpSelect(u32_type, bit0, preset_ids[5], preset_ids[4]);
+                        const Sirit::Id p67 =
+                            module_.OpSelect(u32_type, bit0, preset_ids[7], preset_ids[6]);
+                        const Sirit::Id p0123 = module_.OpSelect(u32_type, bit1, p23, p01);
+                        const Sirit::Id p4567 = module_.OpSelect(u32_type, bit1, p67, p45);
+                        const Sirit::Id tier1 = module_.OpSelect(u32_type, bit2, p4567, p0123);
+                        fast_word = module_.OpSelect(u32_type, is_no_row, preset_ids[0], tier1);
+                    }
+
+                    const Sirit::Id sentinel = module_.OpSelect(
+                        u32_type, use_fb, ConstU32(0x7EADBEE0u + cb), fast_word);
+                    module_.OpReturnValue(sentinel);
+                    module_.OpFunctionEnd();
+
+                    dyn_state.mrts[cb] = DynamicFsSpecMrtHelperIds{
+                        .fallback_fn_id = fb_fn.value,
+                        .word_fn_id = word_fn.value,
+                        .entry_label_id = entry_lbl.value,
+                        .sentinel_select_res_id = sentinel.value,
+                        .cond_id = use_fb.value,
+                        .fast_word_id = fast_word.value,
+                    };
+                }
+            }
+            UpdateDynamicFsSpecContext(this, [&](DynamicFsSpecContextState& dst) { dst = dyn_state; });
+        }
         DeclareReadyReader();
         DeclareReadyIndexPick();
         if (NeedsReadyTyped()) {
@@ -1475,6 +2384,41 @@ void Ps4SpirvContext::EmitEntryPrologue() {
     }
     if (ready_ != nullptr) {
         EmitReadyFlatPrologue();
+        DynamicFsSpecContextState dyn_state{};
+        if (GetDynamicFsSpecContext(this, dyn_state) && dyn_state.enabled &&
+            dyn_state.gpu_flat_prep && dyn_state.is_fragment && dyn_state.active_mrt_mask != 0u) {
+            const Sirit::Id u32_type = T(Basic::U32);
+            const Sirit::Id i32_type = T(Basic::I32);
+            const Sirit::Id b1 = T(Basic::Bool);
+            const Sirit::Id zero_u32 = ConstU32(0u);
+            const auto record_sid = [&](u32 sid, Sirit::Id val_u32) {
+                dyn_state.main_u32_ids[sid] = val_u32.value;
+                dyn_state.main_bool_ids[sid] =
+                    module_.OpINotEqual(b1, val_u32, zero_u32).value;
+                dyn_state.main_s32_ids[sid] =
+                    module_.OpBitcast(i32_type, val_u32).value;
+            };
+            for (u32 cb = 0u; cb < ::Shader::MaxColorBuffers; ++cb) {
+                if ((dyn_state.active_mrt_mask & (1u << cb)) == 0u ||
+                    dyn_state.mrts[cb].word_fn_id == 0u) {
+                    continue;
+                }
+                const Sirit::Id w =
+                    module_.OpFunctionCall(u32_type, Sirit::Id{dyn_state.mrts[cb].word_fn_id});
+                for (u32 comp = 0u; comp < 4u; ++comp) {
+                    const Sirit::Id sw = module_.OpBitFieldUExtract(
+                        u32_type, w, ConstU32(comp * 4u), ConstU32(4u));
+                    record_sid(::Shader::AbiV2::ColorSwizzleSpecId(cb, comp), sw);
+                }
+                record_sid(::Shader::AbiV2::ColorExportFormatSpecId(cb),
+                           module_.OpBitFieldUExtract(u32_type, w, ConstU32(16u), ConstU32(5u)));
+                record_sid(::Shader::AbiV2::ColorConversionSpecId(cb),
+                           module_.OpBitFieldUExtract(u32_type, w, ConstU32(21u), ConstU32(4u)));
+                record_sid(::Shader::AbiV2::ColorSelfScaleSpecId(cb),
+                           module_.OpBitFieldUExtract(u32_type, w, ConstU32(25u), ConstU32(1u)));
+            }
+            UpdateDynamicFsSpecContext(this, [&](DynamicFsSpecContextState& dst) { dst = dyn_state; });
+        }
     }
 }
 
@@ -3183,6 +4127,21 @@ bool Generate(const Ir::Program& program, const Ps4Abi::CfgState& cfg, const Pla
         program, cfg, plan, stage, exports, subgroup_size, compute, geometry,
         tess, vertex, fragment, injection, bindless, bindless_all, table, table_draw_id, ready,
         upscale, sparse_page_shift};
+    DynamicFsSpecContextGuard dyn_fs_guard{};
+    if (!bb_env_off("BB_GPL_FS_DYNAMIC_SPEC") && ready != nullptr && !ready->multistage) {
+        DynamicFsSpecContextState init_dyn{};
+        init_dyn.enabled = true;
+        init_dyn.gpu_flat_prep = static_cast<bool>(ready->gpu_flat_prep);
+        init_dyn.is_fragment = (stage == Stage::Fragment);
+        if (init_dyn.is_fragment) {
+            init_dyn.active_mrt_mask = ComputeFragmentColorExportMask(program);
+            if ((fragment != nullptr && fragment->motion_vectors) || injection != nullptr) {
+                init_dyn.active_mrt_mask |= 0xFFu;
+            }
+        }
+        RegisterDynamicFsSpecContext(&ps4_ctx, init_dyn);
+        dyn_fs_guard.ctx = &ps4_ctx;
+    }
 
     const BineShaderCoreApi* api = Ps4Abi::CoreApi();
     if (api == nullptr || api->spv_emit == nullptr) {
@@ -3237,6 +4196,10 @@ bool Generate(const Ir::Program& program, const Ps4Abi::CfgState& cfg, const Pla
     }
     if (ok != 0) {
         ps4_ctx.PostProcessMultiDrawSpirv(out);
+        DynamicFsSpecContextState final_dyn{};
+        if (GetDynamicFsSpecContext(&ps4_ctx, final_dyn) && final_dyn.enabled) {
+            PostProcessDynamicColorSpecSpirv(out, final_dyn);
+        }
     }
     return ok != 0;
 }

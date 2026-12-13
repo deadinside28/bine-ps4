@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "render/v2_ready_gpu_prep.h"
 #include "render/clip_planes.h"
+#include "render/ready_color_spec.h"
 #include "render/v2_direct_bindless_row.h"
 
 #include <algorithm>
@@ -616,6 +617,9 @@ bool GpuPrepPrepare(Rasterizer& rasterizer, const Pipeline& pipeline,
     // matches the dispatch's: the shader must never compare against a row that was not built.
     if (draw_regs != nullptr) {
         FillPrepClipPlanes(input, *draw_regs);
+    }
+    if (StoreReadyColorSpec(pipeline, input.clip_planes)) {
+        input.flags |= Shader::AbiV2::ReadyGpuPrepInputClipPlanes;
     }
     input.table_epoch = table_epoch;
     input.table_masks = table_masks;

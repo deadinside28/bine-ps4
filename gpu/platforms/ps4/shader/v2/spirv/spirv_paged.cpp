@@ -194,7 +194,7 @@ bool Ps4SpirvContext::IsDynamicBdaLoadSlot(u32 slot) const noexcept {
     if (!has_dynamic_bda_ || ready_ != nullptr) {
         return false;
     }
-    if (stage_ != Stage::Compute && bb_env_off("BB_V2_GRAPHICS_DYNAMIC_BDA")) {
+    if (stage_ != Stage::Compute && bb_env_on("BB_V2_GRAPHICS_DYNAMIC_BDA") == 0) {
         return false;
     }
     return slot == Plan::NoSlot ||

@@ -30,7 +30,7 @@ namespace {
 
 
 constexpr u32 GplStatesMagic = 0x534C5047u; // "GPLS"
-constexpr u32 GplStatesFormatVersion = 1u;
+constexpr u32 GplStatesFormatVersion = 2u;
 
 #pragma pack(push, 1)
 struct GplStatesHeader {
@@ -241,7 +241,7 @@ u64 ComputeGplStateReadyFlags(const GcnV2::Spirv::ReadyInfo& ready,
     flags |= u64(ready.page_cache) << 11;
     flags |= u64(ready.one_walk) << 12;
     flags |= u64(ready.multistage) << 13;
-    flags |= u64(ready.gpu_flat_prep) << 14;
+    flags |= u64(ready.gpu_flat_prep.Enabled()) << 14;
     flags |= u64(ready.nested_srt) << 15;
     if (profile != nullptr) {
         flags |= u64(profile->needs_buffer_offsets) << 16;
@@ -262,12 +262,16 @@ u64 ComputeGplStateReadyFlags(const GcnV2::Spirv::ReadyInfo& ready,
     flags |= u64(ready.dynamic_scene_jitter) << 30;
     flags |= u64(Gcn::DynamicUserClipPlanes()) << 31;
     flags |= u64(BinePs4::StageHashUtil::CanonicalStateWanted()) << 32;
-    flags |= u64(!bb_env_off("BB_V2_GRAPHICS_DYNAMIC_BDA")) << 33;
+    flags |= u64(bb_env_on("BB_V2_GRAPHICS_DYNAMIC_BDA") != 0) << 33;
     flags |= u64(!bb_env_off("BB_V2_DYNAMIC_SAMPLER")) << 34;
     flags |= u64(!bb_env_off("BB_GPL_CANONICAL_COLOR_SPEC")) << 35;
     flags |= u64(!bb_env_off("BB_V2_CANONICAL_FS_INPUTS")) << 36;
     flags |= u64(!bb_env_off("BB_V2_CANONICAL_VERTEX_INPUT")) << 37;
     flags |= u64(bb_env_on("BB_PRECOMPILE_MOTION_VARIANTS")) << 38;
+    flags |= u64(!bb_env_off("BB_GPL_FS_DYNAMIC_SPEC")) << 39;
+    flags |= u64(!bb_env_off("BB_GPL_UNIFY_SYNTH")) << 40;
+    flags |= u64(!bb_env_off("BB_GPL_EDS3")) << 41;
+    flags |= u64(ready.gpu_flat_prep.MultiDrawActive()) << 42;
     return flags;
 }
 
@@ -298,8 +302,10 @@ size_t GplStateCache::DedupKeyHash::operator()(const DedupKey& k) const noexcept
 }
 
 GplStateCache::DedupKey GplStateCache::MakeDedupKey(const GplStageStateEntry& entry) noexcept {
+    const bool keep_color_spec =
+        entry.has_color_spec_constants && bb_env_off("BB_GPL_FS_DYNAMIC_SPEC") != 0;
     u64 spec_hash = 0;
-    if (entry.has_color_spec_constants) {
+    if (keep_color_spec) {
         spec_hash = XXH3_64bits(entry.color_spec_constants.data(),
                                 entry.color_spec_constants.size() * sizeof(u32));
     }
@@ -310,7 +316,7 @@ GplStateCache::DedupKey GplStateCache::MakeDedupKey(const GplStageStateEntry& en
         .subgroup_size = entry.subgroup_size,
         .sw_stage = entry.sw_stage,
         .hw_stage = entry.hw_stage,
-        .has_color_spec = entry.has_color_spec_constants,
+        .has_color_spec = keep_color_spec,
     };
 }
 
@@ -371,9 +377,14 @@ bool GplStateCache::Load(const std::filesystem::path& path, const GplStateCacheK
 
     try {
         entries_.reserve(header.entry_count);
+        const bool dyn_fs_spec = !bb_env_off("BB_GPL_FS_DYNAMIC_SPEC");
         for (u32 i = 0; i < header.entry_count; ++i) {
             GplStageStateEntry entry{};
             ReadEntry(reader, entry);
+            if (dyn_fs_spec && entry.has_color_spec_constants) {
+                entry.has_color_spec_constants = false;
+                entry.color_spec_constants.fill(0u);
+            }
             const DedupKey dk = MakeDedupKey(entry);
             if (seen_.insert(dk).second) {
                 entries_.push_back(std::move(entry));
@@ -479,6 +490,10 @@ bool GplStateCache::SaveIfDirty(const std::filesystem::path& path, const GplStat
 }
 
 bool GplStateCache::RecordStageState(GplStageStateEntry entry) {
+    if (!bb_env_off("BB_GPL_FS_DYNAMIC_SPEC") && entry.has_color_spec_constants) {
+        entry.has_color_spec_constants = false;
+        entry.color_spec_constants.fill(0u);
+    }
     const DedupKey dk = MakeDedupKey(entry);
     std::lock_guard lock{mutex_};
     if (!seen_.insert(dk).second) {

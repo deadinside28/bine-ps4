@@ -34,6 +34,7 @@
 #include "render/driver_pcache.h"
 #include "render/shader_replace.h"
 #include "render/shader_v2.h"
+#include "render/v2_ready.h"
 #include "render/v2_ready_census.h"
 #include "render/v2_table.h"
 #include "vulkan/instance.h"
@@ -75,7 +76,13 @@ boost::container::static_vector<vk::DynamicState, 32> DynamicStates(const Instan
     if (GameVkDirect::DynamicTopologyEnabled()) {
         states.push_back(State::ePrimitiveTopology);
     }
-    if (GameVkDirect::StaticsExtEnabled()) {
+    if (Toggles::GplEds3Enabled() && instance.IsGplEds3Supported()) {
+        states.push_back(State::ePolygonModeEXT);
+        states.push_back(State::eDepthClampEnableEXT);
+        states.push_back(State::eDepthClipEnableEXT);
+        states.push_back(State::eDepthClipNegativeOneToOneEXT);
+        states.push_back(State::eProvokingVertexModeEXT);
+    } else if (GameVkDirect::DynamicDepthClipClampEnabled()) {
         if (instance.IsDynamicDepthClipEnableSupported()) {
             states.push_back(State::eDepthClipEnableEXT);
         }
@@ -511,7 +518,9 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     std::array<u32, Shader::AbiV2::SpecConstantCount> spec_values{};
     std::array<vk::SpecializationMapEntry, Shader::AbiV2::SpecConstantCount> spec_entries{};
     vk::SpecializationInfo fragment_spec{};
-    if ((v2_fragment || Shader::AbiV2::Enabled()) &&
+    const bool dyn_ready_fs_spec =
+        BbToggle::GplFsDynamicSpec() && UsesReady() && !IsMultiStageReady();
+    if (!dyn_ready_fs_spec && (v2_fragment || Shader::AbiV2::Enabled()) &&
         stages[u32(Shader::SwStage::Fragment)] &&
         stages[u32(Shader::SwStage::Fragment)]->mrt_mask != 0) {
         Shader::AbiV2::FillColorConstants(spec_values, key.color_buffers);
@@ -764,12 +773,12 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
                                    ? ready_module_stage_states[kVs]
                                    : v2_ready_stage_states[kVs];
     const u64 vs_gpl_hash = ShaderV2::StageHash(stages[kVs]->pgm_hash, kVs, vs_stage_state);
-    const bool statics_ext = GameVkDirect::StaticsExtEnabled();
+    const bool statics_ext = GameVkDirect::DynamicDepthClipClampEnabled();
     const bool dyn_neg_one =
         statics_ext && instance.IsDynamicDepthClipNegativeOneToOneSupported();
     const bool dyn_depth_clip = statics_ext && instance.IsDynamicDepthClipEnableSupported();
     const bool dyn_depth_clamp = statics_ext && instance.IsDynamicDepthClampEnableSupported();
-    const GplPreRasterKey pr_key{
+    GplPreRasterKey pr_key{
         .vs_hash = vs_gpl_hash,
         .layout = layout,
         .polygon_mode = GcnToVk::PolygonMode(key.polygon_mode),
@@ -786,6 +795,9 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
                 : (key.depth_clamp_enable &&
                    (!key.depth_clip_enable || instance.IsDepthClipEnableSupported())),
     };
+    if (gpl_manager.IsEds3PreRasterEnabled()) {
+        NormalizePreRasterKeyEds3(pr_key);
+    }
     const GplPreRasterDesc pr_desc{
         .vs_module = modules[kVs],
         .vs_subgroup_size = resolve_subgroup(vk::ShaderStageFlagBits::eVertex, kVs),
@@ -796,23 +808,27 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
                                    ? ready_module_stage_states[kFs]
                                    : v2_ready_stage_states[kFs];
     const u64 fs_gpl_hash = ShaderV2::StageHash(stages[kFs]->pgm_hash, kFs, fs_stage_state);
+    const bool dyn_fs_spec = BbToggle::GplFsDynamicSpec();
     GplFragmentShaderDesc fs_desc{
         .fs_module = modules[kFs],
         .fs_subgroup_size = resolve_subgroup(vk::ShaderStageFlagBits::eFragment, kFs),
     };
-    if (!bb_env_off("BB_GPL_CANONICAL_COLOR_SPEC")) {
-        Shader::AbiV2::FillCanonicalColorConstants(fs_desc.spec_values, key.color_buffers,
-                                                   u32(stages[kFs]->mrt_mask));
-    } else {
-        Shader::AbiV2::FillColorConstants(fs_desc.spec_values, key.color_buffers);
+    if (!dyn_fs_spec) {
+        if (!bb_env_off("BB_GPL_CANONICAL_COLOR_SPEC")) {
+            Shader::AbiV2::FillCanonicalColorConstants(fs_desc.spec_values, key.color_buffers,
+                                                       u32(stages[kFs]->mrt_mask));
+        } else {
+            Shader::AbiV2::FillColorConstants(fs_desc.spec_values, key.color_buffers);
+        }
     }
     const GplFragmentShaderKey fs_key{
         .fs_hash = fs_gpl_hash,
-        .color_spec_hash = GplManager::HashColorSpecConstants(fs_desc.spec_values),
+        .color_spec_hash = dyn_fs_spec ? 0ull
+                                       : GplManager::HashColorSpecConstants(fs_desc.spec_values),
         .layout = layout,
         .rasterization_samples = num_samples,
         .sample_shading_enable = static_cast<bool>(sdata.multisampling.sampleShadingEnable),
-        .has_spec_constants = true,
+        .has_spec_constants = !dyn_fs_spec,
     };
 
     // 4. Fragment Output key
@@ -898,6 +914,18 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     const vk::Pipeline pr_lib = gpl_manager.GetOrCreatePreRaster(pr_key, pr_desc, cache, &pr_miss);
     const vk::Pipeline fs_lib = gpl_manager.GetOrCreateFragmentShader(fs_key, fs_desc, cache, &fs_miss);
     const vk::Pipeline fo_lib = gpl_manager.GetOrCreateFragmentOutput(fo_key, fo_desc, cache, &fo_miss);
+    if ((pr_miss || fs_miss) && BbToggle::GplMissDiagEnabled()) [[unlikely]] {
+        const vk::PipelineLayout ready_pipe_layout = V2Ready::PipelineLayout();
+        if (pr_miss) {
+            ReportRuntimeGplPreRasterMiss(stages[kVs]->pgm_hash, vs_stage_state, pr_key,
+                                          pr_desc.vs_subgroup_size, ready_pipe_layout);
+        }
+        if (fs_miss) {
+            ReportRuntimeGplFragmentMiss(stages[kFs]->pgm_hash, fs_stage_state, fs_key,
+                                         fs_desc, u32(stages[kFs]->mrt_mask),
+                                         ready_pipe_layout);
+        }
+    }
 
     pipeline = gpl_manager.LinkFast(vi_lib, pr_lib, fs_lib, fo_lib, layout, cache);
     // A real vkCreateGraphicsPipelines link (the optimized-cache hit above returned early).

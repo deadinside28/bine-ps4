@@ -536,6 +536,159 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                     }
                 }
             }
+            if (program.type == 1u && program.code_offset >= 48u) {
+                const auto try_parse_vs_common = [&](size_t common_pos) -> bool {
+                    if (common_pos + 48u > program.code_offset) {
+                        return false;
+                    }
+                    u32 common_dw0 = 0;
+                    std::memcpy(&common_dw0, data.data() + common_pos, sizeof(common_dw0));
+                    if ((common_dw0 & 0x007FFFFFu) != program.length) {
+                        return false;
+                    }
+                    const u32 num_usage_slots = (common_dw0 >> 24) & 0xFFu;
+                    if (num_usage_slots > 64u) {
+                        return false;
+                    }
+                    u32 vs_regs[7]{};
+                    std::memcpy(vs_regs, data.data() + common_pos + 16u, sizeof(vs_regs));
+                    if (vs_regs[2] == 0u || ((vs_regs[3] >> 1) & 0x1Fu) > 16u) {
+                        return false;
+                    }
+                    if ((vs_regs[5] & 0xFFFF0000u) != 0u || (vs_regs[5] & 0xFu) == 0u ||
+                        (vs_regs[6] & 0xFFF00000u) != 0u) {
+                        return false;
+                    }
+                    const u8 num_in_sem = data[common_pos + 44u];
+                    const u8 num_exp_sem = data[common_pos + 45u];
+                    if (num_in_sem > 32u || num_exp_sem > 32u) {
+                        return false;
+                    }
+                    const size_t sem_off = common_pos + 48u + size_t(num_usage_slots) * 4u;
+                    const size_t sem_end = sem_off + size_t(num_in_sem) * 4u;
+                    if (sem_end > program.code_offset) {
+                        return false;
+                    }
+                    VsShaderMeta meta{};
+                    meta.spi_shader_pgm_rsrc1_vs = vs_regs[2];
+                    meta.spi_shader_pgm_rsrc2_vs = vs_regs[3];
+                    meta.spi_vs_out_config = vs_regs[4];
+                    meta.spi_shader_pos_format = vs_regs[5];
+                    meta.pa_cl_vs_out_cntl = vs_regs[6];
+                    meta.num_input_semantics = num_in_sem;
+                    for (u32 i = 0; i < num_in_sem; ++i) {
+                        const size_t p = sem_off + size_t(i) * 4u;
+                        const u8 sem = data[p + 0u];
+                        const u8 vgpr = data[p + 1u];
+                        const u8 elems = data[p + 2u];
+                        const u8 rsv = data[p + 3u];
+                        if (sem >= 32u || vgpr >= 252u || elems < 1u || elems > 4u || rsv != 0u) {
+                            return false;
+                        }
+                        meta.input_semantics[i] = {sem, vgpr, elems, rsv};
+                    }
+                    program.vs_meta = meta;
+                    program.has_vs_meta = true;
+                    return true;
+                };
+                const size_t scan_back = std::min<size_t>(program.code_offset, 1024u);
+                for (size_t back = 64u; back <= scan_back; back += 4u) {
+                    const size_t pos = program.code_offset - back;
+                    u32 magic = 0;
+                    std::memcpy(&magic, data.data() + pos, sizeof(magic));
+                    if (magic == 0x52444853u && data[pos + 6u] == 2u &&
+                        try_parse_vs_common(pos + 16u)) {
+                        break;
+                    }
+                }
+                if (!program.has_vs_meta) {
+                    for (size_t back = 48u; back <= scan_back; back += 4u) {
+                        if (try_parse_vs_common(program.code_offset - back)) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if (program.type == 0u && program.code_offset >= 68u) {
+                const auto try_parse_ps_common = [&](size_t common_pos, bool compact = false) {
+                    const size_t common_size = compact ? 8u : 16u;
+                    const size_t fixed_size = common_size + 52u;
+                    const size_t available = program.code_offset - common_pos;
+                    if (available < fixed_size) {
+                        return false;
+                    }
+                    u32 common_dw0 = 0;
+                    std::memcpy(&common_dw0, data.data() + common_pos, sizeof(common_dw0));
+                    const u32 shader_size = common_dw0 & 0x007FFFFFu;
+                    // Compact Shdr includes padding, usage data and OrbShdr in shader_size.
+                    if (compact ? shader_size != offset + BlockSize : shader_size != length) {
+                        return false;
+                    }
+                    const u32 num_usage_slots = common_dw0 >> 24;
+                    if (num_usage_slots > 64u || fixed_size + size_t(num_usage_slots) * 4u > available) {
+                        return false;
+                    }
+                    u32 ps_regs[12]{};
+                    std::memcpy(ps_regs, data.data() + common_pos + common_size, sizeof(ps_regs));
+                    if (compact && ps_regs[0] != available) {
+                        return false;
+                    }
+                    if (ps_regs[2] == 0u || ((ps_regs[3] >> 1) & 0x1Fu) > 16u) {
+                        return false;
+                    }
+                    if ((ps_regs[4] & ~0xFu) != 0u || (ps_regs[6] & ~0x7FFFu) != 0u ||
+                        (ps_regs[7] & ~0x7FFFu) != 0u || (ps_regs[8] & 0x3Fu) > 32u ||
+                        (ps_regs[9] & ~0x07330333u) != 0u) {
+                        return false;
+                    }
+                    for (u32 cb = 0; cb < 8u; ++cb) {
+                        if (((ps_regs[5] >> (cb * 4u)) & 0xFu) > 0xAu) {
+                            return false;
+                        }
+                    }
+                    PsShaderMeta meta{};
+                    meta.spi_shader_pgm_rsrc1_ps = ps_regs[2];
+                    meta.spi_shader_pgm_rsrc2_ps = ps_regs[3];
+                    meta.spi_shader_z_format = ps_regs[4];
+                    meta.spi_shader_col_format = ps_regs[5];
+                    meta.spi_ps_input_ena = ps_regs[6];
+                    meta.spi_ps_input_addr = ps_regs[7];
+                    meta.spi_ps_in_control = ps_regs[8];
+                    meta.spi_baryc_cntl = ps_regs[9];
+                    meta.db_shader_control = ps_regs[10];
+                    meta.cb_shader_mask = ps_regs[11];
+                    program.ps_meta = meta;
+                    program.has_ps_meta = true;
+                    return true;
+                };
+                const size_t scan_back = std::min<size_t>(program.code_offset, 1024u);
+                // Shdr stores the stage and header length in bytes 8 and 9. Require
+                // both that length and the relative PGM_LO offset to point to this code.
+                for (size_t back = 76u; back <= scan_back; back += 4u) {
+                    const size_t pos = program.code_offset - back;
+                    if (std::memcmp(data.data() + pos, "Shdr", 4) == 0 &&
+                        data[pos + 8u] == 2u && size_t(data[pos + 9u]) * 4u == back - 16u &&
+                        try_parse_ps_common(pos + 16u, true)) {
+                        return program;
+                    }
+                }
+                for (size_t back = 84u; back <= scan_back; back += 4u) {
+                    const size_t pos = program.code_offset - back;
+                    u32 magic = 0;
+                    std::memcpy(&magic, data.data() + pos, sizeof(magic));
+                    if (magic == 0x52444853u && data[pos + 6u] == 1u &&
+                        try_parse_ps_common(pos + 16u)) {
+                        break;
+                    }
+                }
+                if (!program.has_ps_meta) {
+                    for (size_t back = 68u; back <= scan_back; back += 4u) {
+                        if (try_parse_ps_common(program.code_offset - back)) {
+                            break;
+                        }
+                    }
+                }
+            }
             return program;
         }
     }

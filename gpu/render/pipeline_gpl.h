@@ -10,12 +10,16 @@
 #include <memory>
 #include <optional>
 #include <shared_mutex>
+#include <string>
+#include <vector>
 
 #include <bine/gpu_render_abi.h>
 #include <tsl/robin_map.h>
 
 #include "common/types.h"
 #include "render/gpl_cache_key.h"
+#include "render/shader_scanner.h"
+#include "shader/v2/spirv/spirv.h"
 #include "vulkan/vk_common.h"
 
 namespace Vulkan {
@@ -54,6 +58,14 @@ struct GplPreRasterKey {
 struct GplPreRasterKeyHash {
     std::size_t operator()(const GplPreRasterKey& key) const noexcept;
 };
+
+inline void NormalizePreRasterKeyEds3(GplPreRasterKey& key) noexcept {
+    key.polygon_mode = vk::PolygonMode::eFill;
+    key.provoking_vertex = vk::ProvokingVertexModeEXT::eFirstVertex;
+    key.negative_one_to_one = false;
+    key.depth_clip_enable = true;
+    key.depth_clamp_enable = false;
+}
 
 struct GplPreRasterDesc {
     vk::ShaderModule vs_module{};
@@ -164,6 +176,9 @@ public:
 
     [[nodiscard]] static bool IsEnabledByEnv() noexcept;
     [[nodiscard]] bool IsSupported() const noexcept;
+    [[nodiscard]] bool IsEds3PreRasterEnabled() const noexcept;
+    [[nodiscard]] static bool IsEds3PreRasterActive() noexcept;
+    static void SetEds3DeviceSupportedForTest(bool supported) noexcept;
     [[nodiscard]] bool RetainsLtoInfo() const noexcept { return retain_lto_; }
 
     [[nodiscard]] static u64 HashColorSpecConstants(
@@ -237,5 +252,46 @@ private:
     std::array<ValueShard<GplFragmentShaderKey, GplFragmentShaderKeyHash, u8>, NumShards>
         fs_known_shards_;
 };
+
+struct GplRuntimeStageDiag {
+    bool valid = false;
+    bool ready = false;
+    bool pulled = false;
+    bool needs_buffer_offsets = false;
+    u32 sw_stage = 0;
+    u32 subgroup_size = 64;
+    u32 num_buffers = 0;
+    u64 pgm_hash = 0;
+    u64 stage_state_hash = 0;
+    u64 buffer_formats_state = 0;
+    u64 table_formats_state = 0;
+    GcnV2::Spirv::FloatModes float_modes{};
+    GcnV2::Spirv::ReadyInfo ready_info{};
+    std::optional<GcnV2::Spirv::VertexStageInfo> vertex_info;
+    std::optional<GcnV2::Spirv::FragmentStageInfo> fragment_info;
+};
+
+void RecordGplRuntimeStageDiag(GplRuntimeStageDiag entry);
+[[nodiscard]] bool LookupGplRuntimeStageDiag(u64 pgm_hash, u32 sw_stage, u64 stage_state_hash,
+                                             GplRuntimeStageDiag& out);
+[[nodiscard]] std::string FormatGplPreRasterMissDiag(
+    u64 pgm_hash, u64 rt_stage_state, const GplPreRasterKey& pr_key,
+    std::optional<u32> rt_subgroup_size, vk::PipelineLayout expected_ready_layout,
+    const ShaderV2::ShaderScanner::DiagProgramRecord* scan_rec,
+    const GplRuntimeStageDiag* rt_diag);
+[[nodiscard]] std::string FormatGplFragmentMissDiag(
+    u64 pgm_hash, u64 rt_stage_state, const GplFragmentShaderKey& fs_key,
+    const GplFragmentShaderDesc& fs_desc, u32 active_mrt_mask,
+    vk::PipelineLayout expected_ready_layout,
+    const ShaderV2::ShaderScanner::DiagProgramRecord* scan_rec,
+    const GplRuntimeStageDiag* rt_diag);
+void ReportRuntimeGplPreRasterMiss(u64 pgm_hash, u64 rt_stage_state,
+                                   const GplPreRasterKey& pr_key,
+                                   std::optional<u32> rt_subgroup_size,
+                                   vk::PipelineLayout expected_ready_layout);
+void ReportRuntimeGplFragmentMiss(u64 pgm_hash, u64 rt_stage_state,
+                                  const GplFragmentShaderKey& fs_key,
+                                  const GplFragmentShaderDesc& fs_desc, u32 active_mrt_mask,
+                                  vk::PipelineLayout expected_ready_layout);
 
 } // namespace Vulkan

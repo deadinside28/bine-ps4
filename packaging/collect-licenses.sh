@@ -34,7 +34,7 @@ find_license_dir() {
     local kind=$1 dir candidate f ok
     local -a required
     case $kind in
-        bine) required=(LICENSE COPYING COPYING.LESSER NOTICE ADDITIONAL_TERMS.md AUTHORS.md) ;;
+        bine) required=(LICENSE NOTICE ADDITIONAL_TERMS.md AUTHORS.md) ;;
         bine-sdk) required=(LICENSE AUTHORS.md) ;;
         *) required=(LICENSE) ;;
     esac
@@ -46,6 +46,10 @@ find_license_dir() {
             for f in "${required[@]}"; do
                 [[ -f $candidate/$f ]] || { ok=0; break; }
             done
+            if [[ $kind == bine && ! -f $candidate/LICENSES/GPL-3.0-or-later.txt &&
+                  ( ! -f $candidate/COPYING || ! -f $candidate/COPYING.LESSER ) ]]; then
+                ok=0
+            fi
             if (( ok )); then
                 printf '%s\n' "$candidate"
                 return 0
@@ -86,7 +90,7 @@ copy_component() { # src dest file...
         [[ -f $src/$f ]] || { echo "collect-licenses: missing $src/$f" >&2; exit 1; }
         install -m644 -- "$src/$f" "$dest/$f"
     done
-    # The bine LICENSE points at the full GNU texts kept in COPYING and COPYING.LESSER.
+    # Older core checkouts keep both GNU texts in COPYING files.
     for f in "$src"/COPYING*; do
         [[ -f $f ]] && install -m644 -- "$f" "$dest/"
     done
@@ -96,10 +100,10 @@ copy_component() { # src dest file...
 copy_component "$core_dir" "$out/bine" LICENSE NOTICE ADDITIONAL_TERMS.md AUTHORS.md
 copy_component "$root" "$out/bine-ps4" LICENSE ADDITIONAL_TERMS.md NOTICE AUTHORS.md
 copy_component "$sdk_dir" "$out/bine-sdk" LICENSE AUTHORS.md
-for f in COPYING COPYING.LESSER; do
-    [[ -f $out/bine/$f ]] ||
-        echo "collect-licenses: warning: bine/LICENSE names $f, but it is absent" >&2
-done
+if [[ -f $core_dir/LICENSES/GPL-3.0-or-later.txt ]]; then
+    # Current core ships LGPL in LICENSE and GPL in LICENSES/.
+    install -Dm644 "$core_dir/LICENSES/GPL-3.0-or-later.txt" "$out/bine/LICENSES/GPL-3.0-or-later.txt"
+fi
 
 # Vendored components: component|SPDX licence|source root|path in source|name in THIRD_PARTY.
 # The fsr-vulkan tree is identical in bine and bine-ps4 today; both copies are listed so a

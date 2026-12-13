@@ -22,6 +22,36 @@ inline constexpr char Signature[] = "OrbShdr";
 inline constexpr u32 MovVccHi = 0xBEEB03FFu;
 inline constexpr u32 BlockSize = 28;
 
+struct VsInputSemanticMeta {
+    u8 semantic = 0;
+    u8 vgpr = 0;
+    u8 size_in_elements = 0;
+    u8 reserved = 0;
+};
+
+struct VsShaderMeta {
+    u32 spi_shader_pgm_rsrc1_vs = 0;
+    u32 spi_shader_pgm_rsrc2_vs = 0;
+    u32 spi_vs_out_config = 0;
+    u32 spi_shader_pos_format = 0;
+    u32 pa_cl_vs_out_cntl = 0;
+    u8 num_input_semantics = 0;
+    std::array<VsInputSemanticMeta, 32> input_semantics{};
+};
+
+struct PsShaderMeta {
+    u32 spi_shader_pgm_rsrc1_ps = 0;
+    u32 spi_shader_pgm_rsrc2_ps = 0;
+    u32 spi_shader_z_format = 0;
+    u32 spi_shader_col_format = 0;
+    u32 spi_ps_input_ena = 0;
+    u32 spi_ps_input_addr = 0;
+    u32 spi_ps_in_control = 0;
+    u32 spi_baryc_cntl = 0;
+    u32 db_shader_control = 0;
+    u32 cb_shader_mask = 0;
+};
+
 /// One program in a buffer: where its block and code are, and what the block says.
 struct Program {
     u64 hash = 0;
@@ -31,6 +61,10 @@ struct Program {
     u64 code_offset = 0;   ///< its first instruction in the scanned buffer
     std::array<u32, 3> compute_num_thread{64u, 1u, 1u};
     bool has_compute_num_thread = false;
+    bool has_vs_meta = false;
+    bool has_ps_meta = false;
+    VsShaderMeta vs_meta{};
+    PsShaderMeta ps_meta{};
 };
 
 /// The PS4 stage of an OrbShdr type (the mapping the caches' HwStage/SwStage agree with):

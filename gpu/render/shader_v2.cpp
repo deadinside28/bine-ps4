@@ -25,6 +25,7 @@
 #include "gcn/formats.h"
 #include "gcn/regs_raster.h"
 #include "common/hash.h"
+#include "platforms/ps4/render/stage_state_hash.h"
 #include "render/bindless.h"
 #include "render/game_vk_directory.h"
 #include "render/v2_frontend_cache.h"
@@ -681,7 +682,7 @@ u64 StageHash(u64 pgm_hash, u32 sw_stage, u64 stage_state) {
     // The old cache's stage hash is HashCombine(pgm_hash, permutation); the high salt keeps a
     // v2 module from ever matching an old permutation by accident. `stage_state` covers what a
     // vertex module's draw state adds (the fetch attributes and the epilogue flags).
-    return HashCombine(HashCombine(pgm_hash, 0x5632000000000000ull | u64(sw_stage)), stage_state);
+    return BinePs4::StageHashUtil::StageHash(pgm_hash, sw_stage, stage_state);
 }
 
 void NoteRefusal(std::string reason) {
@@ -1474,7 +1475,8 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     options.exports = vertex_info != nullptr ? &vertex_info->exports : nullptr;
     options.subgroup_size = subgroup_size;
     options.user_data_binding = user_data_binding;
-    options.formats = &format_fetcher;
+    options.formats =
+        (ready != nullptr && !bb_env_off("BB_GPL_UNIFY_SYNTH")) ? nullptr : &format_fetcher;
     options.geometry = geometry;
     options.vertex = vertex_info;
     options.fragment = fragment_class ? fragment_info : nullptr;
@@ -1656,7 +1658,7 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
     }
     const bool allow_dynamic_bda =
         (ready != nullptr && ready->dynamic_bda) ||
-        (ready == nullptr && !bb_env_off("BB_V2_GRAPHICS_DYNAMIC_BDA"));
+        (ready == nullptr && bb_env_on("BB_V2_GRAPHICS_DYNAMIC_BDA") != 0);
     const bool allow_dynamic_sampler =
         !bb_env_off("BB_V2_DYNAMIC_SAMPLER") && (ready == nullptr || ready->allow_images);
     if (!BindablePlan(translation.plan, buffer_offsets, stage, writable_on, result.reason,

@@ -445,7 +445,7 @@ Rasterizer::V2FlatBinding Rasterizer::PrepareV2Flat(const Shader::Info& stage, u
             if (binding.index != FlatRingIndex) {
                 continue;
             }
-            if (binding.direct != nullptr || binding.offset < RingInPlaceDirect) {
+            if (binding.direct != nullptr || binding.offset < RingSpecialMin) {
                 flat_ring = &binding;
             }
             break;
@@ -649,7 +649,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             }
             // The same rule as FindRingBinding: an entry a resolve worker left pending, or a
             // range stage A bound in place, is not a ring copy this fast path can bind.
-            if (binding.direct != nullptr || binding.offset < RingInPlaceDirect) {
+            if (binding.direct != nullptr || binding.offset < RingSpecialMin) {
                 ring_by_desc[binding.index] = &binding;
             }
         }
@@ -675,7 +675,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         // already put this draw's words in the constant ring (BB_V2_STAGEA_TABLES): bind them.
         const V2RootView root_view = FindV2Root(stage, root);
         if (root_view.binding != nullptr && root_view.binding->size >= bytes &&
-            root_view.binding->offset < RingInPlaceDirect) {
+            root_view.binding->offset < RingSpecialMin) {
             ctx.constant_table_infos.emplace_back(RingHandle(root_view.binding->ring),
                                                   root_view.binding->offset,
                                                   root_view.binding->size);
@@ -769,7 +769,7 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
             const V2RootView root_view = FindV2Root(stage, root);
             const bool root_staged = root_view.binding != nullptr &&
                                      root_view.binding->size >= table_size &&
-                                     root_view.binding->offset < RingInPlaceDirect &&
+                                     root_view.binding->offset < RingSpecialMin &&
                                      root_view.data != nullptr;
             const bool skip_v2_motion =
                 V2JitterShader::Enabled() &&

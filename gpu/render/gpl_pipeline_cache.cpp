@@ -9,7 +9,9 @@
 #include "common/elf_info.h"
 #include "common/path_util.h"
 #include "render/game_vk_state.h"
+#include "render/pipeline_gpl.h"
 #include "render/render_abi_loader.h"
+#include "shim/bbport_toggles.h"
 
 namespace Vulkan {
 
@@ -24,7 +26,10 @@ namespace {
     BineGpuGplCacheKey abi{};
     bine_gpu_gpl_cache_key_init(&abi);
     abi.v2_module_version = key.v2_module_version;
-    abi.header_flags = GameVkDirect::DynamicTopologyEnabled() ? 1u : 0u;
+    abi.header_flags =
+        (GameVkDirect::DynamicTopologyEnabled() ? BINE_GPU_GPL_CACHE_FLAG_DYNAMIC_TOPOLOGY : 0u) |
+        (GplManager::IsEds3PreRasterActive() ? BINE_GPU_GPL_CACHE_FLAG_EDS3_PRE_RASTER : 0u) |
+        (BbToggle::GplFsDynamicSpec() ? BINE_GPU_GPL_CACHE_FLAG_FS_DYNAMIC_SPEC : 0u);
     abi.translator_hash = key.translator_hash;
     abi.ready_flags = key.ready_flags;
     abi.game_scan_fingerprint = key.game_scan_fingerprint;
@@ -52,23 +57,29 @@ namespace {
     out.pr_key.negative_one_to_one = e.pr_key.negative_one_to_one ? 1u : 0u;
     out.pr_key.depth_clip_enable = e.pr_key.depth_clip_enable ? 1u : 0u;
     out.pr_key.depth_clamp_enable = e.pr_key.depth_clamp_enable ? 1u : 0u;
+    if (GplManager::IsEds3PreRasterActive()) {
+        bine_gpu_gpl_pre_raster_key_normalize_eds3(&out.pr_key);
+    }
 
     out.vs_pgm_hash = e.vs_pgm_hash;
     out.vs_stage_state_hash = e.vs_stage_state_hash;
     out.vs_subgroup_size = e.vs_subgroup_size;
     out.fs_subgroup_size = e.fs_subgroup_size;
 
+    const bool use_fs_spec = !BbToggle::GplFsDynamicSpec() && e.fs_key.has_spec_constants;
     out.fs_key.fs_hash = e.fs_key.fs_hash;
-    out.fs_key.color_spec_hash = e.fs_key.color_spec_hash;
+    out.fs_key.color_spec_hash = use_fs_spec ? e.fs_key.color_spec_hash : 0ull;
     out.fs_key.layout = nullptr;
     out.fs_key.rasterization_samples = static_cast<uint32_t>(e.fs_key.rasterization_samples);
     out.fs_key.sample_shading_enable = e.fs_key.sample_shading_enable ? 1u : 0u;
-    out.fs_key.has_spec_constants = e.fs_key.has_spec_constants ? 1u : 0u;
+    out.fs_key.has_spec_constants = use_fs_spec ? 1u : 0u;
 
     out.fs_pgm_hash = e.fs_pgm_hash;
     out.fs_stage_state_hash = e.fs_stage_state_hash;
-    for (u32 i = 0; i < ShaderV2::GplMaxSpecConstants; ++i) {
-        out.fs_spec_values[i] = e.fs_spec_values[i];
+    if (use_fs_spec) {
+        for (u32 i = 0; i < ShaderV2::GplMaxSpecConstants; ++i) {
+            out.fs_spec_values[i] = e.fs_spec_values[i];
+        }
     }
 
     out.fo_key.num_color_attachments = e.fo_key.num_color_attachments;
@@ -126,17 +137,20 @@ namespace {
     out.vs_subgroup_size = e.vs_subgroup_size;
     out.fs_subgroup_size = e.fs_subgroup_size;
 
+    const bool use_fs_spec = !BbToggle::GplFsDynamicSpec() && (e.fs_key.has_spec_constants != 0u);
     out.fs_key.fs_hash = e.fs_key.fs_hash;
-    out.fs_key.color_spec_hash = e.fs_key.color_spec_hash;
+    out.fs_key.color_spec_hash = use_fs_spec ? e.fs_key.color_spec_hash : 0ull;
     out.fs_key.rasterization_samples =
         static_cast<vk::SampleCountFlagBits>(e.fs_key.rasterization_samples);
     out.fs_key.sample_shading_enable = e.fs_key.sample_shading_enable != 0u;
-    out.fs_key.has_spec_constants = e.fs_key.has_spec_constants != 0u;
+    out.fs_key.has_spec_constants = use_fs_spec;
 
     out.fs_pgm_hash = e.fs_pgm_hash;
     out.fs_stage_state_hash = e.fs_stage_state_hash;
-    for (u32 i = 0; i < ShaderV2::GplMaxSpecConstants; ++i) {
-        out.fs_spec_values[i] = e.fs_spec_values[i];
+    if (use_fs_spec) {
+        for (u32 i = 0; i < ShaderV2::GplMaxSpecConstants; ++i) {
+            out.fs_spec_values[i] = e.fs_spec_values[i];
+        }
     }
 
     out.fo_key.num_color_attachments = e.fo_key.num_color_attachments;

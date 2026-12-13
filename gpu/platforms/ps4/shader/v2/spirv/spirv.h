@@ -198,9 +198,8 @@ struct ReadyGpuFlatPrepFlag {
     constexpr operator bool() const noexcept { return Enabled(); }
     explicit constexpr operator int() const noexcept { return Enabled() ? 1 : 0; }
 
-    /// ComputeGplStateReadyFlags shifts u64(ready.gpu_flat_prep) by 14: bit 0 lands on bit 14,
-    /// bit 10 lands on unused bit 24 (12-byte BDA push), and bit 16 lands on unused bit 30
-    /// (BB_GAME_VK_DIRECT_MULTI_DRAW gl_DrawID + Location 29 flat row varying; bits 15..29 are taken).
+    /// Legacy packed representation. ComputeGplStateReadyFlags now stores the three
+    /// fields individually at bits 14, 24 and 42 to avoid aliasing scene jitter.
     explicit operator u64() const noexcept {
         if (!Enabled()) {
             return 0ull;

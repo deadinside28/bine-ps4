@@ -195,6 +195,7 @@ void TestTaskAVertexDynamicBdaReadyAndNonReady() {
 
     // 1. Untyped dynamic V# on VS: Ready AND non-Ready V2 must both succeed and pass spvValidate!
     {
+        ScopedEnv dyn_bda{"BB_V2_GRAPHICS_DYNAMIC_BDA", "1"};
         const auto params = Shader::ShaderParams{std::span<const u32, 16>{ud},
                                                  std::span<const u32>{vs_untyped},
                                                  0xc31bd920ull};
@@ -231,6 +232,7 @@ void TestTaskAVertexDynamicBdaReadyAndNonReady() {
 
     // 2. Typed MTBUF dynamic V# on VS: Ready AND non-Ready V2 must both succeed!
     {
+        ScopedEnv dyn_bda{"BB_V2_GRAPHICS_DYNAMIC_BDA", "1"};
         const auto params = Shader::ShaderParams{std::span<const u32, 16>{ud},
                                                  std::span<const u32>{vs_typed},
                                                  0xd4b1af6aull};
