@@ -146,6 +146,58 @@ void WriteSyntheticOrbShdrFile(const std::filesystem::path& path, u32 orb_type, 
               static_cast<std::streamsize>(file_bytes.size()));
 }
 
+void TestCompactPsHeader() {
+    using namespace Vulkan::ShaderV2;
+    using namespace BbShaderScan;
+    // WQM preserves old VGPRs across masked writes. The only system input after
+    // the barycentric pair is an integer FrontFacing value at v2.
+    constexpr std::array<u32, 12> code{
+        MovVccHi, 5u, 0xBE80047Eu, 0xBEFE0A7Eu, // save EXEC, enter WQM
+        0xC8100000u, 0xC8110001u,              // interpolate into v4
+        0x36060481u, 0xBEFE0400u,              // v3 = v2 & 1, restore EXEC
+        0xF800080Fu, 0x04040304u, kEndPgm, kSNoop,
+    };
+    constexpr u32 code_pos = 16 + 64;
+    constexpr u32 trailer = code_pos + sizeof(code);
+    std::array<u8, trailer + BlockSize> bytes{};
+    const auto put = [&](size_t pos, u32 word) {
+        std::memcpy(bytes.data() + pos, &word, sizeof(word));
+    };
+    std::memcpy(bytes.data(), "Shdr", 4);
+    bytes[8] = 2;
+    bytes[9] = 16;
+    put(16, (1u << 24) | (sizeof(code) + BlockSize));
+    put(24, 64);
+    put(32, 0xc0081);
+    put(44, 4);
+    put(48, 0x1002);
+    put(52, 0x1002);
+    put(56, 1);
+    put(60, 1u << 24);
+    std::memcpy(bytes.data() + code_pos, code.data(), sizeof(code));
+    std::memcpy(bytes.data() + trailer, Signature, 7);
+    put(trailer + 8, (sizeof(code) - 4u) << 8);
+    auto ps = ParseProgram(bytes, trailer);
+    Expect(ps && ps->has_ps_meta, "compact PS with padded code and usage slot");
+    if (ps && ps->has_ps_meta) {
+        auto fe = V2FrontEndCache::Global().GetOrBuild(
+            0xBBBB0101ULL, GcnV2::Spirv::Stage::Fragment, 0, code);
+        Expect(fe && fe->front && fe->front->ok, "compact PS frontend");
+        if (fe && fe->front && fe->front->ok) {
+            const auto fs = SynthesizeCanonicalFragmentStageInfo(
+                *fe->front, MakeTestProfile(), &ps->ps_meta);
+            Expect(fs.persp_center && fs.front_face && fs.en_front_face && fs.front_face_all_bits,
+                   "compact PS preserves integer FrontFacing");
+            Expect(!fs.pos_x && !fs.pos_y && !fs.pos_z && !fs.pos_w &&
+                       !fs.en_pos_x && !fs.en_pos_y && !fs.en_pos_z && !fs.en_pos_w,
+                   "masked writes do not introduce FragCoord");
+        }
+    }
+    put(24, 60);
+    ps = ParseProgram(bytes, trailer);
+    Expect(ps && !ps->has_ps_meta, "reject compact header pointing at another program");
+}
+
 void TestGplStateCache(const std::filesystem::path& tmp_dir) {
     using namespace Vulkan::ShaderV2;
     const Shader::Profile profile = MakeTestProfile();
@@ -712,6 +764,7 @@ int main() {
     std::filesystem::remove_all(tmp_dir, ec);
     std::filesystem::create_directories(tmp_dir, ec);
 
+    TestCompactPsHeader();
     TestGplStateCache(tmp_dir);
     TestGplSpirvCacheAndStamp(tmp_dir);
     TestShaderScanner(tmp_dir);

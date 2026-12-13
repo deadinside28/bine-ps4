@@ -610,22 +610,29 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                 }
             }
             if (program.type == 0u && program.code_offset >= 68u) {
-                const auto try_parse_ps_common = [&](size_t common_pos) -> bool {
-                    if (common_pos + 68u > program.code_offset) {
+                const auto try_parse_ps_common = [&](size_t common_pos, bool compact = false) {
+                    const size_t common_size = compact ? 8u : 16u;
+                    const size_t fixed_size = common_size + 52u;
+                    const size_t available = program.code_offset - common_pos;
+                    if (available < fixed_size) {
                         return false;
                     }
                     u32 common_dw0 = 0;
                     std::memcpy(&common_dw0, data.data() + common_pos, sizeof(common_dw0));
-                    if ((common_dw0 & 0x007FFFFFu) != program.length) {
+                    const u32 shader_size = common_dw0 & 0x007FFFFFu;
+                    // Compact Shdr includes padding, usage data and OrbShdr in shader_size.
+                    if (compact ? shader_size != offset + BlockSize : shader_size != length) {
                         return false;
                     }
-                    const u32 num_usage_slots = (common_dw0 >> 24) & 0xFFu;
-                    if (num_usage_slots > 64u ||
-                        common_pos + 68u + size_t(num_usage_slots) * 4u > program.code_offset) {
+                    const u32 num_usage_slots = common_dw0 >> 24;
+                    if (num_usage_slots > 64u || fixed_size + size_t(num_usage_slots) * 4u > available) {
                         return false;
                     }
                     u32 ps_regs[12]{};
-                    std::memcpy(ps_regs, data.data() + common_pos + 16u, sizeof(ps_regs));
+                    std::memcpy(ps_regs, data.data() + common_pos + common_size, sizeof(ps_regs));
+                    if (compact && ps_regs[0] != available) {
+                        return false;
+                    }
                     if (ps_regs[2] == 0u || ((ps_regs[3] >> 1) & 0x1Fu) > 16u) {
                         return false;
                     }
@@ -655,6 +662,16 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                     return true;
                 };
                 const size_t scan_back = std::min<size_t>(program.code_offset, 1024u);
+                // Shdr stores the stage and header length in bytes 8 and 9. Require
+                // both that length and the relative PGM_LO offset to point to this code.
+                for (size_t back = 76u; back <= scan_back; back += 4u) {
+                    const size_t pos = program.code_offset - back;
+                    if (std::memcmp(data.data() + pos, "Shdr", 4) == 0 &&
+                        data[pos + 8u] == 2u && size_t(data[pos + 9u]) * 4u == back - 16u &&
+                        try_parse_ps_common(pos + 16u, true)) {
+                        return program;
+                    }
+                }
                 for (size_t back = 84u; back <= scan_back; back += 4u) {
                     const size_t pos = program.code_offset - back;
                     u32 magic = 0;
