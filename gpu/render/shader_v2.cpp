@@ -1474,7 +1474,8 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     options.exports = vertex_info != nullptr ? &vertex_info->exports : nullptr;
     options.subgroup_size = subgroup_size;
     options.user_data_binding = user_data_binding;
-    options.formats = &format_fetcher;
+    options.formats =
+        (ready != nullptr && !bb_env_off("BB_GPL_UNIFY_SYNTH")) ? nullptr : &format_fetcher;
     options.geometry = geometry;
     options.vertex = vertex_info;
     options.fragment = fragment_class ? fragment_info : nullptr;

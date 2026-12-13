@@ -235,6 +235,7 @@ enum class StaticsMismatchKind : u32 {
 
 [[nodiscard]] inline bool StaticsMaskEnabled() noexcept;
 [[nodiscard]] inline bool StaticsExtEnabled() noexcept;
+[[nodiscard]] inline bool DynamicDepthClipClampEnabled() noexcept;
 [[nodiscard]] inline bool ExecHashExtEnabled() noexcept;
 [[nodiscard]] inline bool UnusedDepthMatchEnabled() noexcept {
     static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_UNUSED_DEPTH_MATCH");
@@ -534,6 +535,12 @@ void SetDepthMaskOverrideForTest(int mode) noexcept;
     // Default on with BB_GAME_VK_DIRECT (24.11 combined check); =0 restores the full compare.
     static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_STATICS_MASK");
     return enabled;
+}
+[[nodiscard]] inline bool DynamicDepthClipClampEnabled() noexcept {
+    if (StaticsExtEnabled()) {
+        return true;
+    }
+    return bb_gpl_precompile_enabled() != 0 && !bb_env_off("BB_GPL_UNIFY_SYNTH");
 }
 [[nodiscard]] inline bool StaticsExtEnabled() noexcept {
     static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_STATICS_EXT");

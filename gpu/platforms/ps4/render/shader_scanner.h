@@ -11,6 +11,8 @@
 #include <atomic>
 #include <filesystem>
 #include <functional>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "platform/ps4_core_api.h"
@@ -160,6 +162,40 @@ public:
     /// Background low-priority warming of remaining cached SPIR-V stage libraries.
     static void WarmStageLibraries(const PrecompileOptions& options,
                                    std::vector<SpirvCacheItem> items);
+
+    struct DiagVariantRecord {
+        u64 stage_state_hash = 0;
+        u64 stage_gpl_hash = 0;
+        u32 subgroup_size = 64;
+        u32 num_buffers = 0;
+        bool sample_shading_enable = false;
+        bool stage_lib_compiled = false;
+        bool from_warm_cache = false;
+        bool has_stage_info = false;
+        GcnV2::Spirv::FloatModes float_modes{};
+        GcnV2::Spirv::ReadyInfo ready_info{};
+        std::optional<GcnV2::Spirv::VertexStageInfo> vertex_info;
+        std::optional<GcnV2::Spirv::FragmentStageInfo> fragment_info;
+        std::vector<u64> color_spec_hashes;
+    };
+
+    struct DiagProgramRecord {
+        bool scanned = false;
+        bool frontend_ok = false;
+        bool compile_spirv_enabled = false;
+        bool compile_stage_libraries = false;
+        bool warm_cache_run = false;
+        u32 orb_type = 0;
+        u64 ready_layout_handle = 0;
+        std::string refusal_reason;
+        std::vector<DiagVariantRecord> variants;
+    };
+
+    [[nodiscard]] static bool HasCompletedPrecompile() noexcept;
+    [[nodiscard]] static bool IsPrecompileInProgress() noexcept;
+    [[nodiscard]] static bool LookupDiagProgram(u64 pgm_hash, u32 sw_stage,
+                                                DiagProgramRecord& out);
+    static void ResetDiagRecords();
 };
 
 } // namespace Vulkan::ShaderV2

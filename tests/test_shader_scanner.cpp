@@ -25,6 +25,7 @@
 #include "render/pipeline_gpl.h"
 #include "render/shader_scan.h"
 #include "render/shader_scanner.h"
+#include "render/stage_info_serdes.h"
 #include "render/shader_v2.h"
 #include "render/v2_float_modes.h"
 #include "render/v2_frontend_cache.h"
@@ -207,7 +208,9 @@ void TestGplStateCache(const std::filesystem::path& tmp_dir) {
     if (!ps_list.empty()) {
         Expect(ps_list[0].has_fragment && ps_list[0].fragment.persp_center,
                "Loaded PS FragmentStageInfo preserved");
-        Expect(ps_list[0].has_color_spec_constants && ps_list[0].color_spec_constants[0] == 42u,
+        Expect(bb_env_off("BB_GPL_FS_DYNAMIC_SPEC")
+                   ? ps_list[0].has_color_spec_constants && ps_list[0].color_spec_constants[0] == 42u
+                   : !ps_list[0].has_color_spec_constants,
                "Loaded PS color_spec_constants preserved");
     }
 
@@ -342,7 +345,7 @@ void TestShaderScanner(const std::filesystem::path& tmp_dir) {
     ExpectEq(run1.frontend_warmed, 4, "Run1 warmed 4 FrontEnd entries");
     const bool fragment_motion =
         bb_env_on("BB_PRECOMPILE_MOTION_VARIANTS") && !bb_env_on("BB_V2_REFUSE_FS_MOTION");
-    ExpectEq(run1.spirv_compiled, fragment_motion ? 5 : 4,
+    ExpectEq(run1.spirv_compiled, 4 + int(fragment_motion) + int(!bb_env_off("BB_GPL_UNIFY_SYNTH")),
              "Run1 compiled the base modules and the enabled fragment motion variant");
     ExpectEq(run1.compute_compiled, 1, "Run1 compiled 1 CS module");
     ExpectEq(run1.gpl_states_loaded, 0, "Run1 loaded 0 gpl_states.bin entries");
@@ -517,7 +520,9 @@ void TestGplSpirvCacheAndStamp(const std::filesystem::path& tmp_dir) {
         ExpectEq(loaded[0].spirv.size(), 4, "Loaded VS spirv size");
         ExpectEq(loaded[1].stage, GplSpirvCacheEntry::StageFragment, "Loaded PS stage");
         Expect(loaded[1].sample_shading_enable, "Loaded PS sample_shading_enable");
-        Expect(loaded[1].has_spec_constants && loaded[1].spec_values[0] == 99u,
+        Expect(bb_env_off("BB_GPL_FS_DYNAMIC_SPEC")
+                   ? loaded[1].has_spec_constants && loaded[1].spec_values[0] == 99u
+                   : !loaded[1].has_spec_constants,
                "Loaded PS spec_values preserved");
         ExpectEq(loaded[2].stage, GplSpirvCacheEntry::StageCompute, "Loaded CS stage");
         ExpectEq(loaded[2].spirv.size(), 6, "Loaded CS spirv size");
@@ -535,6 +540,66 @@ void TestGplSpirvCacheAndStamp(const std::filesystem::path& tmp_dir) {
     bad_hash.translator_hash ^= 1ULL;
     Expect(!GplSpirvCache::IsHeaderValid(spirv_path, bad_hash),
            "IsHeaderValid false on translator_hash mismatch");
+}
+
+void TestGplMissDiagLedger(const std::filesystem::path& tmp_dir) {
+    using namespace Vulkan::ShaderV2;
+    setenv("BB_GPL_MISS_DIAG", "1", 1);
+    ShaderScanner::ResetDiagRecords();
+
+    const std::filesystem::path game_dir = tmp_dir / "diag_game";
+    std::filesystem::create_directories(game_dir);
+    WriteSyntheticOrbShdrFile(game_dir / "diag_vs.sb", 1u, 0xD1A60001ULL, kFullscreenVsCode);
+    WriteSyntheticOrbShdrFile(game_dir / "diag_ps.sb", 0u, 0xD1A60002ULL, kFragmentPsCode);
+    const Shader::Profile profile = MakeTestProfile();
+    PrecompileOptions opts{};
+    opts.game_dir = game_dir;
+    opts.profile = &profile;
+    opts.load_gpl_states = false;
+    opts.use_spirv_cache = false;
+    opts.compile_spirv = true;
+    opts.compile_stage_libraries = false;
+    opts.num_threads = 1;
+    const PrecompileStats st = ShaderScanner::RunStartupPrecompile(opts);
+    Expect(st.ran && ShaderScanner::HasCompletedPrecompile(),
+           "BB_GPL_MISS_DIAG marks precompile completed");
+    Expect(!ShaderScanner::IsPrecompileInProgress(),
+           "BB_GPL_MISS_DIAG clears in-progress flag after RunStartupPrecompile");
+
+    ShaderScanner::DiagProgramRecord vs_rec{};
+    Expect(ShaderScanner::LookupDiagProgram(0xD1A60001ULL, u32(Shader::SwStage::Vertex), vs_rec),
+           "BB_GPL_MISS_DIAG recorded scanned VS program");
+    Expect(vs_rec.scanned && vs_rec.frontend_ok && !vs_rec.variants.empty(),
+           "BB_GPL_MISS_DIAG recorded VS variant");
+
+    ShaderScanner::DiagProgramRecord missing_rec{};
+    Expect(!ShaderScanner::LookupDiagProgram(0x99999999ULL, u32(Shader::SwStage::Vertex),
+                                             missing_rec),
+           "BB_GPL_MISS_DIAG returns false for unscanned hash");
+
+    Vulkan::GplPreRasterKey pr_key{};
+    pr_key.vs_hash = 0x1234ULL;
+    const std::string not_scanned_msg = Vulkan::FormatGplPreRasterMissDiag(
+        0x99999999ULL, 0x1111ULL, pr_key, 64u, vk::PipelineLayout{}, nullptr, nullptr);
+    Expect(not_scanned_msg.find("NOT_SCANNED") != std::string::npos,
+           "FormatGplPreRasterMissDiag reports NOT_SCANNED");
+
+    Vulkan::GplRuntimeStageDiag rt_vs_diag{};
+    rt_vs_diag.valid = true;
+    rt_vs_diag.ready = true;
+    rt_vs_diag.subgroup_size = vs_rec.variants[0].subgroup_size;
+    rt_vs_diag.num_buffers = vs_rec.variants[0].num_buffers;
+    rt_vs_diag.float_modes = vs_rec.variants[0].float_modes;
+    rt_vs_diag.ready_info = vs_rec.variants[0].ready_info;
+    rt_vs_diag.vertex_info = *vs_rec.variants[0].vertex_info;
+    rt_vs_diag.vertex_info->clip_disabled = !rt_vs_diag.vertex_info->clip_disabled;
+    const std::string diff_msg = Vulkan::FormatGplPreRasterMissDiag(
+        0xD1A60001ULL, 0x2222ULL, pr_key, 64u, vk::PipelineLayout{}, &vs_rec, &rt_vs_diag);
+    Expect(diff_msg.find("clip_disabled") != std::string::npos,
+           "FormatGplPreRasterMissDiag reports exact VertexStageInfo field diff");
+
+    unsetenv("BB_GPL_MISS_DIAG");
+    ShaderScanner::ResetDiagRecords();
 }
 
 void TestPrecompileDefaultsAndStageHashParity() {
@@ -594,6 +659,36 @@ void TestPrecompileDefaultsAndStageHashParity() {
 
             ExpectEq(scanner_sh, runtime_sh,
                      "ShaderScanner stage_state_hash matches V2Ready::StageState");
+
+            // Non-zero RADV FloatModes (0x201) + non-zero buffer count parity:
+            GcnV2::Spirv::FloatModes radv_modes{};
+            radv_modes.denorm_flush32 = true;
+            radv_modes.signed_zero_inf_nan32 = true;
+            radv_modes.denorm_preserve16 = true;
+            constexpr u32 num_buffers = 5u;
+            const u32 fp_bits = BinePs4::StageInfoSerdes::PackFloatModeFlags(radv_modes);
+            const u32 packed = u32(needs_buf_off) | ((fp_bits & 0x7FFFu) << 1) |
+                               ((num_buffers & 0xFFFFu) << 16);
+            const u64 unified_scanner_sh = ready_ops->ready_stage_state_hash(
+                base_sh, pgm_hash, u32(sw_stage), subgroup_size, page_shift,
+                allow_images ? 1 : 0, verify ? 1 : 0, scene_mip_bias ? 1 : 0,
+                multistage ? 1 : 0, flat_only ? 1 : 0, static_cast<int32_t>(packed));
+            u64 unified_rt_state = base_sh;
+            unified_rt_state ^= needs_buf_off ? (1ull << 63) : 0ull;
+            unified_rt_state =
+                HashCombine(unified_rt_state, Vulkan::ShaderV2::FloatModesHash(radv_modes));
+            unified_rt_state = HashCombine(unified_rt_state, u64(num_buffers));
+            unified_rt_state = HashCombine(unified_rt_state, 0ull);
+            if (sw_stage == Shader::SwStage::Fragment) {
+                unified_rt_state =
+                    Vulkan::ShaderV2::BindlessStageStateForFragment(pgm_hash, unified_rt_state);
+            }
+            unified_rt_state = HashCombine(unified_rt_state, u64(subgroup_size));
+            const u64 unified_rt_sh = Vulkan::V2Ready::StageState(
+                unified_rt_state, page_shift, allow_images, verify, scene_mip_bias, multistage,
+                flat_only);
+            ExpectEq(unified_scanner_sh, unified_rt_sh,
+                     "Unified RdyStageStateHash matches runtime FloatModes + BufferFormatsState");
         }
     }
 }
@@ -615,6 +710,7 @@ int main() {
     TestGplStateCache(tmp_dir);
     TestGplSpirvCacheAndStamp(tmp_dir);
     TestShaderScanner(tmp_dir);
+    TestGplMissDiagLedger(tmp_dir);
     TestPrecompileDefaultsAndStageHashParity();
 
     std::filesystem::remove_all(tmp_dir, ec);

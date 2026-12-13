@@ -2279,9 +2279,14 @@ void Ps4SpirvContext::DeclareFunctions() {
                         module_.OpFunction(u32_type, spv::FunctionControlMask::Inline, fn_type);
                     module_.Name(fb_fn, "ready_dyn_color_fb_mrt" + std::to_string(cb));
                     module_.AddLabel(module_.OpLabel());
-                    const Sirit::Id row_word = ReadyRowWord(
-                        ::Shader::AbiV2::ReadyGpuRowClipPlanesOffset(false) +
-                        (::Shader::AbiV2::DynamicColorSpecRowClipDwordBase + cb) * sizeof(u32));
+                    // The fallback function cannot load main's Function-local row variable.
+                    const auto row = ReadyRowBdaInline();
+                    const auto offset = ::Shader::AbiV2::ReadyGpuRowClipPlanesOffset(false) +
+                        (::Shader::AbiV2::DynamicColorSpecRowClipDwordBase + cb) * sizeof(u32);
+                    const auto address = module_.OpSelect(
+                        T(Basic::U64), module_.OpINotEqual(b1, row, ConstU64(0)),
+                        module_.OpIAdd(T(Basic::U64), row, ConstU64(offset)), ReadyZeroBda());
+                    const auto row_word = ReadyBdaLoad(u32_type, address, 4u);
                     module_.OpReturnValue(row_word);
                     module_.OpFunctionEnd();
 

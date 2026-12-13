@@ -111,7 +111,7 @@ const std::array<u32, 7> kFetchVsCode{
     0x34101082u, // V_LSHLREV_B32 v8, 2, v8
     0x7E000304u, // V_MOV_B32 v0, v4
     0xF80008CFu, // EXP POS0, en=0xF, done=1
-    0x00000000u, // v0, v0, v0, v0
+    0x00000800u, // v0, v8, v0, v0 (keep v8 live through EXP)
     kEndPgm,
 };
 
@@ -293,6 +293,67 @@ void TestStageSynth() {
             Expect(compiled.fragment_info->inputs[1].is_flat, "Flat PS input[1] is_flat");
         }
         ValidateSpirv(compiled.spirv, "FragmentFlatPS");
+    }
+
+    // 5b. Gnmx VsShader VertexInputSemantic non-4-aligned + instanced v1 step_rate_0 == 1
+    {
+        const std::array<u32, 7> kInstancedPackedVs{
+            0xBE822100u, // S_SWAPPC_B64 s[2:3], s[0:1]
+            0x06080304u, // V_ADD_F32 v4, v4, v1 (VOP2 op=3)
+            0x06080F04u, // V_ADD_F32 v4, v4, v7 (VOP2 op=3)
+            0x7E000304u, // V_MOV_B32 v0, v4
+            0xF80008CFu, // EXP POS0, en=0xF, done=1
+            0x00000000u,
+            kEndPgm,
+        };
+        auto fe = V2FrontEndCache::Global().GetOrBuild(
+            0xAAA9ull, GcnV2::Spirv::Stage::Vertex, 64, kInstancedPackedVs);
+        Expect(fe && fe->front && fe->front->ok, "Instanced packed VS FrontEnd ok");
+        BbShaderScan::VsShaderMeta vs_meta{};
+        vs_meta.spi_shader_pgm_rsrc1_vs = (1u << 24) | 0x000C0001u;
+        vs_meta.spi_shader_pos_format = 0x4u;
+        vs_meta.num_input_semantics = 2u;
+        vs_meta.input_semantics[0] = {0u, 4u, 3u, 0u};
+        vs_meta.input_semantics[1] = {2u, 7u, 2u, 0u};
+        const auto vs_info =
+            SynthesizeCanonicalVertexStageInfo(*fe->front, profile, false, &vs_meta);
+        ExpectEq(vs_info.num_input_vgprs, 1u, "Instanced VS num_input_vgprs == 1");
+        ExpectEq(vs_info.step_rate_0, 1u, "Instanced VS step_rate_0 == 1");
+        ExpectEq(vs_info.step_rate_1, 0u, "Instanced VS step_rate_1 == 0");
+        ExpectEq(vs_info.attributes.size(), 2u, "Gnmx VS synthesized 2 non-aligned attrs");
+        if (vs_info.attributes.size() == 2u) {
+            ExpectEq(vs_info.attributes[0].location, 0u, "attr0 loc == 0");
+            ExpectEq(vs_info.attributes[0].dest_vgpr, 4u, "attr0 vgpr == 4");
+            ExpectEq(vs_info.attributes[1].location, 2u, "attr1 loc == 2");
+            ExpectEq(vs_info.attributes[1].dest_vgpr, 7u, "attr1 vgpr == 7");
+        }
+        const auto compiled = TryCompileCanonicalStageSpirv(
+            *fe, profile, ready, std::nullopt, &vs_meta, nullptr, false);
+        Expect(compiled.ok, "Gnmx instanced packed VS compiles to SPIR-V");
+        ValidateSpirv(compiled.spirv, "GnmxInstancedPackedVS");
+    }
+
+    // 5c. PS FrontFacing default front_face_all_bits == false + FP16 color spec helper
+    {
+        const std::array<u32, 6> kFrontFacePs{
+            0xC8100000u, // V_INTERP_P1_F32 v4, v0, attr0.x
+            0xC8110001u, // V_INTERP_P2_F32 v4, v1, attr0.x
+            0x36060481u, // V_AND_B32 v3, 1, v2 (vsrc1=v2 => 2<<9 = 0x400; wait: 2<<9=0x400, src0=0x81 => 0x0481; export v3!)
+            0xF800080Fu, // EXP MRT0, en=0xF, done=1
+            0x04040304u, // v4, v3, v4, v4 so v3 is live!
+            kEndPgm,
+        };
+        auto fe = V2FrontEndCache::Global().GetOrBuild(
+            0xBBB9ull, GcnV2::Spirv::Stage::Fragment, 64, kFrontFacePs);
+        Expect(fe && fe->front && fe->front->ok, "FrontFace PS FrontEnd ok");
+        const auto fs_info = SynthesizeCanonicalFragmentStageInfo(*fe->front, profile);
+        Expect(fs_info.front_face && fs_info.en_front_face, "PS detected FrontFacing");
+        Expect(!fs_info.front_face_all_bits,
+               "PS front_face_all_bits defaults to false matching PS4 SPI_BARYC_CNTL");
+        ExpectEq(SynthesizeFragmentActiveMrtMask(*fe->front), 1u, "Active MRT mask == 0x1");
+        const auto fp16_specs = MakeCanonicalMrtColorSpecConstants(1u, 0u, false);
+        ExpectEq(fp16_specs[Shader::AbiV2::ColorExportFormatSpecId(0)], 4u,
+                 "FP16 canonical MRT0 export format == 4 (16_ABGR)");
     }
 
     // 6. CS with LDS

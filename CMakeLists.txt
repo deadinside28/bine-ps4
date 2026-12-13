@@ -966,6 +966,16 @@ if (_bine_ps4_full_engine)
     target_link_libraries(shader-scanner-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME shader-scanner-test COMMAND shader-scanner-test)
 
+    add_executable(v2-stage-synth-test
+        tests/test_v2_stage_synth.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(v2-stage-synth-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(v2-stage-synth-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(v2-stage-synth-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME v2-stage-synth-test COMMAND v2-stage-synth-test)
+
     add_executable(upscale-adapter-test
         tests/test_upscale_adapter.cpp
         tests/test_gpu_runtime_stubs.cpp)

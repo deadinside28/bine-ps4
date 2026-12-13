@@ -34,6 +34,7 @@
 #include "render/driver_pcache.h"
 #include "render/shader_replace.h"
 #include "render/shader_v2.h"
+#include "render/v2_ready.h"
 #include "render/v2_ready_census.h"
 #include "render/v2_table.h"
 #include "vulkan/instance.h"
@@ -81,7 +82,7 @@ boost::container::static_vector<vk::DynamicState, 32> DynamicStates(const Instan
         states.push_back(State::eDepthClipEnableEXT);
         states.push_back(State::eDepthClipNegativeOneToOneEXT);
         states.push_back(State::eProvokingVertexModeEXT);
-    } else if (GameVkDirect::StaticsExtEnabled()) {
+    } else if (GameVkDirect::DynamicDepthClipClampEnabled()) {
         if (instance.IsDynamicDepthClipEnableSupported()) {
             states.push_back(State::eDepthClipEnableEXT);
         }
@@ -736,7 +737,7 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
                                    ? ready_module_stage_states[kVs]
                                    : v2_ready_stage_states[kVs];
     const u64 vs_gpl_hash = ShaderV2::StageHash(stages[kVs]->pgm_hash, kVs, vs_stage_state);
-    const bool statics_ext = GameVkDirect::StaticsExtEnabled();
+    const bool statics_ext = GameVkDirect::DynamicDepthClipClampEnabled();
     const bool dyn_neg_one =
         statics_ext && instance.IsDynamicDepthClipNegativeOneToOneSupported();
     const bool dyn_depth_clip = statics_ext && instance.IsDynamicDepthClipEnableSupported();
@@ -869,6 +870,18 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     const vk::Pipeline pr_lib = gpl_manager.GetOrCreatePreRaster(pr_key, pr_desc, cache, &pr_miss);
     const vk::Pipeline fs_lib = gpl_manager.GetOrCreateFragmentShader(fs_key, fs_desc, cache, &fs_miss);
     const vk::Pipeline fo_lib = gpl_manager.GetOrCreateFragmentOutput(fo_key, fo_desc, cache, &fo_miss);
+    if ((pr_miss || fs_miss) && BbToggle::GplMissDiagEnabled()) [[unlikely]] {
+        const vk::PipelineLayout ready_pipe_layout = V2Ready::PipelineLayout();
+        if (pr_miss) {
+            ReportRuntimeGplPreRasterMiss(stages[kVs]->pgm_hash, vs_stage_state, pr_key,
+                                          pr_desc.vs_subgroup_size, ready_pipe_layout);
+        }
+        if (fs_miss) {
+            ReportRuntimeGplFragmentMiss(stages[kFs]->pgm_hash, fs_stage_state, fs_key,
+                                         fs_desc, u32(stages[kFs]->mrt_mask),
+                                         ready_pipe_layout);
+        }
+    }
 
     pipeline = gpl_manager.LinkFast(vi_lib, pr_lib, fs_lib, fo_lib, layout, cache);
     // A real vkCreateGraphicsPipelines link (the optimized-cache hit above returned early).

@@ -458,14 +458,17 @@ RecordKey Build(const BbGnmShadow::PassDraw& draw) {
     const auto clipper = FromWord<Gcn::ClipperControl>(draw.raster[0]);
     const auto polygon = FromWord<Gcn::PolygonControl>(draw.raster[1]);
     const bool ext = GameVkDirect::StaticsExtEnabled();
+    const bool depth_dyn_ext = GameVkDirect::DynamicDepthClipClampEnabled();
     const auto& caps = GameVkDirect::GetDynamicDeviceCaps();
-    out.key.depth_clamp_enable =
-        (ext && caps.dynamic_depth_clamp_enable) ? false : !depth_override.disable_viewport_clamp;
-    out.key.depth_clip_enable =
-        (ext && caps.dynamic_depth_clip_enable) ? false : clipper.ZclipEnable();
-    out.key.clip_space =
-        (ext && caps.dynamic_depth_clip_negative_one_to_one) ? Gcn::ClipSpace::ZeroToW
-                                                             : clipper.clip_space;
+    out.key.depth_clamp_enable = (depth_dyn_ext && caps.dynamic_depth_clamp_enable)
+                                     ? false
+                                     : !depth_override.disable_viewport_clamp;
+    out.key.depth_clip_enable = (depth_dyn_ext && caps.dynamic_depth_clip_enable)
+                                    ? false
+                                    : clipper.ZclipEnable();
+    out.key.clip_space = (depth_dyn_ext && caps.dynamic_depth_clip_negative_one_to_one)
+                             ? Gcn::ClipSpace::ZeroToW
+                             : clipper.clip_space;
     out.key.provoking_vtx_last = polygon.provoking_vtx_last;
     out.key.polygon_mode = polygon.PolyMode();
     out.key.prim_type = Gcn::PrimitiveType(draw.primitive);

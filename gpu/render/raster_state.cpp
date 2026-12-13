@@ -268,7 +268,7 @@ void Rasterizer::UpdateDynamicStateWithoutMasks(const bool is_indexed,
 }
 
 void Rasterizer::CommitDynamicState() const {
-    const bool ext = GameVkDirect::StaticsExtEnabled();
+    const bool ext = GameVkDirect::DynamicDepthClipClampEnabled();
     const bool clip_en = ext && instance.IsDynamicDepthClipEnableSupported();
     const bool clip_neg = ext && instance.IsDynamicDepthClipNegativeOneToOneSupported();
     const bool clamp_en = ext && instance.IsDynamicDepthClampEnableSupported();
@@ -527,7 +527,7 @@ void Rasterizer::UpdateRasterizationState() const {
     const auto& regs = Regs();
     auto& dynamic_state = scheduler.GetDynamicState();
     dynamic_state.SetLineWidth(regs.line_control.Width());
-    if (GameVkDirect::StaticsExtEnabled()) {
+    if (GameVkDirect::DynamicDepthClipClampEnabled()) {
         const bool depth_clip = regs.clipper_control.ZclipEnable();
         dynamic_state.SetDepthClipEnabled(depth_clip);
         dynamic_state.SetDepthClipNegativeOneToOne(

@@ -48,6 +48,7 @@ using DynamicStateBlockMask = std::bitset<Gcn::RegDirty::NumBlocks>;
     mark(regs.primitive_restart_index);
     // Depth, stencil and depth bias (UpdateDepthStencilState).
     mark(regs.depth_render_control);
+    mark(regs.depth_render_override);
     mark(regs.depth_buffer);
     mark(regs.depth_bounds_min);
     mark(regs.depth_bounds_max);
