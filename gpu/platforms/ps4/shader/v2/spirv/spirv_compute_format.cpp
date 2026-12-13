@@ -72,21 +72,25 @@ bool Ps4SpirvContext::EmitComputeFormattedLoad(const Ir::Inst& inst, const Ir::M
     const Sirit::Id is_sscaled = eq_u32(nfmt, kNfmtSscaled);
     const Sirit::Id is_float = eq_u32(nfmt, kNfmtFloat);
 
+    const auto f32_to_u32 = [&](Sirit::Id v) { return module_.OpBitcast(u32_t, v); };
+    const auto u32_to_i32 = [&](Sirit::Id v) { return module_.OpBitcast(i32_t, v); };
+    const auto u32_to_f32 = [&](Sirit::Id v) { return module_.OpBitcast(f32_t, v); };
+
     // Decode a single N-bit field from `word` at `bit_off` according to runtime `nfmt`.
     const auto decode_8 = [&](Sirit::Id word, u32 idx) -> Sirit::Id {
         const Sirit::Id uval = module_.OpBitFieldUExtract(u32_t, word, ConstU32(idx * 8u), ConstU32(8u));
         const Sirit::Id sval = module_.OpBitcast(
-            u32_t, module_.OpBitFieldSExtract(i32_t, AsI32(word), ConstU32(idx * 8u), ConstU32(8u)));
+            u32_t, module_.OpBitFieldSExtract(i32_t, u32_to_i32(word), ConstU32(idx * 8u), ConstU32(8u)));
         const Sirit::Id unorm_v = module_.OpCompositeExtract(
             f32_t, module_.OpUnpackUnorm4x8(Vec(f32_t, 4), word), idx);
         const Sirit::Id snorm_v = module_.OpCompositeExtract(
             f32_t, module_.OpUnpackSnorm4x8(Vec(f32_t, 4), word), idx);
         const Sirit::Id uscaled_v = module_.OpConvertUToF(f32_t, uval);
-        const Sirit::Id sscaled_v = module_.OpConvertSToF(f32_t, AsI32(sval));
-        Sirit::Id res = AsU32(unorm_v);
-        res = sel_u32(is_snorm, AsU32(snorm_v), res);
-        res = sel_u32(is_uscaled, AsU32(uscaled_v), res);
-        res = sel_u32(is_sscaled, AsU32(sscaled_v), res);
+        const Sirit::Id sscaled_v = module_.OpConvertSToF(f32_t, u32_to_i32(sval));
+        Sirit::Id res = f32_to_u32(unorm_v);
+        res = sel_u32(is_snorm, f32_to_u32(snorm_v), res);
+        res = sel_u32(is_uscaled, f32_to_u32(uscaled_v), res);
+        res = sel_u32(is_sscaled, f32_to_u32(sscaled_v), res);
         res = sel_u32(is_uint, uval, res);
         res = sel_u32(is_sint, sval, res);
         return res;
@@ -97,7 +101,7 @@ bool Ps4SpirvContext::EmitComputeFormattedLoad(const Ir::Inst& inst, const Ir::M
             module_.OpBitFieldUExtract(u32_t, word, ConstU32(idx * 16u), ConstU32(16u));
         const Sirit::Id sval = module_.OpBitcast(
             u32_t,
-            module_.OpBitFieldSExtract(i32_t, AsI32(word), ConstU32(idx * 16u), ConstU32(16u)));
+            module_.OpBitFieldSExtract(i32_t, u32_to_i32(word), ConstU32(idx * 16u), ConstU32(16u)));
         const Sirit::Id unorm_v = module_.OpCompositeExtract(
             f32_t, module_.OpUnpackUnorm2x16(Vec(f32_t, 2), word), idx);
         const Sirit::Id snorm_v = module_.OpCompositeExtract(
@@ -105,12 +109,12 @@ bool Ps4SpirvContext::EmitComputeFormattedLoad(const Ir::Inst& inst, const Ir::M
         const Sirit::Id half_v = module_.OpCompositeExtract(
             f32_t, module_.OpUnpackHalf2x16(Vec(f32_t, 2), word), idx);
         const Sirit::Id uscaled_v = module_.OpConvertUToF(f32_t, uval);
-        const Sirit::Id sscaled_v = module_.OpConvertSToF(f32_t, AsI32(sval));
-        Sirit::Id res = AsU32(unorm_v);
-        res = sel_u32(is_snorm, AsU32(snorm_v), res);
-        res = sel_u32(is_uscaled, AsU32(uscaled_v), res);
-        res = sel_u32(is_sscaled, AsU32(sscaled_v), res);
-        res = sel_u32(is_float, AsU32(half_v), res);
+        const Sirit::Id sscaled_v = module_.OpConvertSToF(f32_t, u32_to_i32(sval));
+        Sirit::Id res = f32_to_u32(unorm_v);
+        res = sel_u32(is_snorm, f32_to_u32(snorm_v), res);
+        res = sel_u32(is_uscaled, f32_to_u32(uscaled_v), res);
+        res = sel_u32(is_sscaled, f32_to_u32(sscaled_v), res);
+        res = sel_u32(is_float, f32_to_u32(half_v), res);
         res = sel_u32(is_uint, uval, res);
         res = sel_u32(is_sint, sval, res);
         return res;
@@ -121,23 +125,24 @@ bool Ps4SpirvContext::EmitComputeFormattedLoad(const Ir::Inst& inst, const Ir::M
             module_.OpBitFieldUExtract(u32_t, word, ConstU32(bit_off), ConstU32(width));
         const Sirit::Id sval = module_.OpBitcast(
             u32_t,
-            module_.OpBitFieldSExtract(i32_t, AsI32(word), ConstU32(bit_off), ConstU32(width)));
+            module_.OpBitFieldSExtract(i32_t, u32_to_i32(word), ConstU32(bit_off), ConstU32(width)));
         const f32 umax = static_cast<f32>((1u << width) - 1u);
         const f32 smax = static_cast<f32>((1u << (width - 1u)) - 1u);
         const Sirit::Id uf = module_.OpConvertUToF(f32_t, uval);
-        const Sirit::Id sf = module_.OpConvertSToF(f32_t, AsI32(sval));
+        const Sirit::Id sf = module_.OpConvertSToF(f32_t, u32_to_i32(sval));
         const Sirit::Id unorm_v = module_.OpFMul(f32_t, uf, ConstF32(1.0f / umax));
         const Sirit::Id snorm_v = module_.OpFClamp(
             f32_t, module_.OpFMul(f32_t, sf, ConstF32(1.0f / smax)), ConstF32(-1.0f),
             ConstF32(1.0f));
-        Sirit::Id res = AsU32(unorm_v);
-        res = sel_u32(is_snorm, AsU32(snorm_v), res);
-        res = sel_u32(is_uscaled, AsU32(uf), res);
-        res = sel_u32(is_sscaled, AsU32(sf), res);
+        Sirit::Id res = f32_to_u32(unorm_v);
+        res = sel_u32(is_snorm, f32_to_u32(snorm_v), res);
+        res = sel_u32(is_uscaled, f32_to_u32(uf), res);
+        res = sel_u32(is_sscaled, f32_to_u32(sf), res);
         res = sel_u32(is_uint, uval, res);
         res = sel_u32(is_sint, sval, res);
         return res;
     };
+    (void)u32_to_f32;
 
     std::array<Sirit::Id, 4> raw_vars{};
     for (u32 i = 0; i < 4; ++i) {
@@ -180,20 +185,20 @@ bool Ps4SpirvContext::EmitComputeFormattedLoad(const Ir::Inst& inst, const Ir::M
     emit_case(kFmt10_11_11, [&] {
         const Sirit::Id w = LoadWord(inst, mem, word_at(0));
         module_.OpStore(raw_vars[0],
-                        AsU32(UfloatToF32(6, module_.OpBitFieldUExtract(u32_t, w, ConstU32(0), ConstU32(11)))));
+                        f32_to_u32(UfloatToF32(6, module_.OpBitFieldUExtract(u32_t, w, ConstU32(0), ConstU32(11)))));
         module_.OpStore(raw_vars[1],
-                        AsU32(UfloatToF32(6, module_.OpBitFieldUExtract(u32_t, w, ConstU32(11), ConstU32(11)))));
+                        f32_to_u32(UfloatToF32(6, module_.OpBitFieldUExtract(u32_t, w, ConstU32(11), ConstU32(11)))));
         module_.OpStore(raw_vars[2],
-                        AsU32(UfloatToF32(5, module_.OpBitFieldUExtract(u32_t, w, ConstU32(22), ConstU32(10)))));
+                        f32_to_u32(UfloatToF32(5, module_.OpBitFieldUExtract(u32_t, w, ConstU32(22), ConstU32(10)))));
     });
     emit_case(kFmt11_11_10, [&] {
         const Sirit::Id w = LoadWord(inst, mem, word_at(0));
         module_.OpStore(raw_vars[0],
-                        AsU32(UfloatToF32(5, module_.OpBitFieldUExtract(u32_t, w, ConstU32(0), ConstU32(10)))));
+                        f32_to_u32(UfloatToF32(5, module_.OpBitFieldUExtract(u32_t, w, ConstU32(0), ConstU32(10)))));
         module_.OpStore(raw_vars[1],
-                        AsU32(UfloatToF32(6, module_.OpBitFieldUExtract(u32_t, w, ConstU32(10), ConstU32(11)))));
+                        f32_to_u32(UfloatToF32(6, module_.OpBitFieldUExtract(u32_t, w, ConstU32(10), ConstU32(11)))));
         module_.OpStore(raw_vars[2],
-                        AsU32(UfloatToF32(6, module_.OpBitFieldUExtract(u32_t, w, ConstU32(21), ConstU32(11)))));
+                        f32_to_u32(UfloatToF32(6, module_.OpBitFieldUExtract(u32_t, w, ConstU32(21), ConstU32(11)))));
     });
     emit_case(kFmt10_10_10_2, [&] {
         const Sirit::Id w = LoadWord(inst, mem, word_at(0));
@@ -343,7 +348,7 @@ bool Ps4SpirvContext::EmitComputeFormattedStore(const Ir::Inst& inst, const Ir::
             v = sel_u32(eq_u32(mapped[k], 4u + c), data[k], v);
         }
         comp_u[c] = v;
-        comp_f[c] = AsF32(v);
+        comp_f[c] = module_.OpBitcast(f32_t, v);
     }
 
     const auto pack4x8 = [&]() -> Sirit::Id {
