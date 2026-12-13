@@ -248,10 +248,29 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     const GraphicsPipeline* pipeline = GetGraphicsPipelineImpl(params, prepared, indirect);
     ph_select.End();
     V2Ready::DrawPhases::Phase ph_fallback{V2Ready::Active(), V2Ready::PhA_Fallback};
-    if (pipeline != nullptr && pipeline->UsesReady() && pipeline->NonReadyFallback() == nullptr) {
+    // BB_V2_READY_LAZY_FALLBACK (default 1): under synchronous recording (no BB_DRAW_PIPE and no
+    // PassRecord replay), do not eagerly compile a monolithic ready=0 twin for every Ready GPL
+    // pipeline. GateReadySelection and Rasterizer's fallback sites build it on demand only if a
+    // draw actually falls back.
+    static const bool lazy_fallback = !bb_env_off("BB_V2_READY_LAZY_FALLBACK") &&
+                                      !bb_env_on("BB_DRAW_PIPE") && !PassRecord::Enabled();
+    if (!lazy_fallback && pipeline != nullptr && pipeline->UsesReady() &&
+        pipeline->NonReadyFallback() == nullptr) {
         EnsureNonReadyFallback(pipeline, params, indirect);
     }
     return pipeline;
+}
+
+const GraphicsPipeline* PipelineCache::GetOrBuildNonReadyFallback(const GraphicsPipeline* pipeline,
+                                                                  const DrawIndirectParams& params,
+                                                                  bool indirect) {
+    if (pipeline == nullptr || !pipeline->UsesReady()) {
+        return nullptr;
+    }
+    if (pipeline->NonReadyFallback() == nullptr) {
+        EnsureNonReadyFallback(pipeline, params, indirect);
+    }
+    return pipeline->NonReadyFallback();
 }
 
 const GraphicsPipeline* PipelineCache::CatalogTwin(const GraphicsPipeline* plain) {

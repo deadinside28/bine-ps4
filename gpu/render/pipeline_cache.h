@@ -233,6 +233,9 @@ public:
 
     /// Preloads the pipeline cache on disk: after the object motion buffers exist (their
     /// addresses decide whether cached motion shaders are valid).
+    const GraphicsPipeline* GetOrBuildNonReadyFallback(const GraphicsPipeline* pipeline,
+                                                       const DrawIndirectParams& params = {},
+                                                       bool indirect = false);
     /// `RunStartupGplPrecompile()` is invoked separately from `Presenter::Presenter` after
     /// `BbOverlay::Init` so the startup ImGui progress bar can render.
     void Preload() {

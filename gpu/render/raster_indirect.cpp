@@ -194,7 +194,14 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             (void)V2Ready::PreparePass(*this);
         }
         if (!ready_images_supported || !V2Ready::Available() || !GateReadyIndex(*pipeline, ctx)) {
-            const GraphicsPipeline* const fb = pipeline->NonReadyFallback();
+            const GraphicsPipeline* fb = pipeline->NonReadyFallback();
+            if (fb == nullptr && !DrawPipe::OnStageB() && !DrawPipe::InPassWorker()) {
+                const DrawIndirectParams fb_params{
+                    .vertex_sgpr_offset = u16(indirect.vertex_sgpr_offset),
+                    .instance_sgpr_offset = indirect.instance_sgpr_offset,
+                };
+                fb = pipeline_cache.GetOrBuildNonReadyFallback(pipeline, fb_params, true);
+            }
             V2Ready::NoteRecordFallback();
             if (!fb) {
                 SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline,

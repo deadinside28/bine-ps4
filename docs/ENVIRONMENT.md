@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (689)
+## Tuning (690)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -695,6 +695,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_READY_INDIRECT` | =0 (default 1 with BB_V2_READY): compile indirect draws (DrawIndirect*) as Ready pipelines using PrepRow + BDA and publish them to the GameVkDirect directory |
 | `BB_V2_READY_LANE_OPS` | =0/1 (default 0, with BB_V2_READY): a Ready module may also carry DS_SWIZZLE_B32 (a lane permutation through subgroup shuffles) and the cache operations (a no-op in the v2 emitter) - the two lowered memory kinds that touch no guest memory, so the read-only admission still covers every guest read; a complex fragment program using them keeps the Ready path instead of falling back to the plain v2/v1 module, and its stage is published and admitted like any other Ready stage. LDS and GDS append/consume stay refused. Changes the module content, so the flag is part of the stage state |
 | `BB_V2_READY_LARGE_RANGES` | =0 (default 1): track large Ready read buffers (16 MiB..4 GiB) in a lock-free 64-slot exact range table instead of raising global Unbounded::Large unknown_tick waits on unrelated CPU writes; =0 restores 16 MiB unknown_tick cutoff |
+| `BB_V2_READY_LAZY_FALLBACK` | =0/1 (default 1): defer compiling the monolithic ready=0 NonReadyFallback twin of a Ready graphics pipeline until a draw actually falls back to it when BB_DRAW_PIPE is off and PassRecord is off; =0 eagerly compiles a ready=0 twin on every first Ready selection |
 | `BB_V2_READY_LAZY_HOST_BARRIER` | =0/1 (default 0, opt-in): emit V2Ready::MakeReadyHostWriteBarrier at BeginRendering only when NoteHostWrite signaled a host ring/table write instead of unconditionally on every discrete-GPU pass; =0 emits on every Ready pass |
 | `BB_V2_READY_LAZY_SHARP` | =0/1 (default 0, with BB_V2_READY and BB_V2_READY_TSHARP_INDEX): a descriptor S_LOAD whose every result is read only by image T#/S# operands is emitted in the image's hash-fallback branch instead of its guest position. A draw with a current CPU index then never loads the descriptor at all; a missing/stale index still runs the old hash lookup with the same words. A load shared by several images (the guest's S_LOAD_DWORDX16) is re-emitted in each image's fallback arm; a load read anywhere else or built from a lane-varying value keeps its guest position. Changes the module, so it is part of the stage state |
 | `BB_V2_READY_MIP_BIAS` | =0/1 (default 1 with BB_V2_READY): admit G-buffer Ready draws while the temporal upscaler's scene LOD bias is active by plumbing sampler spec-key bit 8 (apply_scene_mip_bias) through Ready SPIR-V, stage publication, admission, index memo/push and sampler publication; =0 keeps the scene_mip_bias gate refusal |

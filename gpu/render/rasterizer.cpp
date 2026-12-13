@@ -2442,7 +2442,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // the same state through the old path. BindResources (below) prepares its bindings, so the
     // answer must be taken before it; the swapped pointer is what the record and the draw use.
     const auto use_non_ready_twin = [&]() -> bool {
-        const GraphicsPipeline* const fb = pipeline->NonReadyFallback();
+        const GraphicsPipeline* fb = pipeline->NonReadyFallback();
+        if (fb == nullptr && !DrawPipe::OnStageB() && !DrawPipe::InPassWorker()) {
+            fb = pipeline_cache.GetOrBuildNonReadyFallback(pipeline, {}, false);
+        }
         if (fb == nullptr) {
             return false;
         }
