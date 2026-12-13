@@ -601,6 +601,7 @@ private:
     Sirit::Id ready_cache_page_var_{};
     Sirit::Id ready_cache_base_var_{};
     Sirit::Id ready_read_result_var_{};
+    std::array<Sirit::Id, 4> compute_fmt_raw_vars_{};
     std::array<Sirit::Id, 8> ready_wide_vars_{};
     Sirit::Id ready_flat_bda_var_{};
     Sirit::Id ready_row_bda_var_{};

@@ -48,7 +48,6 @@ bool Ps4SpirvContext::EmitComputeFormattedLoad(const Ir::Inst& inst, const Ir::M
     const auto i32_t = T(Basic::I32);
     const auto f32_t = T(Basic::F32);
     const auto b1_t = T(Basic::Bool);
-    const auto fn_u32_ptr = Ptr(spv::StorageClass::Function, u32_t);
 
     const Sirit::Id d3 = AsU32(Value(args[mem.resource_arg + 3]));
     const Sirit::Id dfmt = module_.OpBitFieldUExtract(u32_t, d3, ConstU32(15), ConstU32(4));
@@ -144,21 +143,22 @@ bool Ps4SpirvContext::EmitComputeFormattedLoad(const Ir::Inst& inst, const Ir::M
     };
     (void)u32_to_f32;
 
-    std::array<Sirit::Id, 4> raw_vars{};
+    const auto& raw_vars = compute_fmt_raw_vars_;
     for (u32 i = 0; i < 4; ++i) {
-        raw_vars[i] = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
         module_.OpStore(raw_vars[i], ConstU32(0));
     }
 
     auto emit_case = [&](u32 target_dfmt, auto&& body) {
+        const Sirit::Id cond = eq_u32(dfmt, target_dfmt);
         const auto then_lbl = module_.OpLabel();
         const auto merge_lbl = module_.OpLabel();
         module_.OpSelectionMerge(merge_lbl, spv::SelectionControlMask::MaskNone);
-        module_.OpBranchConditional(eq_u32(dfmt, target_dfmt), then_lbl, merge_lbl);
+        module_.OpBranchConditional(cond, then_lbl, merge_lbl);
         module_.AddLabel(then_lbl);
         body();
         module_.OpBranch(merge_lbl);
-        module_.AddLabel(merge_lbl);
+        AddLabel(merge_lbl);
+        SetBlockExitLabel(CurrentBlock(), merge_lbl);
     };
 
     emit_case(kFmt8, [&] {
@@ -347,8 +347,8 @@ bool Ps4SpirvContext::EmitComputeFormattedStore(const Ir::Inst& inst, const Ir::
         for (u32 k = 4; k-- > 0;) {
             v = sel_u32(eq_u32(mapped[k], 4u + c), data[k], v);
         }
-        comp_u[c] = v;
-        comp_f[c] = module_.OpBitcast(f32_t, v);
+        comp_u[c] = NoteType(v, u32_t);
+        comp_f[c] = NoteType(module_.OpBitcast(f32_t, v), f32_t);
     }
 
     const auto pack4x8 = [&]() -> Sirit::Id {
@@ -392,16 +392,18 @@ bool Ps4SpirvContext::EmitComputeFormattedStore(const Ir::Inst& inst, const Ir::
         if (!ok) {
             return;
         }
+        const Sirit::Id cond = eq_u32(dfmt, target_dfmt);
         const auto then_lbl = module_.OpLabel();
         const auto merge_lbl = module_.OpLabel();
         module_.OpSelectionMerge(merge_lbl, spv::SelectionControlMask::MaskNone);
-        module_.OpBranchConditional(eq_u32(dfmt, target_dfmt), then_lbl, merge_lbl);
+        module_.OpBranchConditional(cond, then_lbl, merge_lbl);
         module_.AddLabel(then_lbl);
         if (!body()) {
             ok = false;
         }
         module_.OpBranch(merge_lbl);
-        module_.AddLabel(merge_lbl);
+        AddLabel(merge_lbl);
+        SetBlockExitLabel(CurrentBlock(), merge_lbl);
     };
 
     emit_case(kFmt8, [&] { return StoreSubDword(inst, mem, address, 1, pack4x8()); });

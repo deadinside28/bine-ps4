@@ -2208,6 +2208,13 @@ void Ps4SpirvContext::DeclareFunctions() {
 }
 
 void Ps4SpirvContext::DeclareEntryLocals() {
+    if (stage_ == Stage::Compute && !bb_env_off("BB_V2_COMPUTE_FORMATTED")) {
+        const auto fn = spv::StorageClass::Function;
+        const auto fn_u32_ptr = Ptr(fn, T(Basic::U32));
+        for (u32 i = 0; i < 4; ++i) {
+            compute_fmt_raw_vars_[i] = module_.AddLocalVariable(fn_u32_ptr, fn);
+        }
+    }
     if (ready_ != nullptr) {
         DeclareReadyIndexScratch();
         DeclareReadyWide();

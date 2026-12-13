@@ -46,6 +46,7 @@
 #include "shader/runtime_info.h"
 #include "shader/v2/inject.h"
 #include "shader/v2/spirv/spirv.h"
+#include "shader/v2/validate.h"
 #include "shim/bb_env.h"
 #include "shim/bbport_toggles.h"
 #include "upscale/upscaler_hints.h"
@@ -603,6 +604,12 @@ int PipelineCache::StorePrecompiledComputeV2Module(
         if (v2_modules.contains(key)) {
             return 0;
         }
+    }
+    if (std::string validation; !GcnV2::ValidateModule(translation.spirv, validation)) {
+        std::printf("V2 compute precompile: program %016llx invalid SPIR-V: %s\n",
+                    static_cast<unsigned long long>(pgm_hash), validation.c_str());
+        std::fflush(stdout);
+        return -1;
     }
     std::vector<ShaderV2::DescriptorBinding> descriptors = ShaderV2Compute::BuildComputeDescriptors(
         translation.plan, compute_info.paged_buffer_mask, &translation.ir);
