@@ -26,6 +26,7 @@
 #include "render/shader_scan.h"
 #include "render/shader_scanner.h"
 #include "render/stage_info_serdes.h"
+#include "render/stage_state_hash.h"
 #include "render/shader_v2.h"
 #include "render/v2_float_modes.h"
 #include "render/v2_frontend_cache.h"
@@ -613,6 +614,10 @@ void TestPrecompileDefaultsAndStageHashParity() {
         unsetenv(name);
     }
 
+    // Captured runtime key. The scanner used a different namespace-local hash combiner.
+    ExpectEq(BinePs4::StageHashUtil::StageHash(0x34e8a281ULL, u32(Shader::SwStage::Vertex),
+                                               0x10cb1c4caa864cf7ULL),
+             0x60512d39ba8e30a3ULL, "Scanner preserves the runtime GPL key");
     // 2. stage_state_hash parity between ShaderScanner (ready_stage_state_hash) and
     //    PipelineCache::ReadyModule (V2Ready::StageState, including bits 43..46).
     const auto* ready_ops = BinePs4::Ready();

@@ -25,6 +25,7 @@
 #include "gcn/formats.h"
 #include "gcn/regs_raster.h"
 #include "common/hash.h"
+#include "platforms/ps4/render/stage_state_hash.h"
 #include "render/bindless.h"
 #include "render/game_vk_directory.h"
 #include "render/v2_frontend_cache.h"
@@ -681,7 +682,7 @@ u64 StageHash(u64 pgm_hash, u32 sw_stage, u64 stage_state) {
     // The old cache's stage hash is HashCombine(pgm_hash, permutation); the high salt keeps a
     // v2 module from ever matching an old permutation by accident. `stage_state` covers what a
     // vertex module's draw state adds (the fetch attributes and the epilogue flags).
-    return HashCombine(HashCombine(pgm_hash, 0x5632000000000000ull | u64(sw_stage)), stage_state);
+    return BinePs4::StageHashUtil::StageHash(pgm_hash, sw_stage, stage_state);
 }
 
 void NoteRefusal(std::string reason) {

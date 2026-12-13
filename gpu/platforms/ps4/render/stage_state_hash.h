@@ -3,6 +3,7 @@
 // Pure PS4 stage-state hashes for scanner and runtime V2 module keys.
 #pragma once
 
+#include "common/hash.h"
 #include "platform/ps4_core_api.h"
 #include "shader/v2/spirv/spirv.h"
 
@@ -14,7 +15,8 @@ namespace BinePs4::StageHashUtil {
 }
 
 [[nodiscard]] inline u64 StageHash(u64 pgm_hash, u32 sw_stage, u64 stage_state = 0) noexcept {
-    return HashCombine(HashCombine(pgm_hash, 0x5632000000000000ull | u64(sw_stage)), stage_state);
+    // The outer GPL key uses the runtime combiner. BinePs4::HashCombine mixes stage data differently.
+    return ::HashCombine(::HashCombine(pgm_hash, 0x5632000000000000ull | u64(sw_stage)), stage_state);
 }
 
 [[nodiscard]] inline u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info) noexcept {

@@ -241,7 +241,7 @@ u64 ComputeGplStateReadyFlags(const GcnV2::Spirv::ReadyInfo& ready,
     flags |= u64(ready.page_cache) << 11;
     flags |= u64(ready.one_walk) << 12;
     flags |= u64(ready.multistage) << 13;
-    flags |= u64(ready.gpu_flat_prep) << 14;
+    flags |= u64(ready.gpu_flat_prep.Enabled()) << 14;
     flags |= u64(ready.nested_srt) << 15;
     if (profile != nullptr) {
         flags |= u64(profile->needs_buffer_offsets) << 16;
@@ -271,6 +271,7 @@ u64 ComputeGplStateReadyFlags(const GcnV2::Spirv::ReadyInfo& ready,
     flags |= u64(!bb_env_off("BB_GPL_FS_DYNAMIC_SPEC")) << 39;
     flags |= u64(!bb_env_off("BB_GPL_UNIFY_SYNTH")) << 40;
     flags |= u64(!bb_env_off("BB_GPL_EDS3")) << 41;
+    flags |= u64(ready.gpu_flat_prep.MultiDrawActive()) << 42;
     return flags;
 }
 
