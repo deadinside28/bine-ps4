@@ -128,7 +128,8 @@ constexpr u32 PipelineKeyVersion = 17u;  // 17: ComputePipeline::SerializationSu
 // 46: Ready V2 module persistence in BlobStore::ShaderV2Module (BB_V2_READY_MODULE_CACHE=1) and
 //     dynamic read-only BDA support in Ready graphics (BB_V2_READY_DYNAMIC_BDA=1).
 // 47: Ready draw rows carry dynamic user clip-plane coefficients.
-constexpr u32 ShaderV2ModuleVersion = 47u;
+// 48: V2Ready::StageState includes BB_GPL_FS_DYNAMIC_SPEC bit (47) so =1/=0 caches never alias.
+constexpr u32 ShaderV2ModuleVersion = 48u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();
