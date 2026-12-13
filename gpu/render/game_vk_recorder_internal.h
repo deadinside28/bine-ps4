@@ -1517,6 +1517,7 @@ void RecycleSubmitSpanList(SubmitSpanList* list) noexcept;
                                          const Gcn::Regs& regs) noexcept;
 [[nodiscard]] bool ShouldSkipNegCachedSpan(u64 sig) noexcept;
 void BumpScaleSceneEpoch() noexcept;
+void ResetLastSceneScale() noexcept;
 [[nodiscard]] u64 ScenePassEnvSeq() noexcept;
 bool PassStateKnown(const DcbStream& stream) noexcept;
 bool TargetFormatsKnown(const DcbStream& stream) noexcept;
