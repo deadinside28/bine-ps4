@@ -2601,6 +2601,10 @@ bool Ps4SpirvContext::TryEmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo&
         if (ready_ != nullptr && ready_->allow_formatted && (mem.flags & Ir::MemTyped) == 0) {
             return EmitReadyFormattedLoad(inst, mem);
         }
+        if (stage_ == Stage::Compute && (mem.flags & Ir::MemTyped) == 0 &&
+            !bb_env_off("BB_V2_COMPUTE_FORMATTED")) {
+            return EmitComputeFormattedLoad(inst, mem);
+        }
         Plan::BufferFormat format;
         std::string detail;
         if (!FormatOfMem(inst, mem, format, detail)) {
@@ -2691,6 +2695,10 @@ bool Ps4SpirvContext::TryEmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo
     }
     if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
         handled = true;
+        if (stage_ == Stage::Compute && (mem.flags & Ir::MemTyped) == 0 &&
+            !bb_env_off("BB_V2_COMPUTE_FORMATTED")) {
+            return EmitComputeFormattedStore(inst, mem);
+        }
         Plan::BufferFormat format;
         std::string detail;
         if (!FormatOfMem(inst, mem, format, detail)) {

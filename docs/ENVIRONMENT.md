@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (704)
+## Tuning (705)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -628,6 +628,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_V2_CANONICAL_FS_INPUTS` | =0/1 (default 1): prune unreferenced fragment system entry VGPRs (dead FrontFacing, Ancillary, SampleCoverage, FragCoord tail) and dead SPI_PS_INPUT_CNTL slots in BuildFragmentStageInfo and SynthesizeCanonicalFragmentStageInfo; =0 hashes raw register flags |
 | `BB_V2_CANONICAL_VERTEX_INPUT` | =0/1 (default 1): prune unreferenced vertex fetch attributes, dead v1..v3 num_input_vgprs and step rates, dead POS1..3 export map slots, and normalize numeric-class-equivalent NumberFormat and hardware-VFETCH default swizzles; =0 hashes raw fetch state |
 | `BB_V2_CFG_STRUCT_OPT` | =0 (default 1): disable general loop-guard continuation recovery in BuildStructured and self-identity Phi store elision in state-machine fallback |
+| `BB_V2_COMPUTE_FORMATTED` | =0/1 (default 1): decode and encode Compute BUFFER_LOAD_FORMAT_*/BUFFER_STORE_FORMAT_* data/number formats and DST_SEL from V#[3] at runtime so 1 Compute SPIR-V serves all runtime buffer formats and ShaderScanner can precompile all formatted-buffer Compute shaders; =0 restores per-V#-format Compute specialization |
 | `BB_V2_COND_WAVE_SYNC` | =0 (default 1): always emit SplitComputeWave LDS phase counters, entry workgroup barrier, and full wave64_scratch reservation on subgroup32 compute dispatches even when the program performs no cross-half lane exchange or dynamic ballot |
 | `BB_V2_CUBE_DUMMY` | =0/1 (default 1): bind a shared six-face black image for 1x1 RGBA8 placeholders in cube sampling slots and omit subset variants from startup precompile |
 | `BB_V2_DEFER_LANE_SELECT` | =0 (default 1 for every game; a game profile may turn it off): in a divergent block with no EXEC write and no cross-lane read, one lane select per written VGPR at the block end instead of one per write |

@@ -1114,10 +1114,12 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
             discovery_detail = plan->detail;
         }
     }
-    const auto formats = FormatSalt(*info);
+    const bool compute_fmt_runtime = !bb_env_off("BB_V2_COMPUTE_FORMATTED");
+    const auto formats = compute_fmt_runtime ? std::optional<u64>{0ull} : FormatSalt(*info);
+    const u64 table_formats = compute_fmt_runtime ? 0ull : ShaderV2::TableFormatsState(*info, code);
     const u64 state = BinePs4::StageHashUtil::ComputeStageHash(
         compute, subgroup_size, ShaderV2::FloatModesHash(compute.float_modes), formats,
-        ShaderV2::TableFormatsState(*info, code));
+        table_formats);
     const u64 key = HashCombine(info->pgm_hash, state);
     bool cached = false;
     {
@@ -1178,7 +1180,8 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     if (reason.empty()) {
         translation = GcnV2::Translate(code, GcnV2::Spirv::Stage::Compute, nullptr,
                                        subgroup_size, &compute,
-                                       ShaderV2::UserDataBindingFragment, &fetch, nullptr,
+                                       ShaderV2::UserDataBindingFragment,
+                                       compute_fmt_runtime ? nullptr : &fetch, nullptr,
                                        nullptr, nullptr, 0, false, true, nullptr, nullptr,
                                        false, false, false, nullptr, info->pgm_hash);
         if (!translation.ok) {
