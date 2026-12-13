@@ -1777,8 +1777,13 @@ private:
     /// copies it into the packet's ordinary-memory root blob and skips the constant-ring copy: a
     /// ring entry would allocate WRITE_COMBINED space, copy and flush bytes only stage B reads
     /// from the blob. Distinct from RingDirect (a buffer bound where it is); any value at or
-    /// above RingInPlaceDirect keeps the GPU-side ring decoders from using it as an offset.
+    /// above RingSpecialMin keeps the GPU-side ring decoders from using it as an offset.
     static constexpr u64 RingCpuOnlyRoot = ~4ull;
+    /// Smallest sentinel value among [RingCpuOnlyRoot..RingPending] (~4ull..~0ull in unsigned
+    /// 64-bit arithmetic). All valid constant-ring offsets are < Capacity << RingSpecialMin.
+    static constexpr u64 RingSpecialMin = RingCpuOnlyRoot;
+    static_assert(RingSpecialMin <= RingDirect && RingSpecialMin <= RingInPlaceDirect &&
+                  RingSpecialMin <= RingNotCopied && RingSpecialMin <= RingPending);
     /// BB_CE_LAZY_ROOTS: a v2 SRT root table that only reads through the constant ring on the GPU
     /// while no constant-engine dump has been seen. A RingBinding in the root range with this
     /// address holds the ring copy (the GPU-side table descriptor binds it) but no bytes in the
@@ -2219,7 +2224,7 @@ private:
                         if (bine_binding.direct != nullptr) {
                             return &bine_binding;
                         }
-                        return bine_binding.offset >= RingInPlaceDirect ? nullptr : &bine_binding;
+                        return bine_binding.offset >= RingSpecialMin ? nullptr : &bine_binding;
                     }
                 }
                 return nullptr;
@@ -2261,7 +2266,7 @@ private:
                     if (bine_binding.direct != nullptr) {
                         return &bine_binding;
                     }
-                    return bine_binding.offset >= RingInPlaceDirect ? nullptr : &bine_binding;
+                    return bine_binding.offset >= RingSpecialMin ? nullptr : &bine_binding;
                 }
             }
             return nullptr;

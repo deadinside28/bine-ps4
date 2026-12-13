@@ -1988,7 +1988,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                         for (u32 ri = 0; ri < ring_stage->count; ++ri) {
                             const RingBinding& rb = ring_stage->bindings[ri];
                             if (rb.index == FlatRingIndex &&
-                                (rb.direct != nullptr || rb.offset < RingInPlaceDirect)) {
+                                (rb.direct != nullptr || rb.offset < RingSpecialMin)) {
                                 fbuf = RingHandle(rb.ring);
                                 foff = rb.offset;
                                 fsize = rb.size;
@@ -2079,9 +2079,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                     const bool use_staged_ring =
                         (slot.kind == DirectCompute::ComputePlanSlotKind::StageConstantTable)
                             ? (root_view.binding != nullptr && root_view.binding->size >= bytes &&
-                               root_view.binding->offset < RingInPlaceDirect)
+                               root_view.binding->offset < RingSpecialMin)
                             : (root_view.binding != nullptr && root_view.binding->size >= bytes &&
-                               root_view.binding->offset < RingInPlaceDirect &&
+                               root_view.binding->offset < RingSpecialMin &&
                                root_view.data != nullptr);
                     if (use_staged_ring) {
                         vk_scratch.buf_infos[active_writes] = vk::DescriptorBufferInfo{
