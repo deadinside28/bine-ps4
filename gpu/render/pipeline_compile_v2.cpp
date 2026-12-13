@@ -732,6 +732,7 @@ int PipelineCache::StorePrecompiledComputeV2Module(
     compiled.stage_state = stage_state_hash;
     compiled.subgroup_size = subgroup_size;
     compiled.auto_wave32 = auto_wave32;
+    compiled.precompiled_compute = true;
     std::unique_lock lk{v2_mutex};
     v2_checked.insert(key);
     auto [it, inserted] = v2_modules.emplace(key, std::move(compiled));
@@ -761,8 +762,15 @@ bool PipelineCache::WarmPrecompiledComputeSpirv(u64 pgm_hash, u64 stage_state_ha
         }
     }
     if (mod) {
-        return WarmComputePipelineInDriverCache(instance, *pipeline_cache, mod, descriptors,
-                                                pgm_hash, subgroup_size);
+        const bool warmed = WarmComputePipelineInDriverCache(instance, *pipeline_cache, mod,
+                                                             descriptors, pgm_hash, subgroup_size);
+        if (warmed) {
+            std::unique_lock lk{v2_mutex};
+            if (const auto it = v2_modules.find(key); it != v2_modules.end()) {
+                it->second.precompiled_compute = true;
+            }
+        }
+        return warmed;
     }
     // Without the module's descriptor/table bindings in v2_modules, we cannot construct a
     // matching VkPipelineLayout; skip driver-cache warming instead of creating an invalid layout.

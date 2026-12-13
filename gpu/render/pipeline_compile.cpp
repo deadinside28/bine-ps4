@@ -939,9 +939,13 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
                         static_cast<unsigned long long>(ser_data.v2_module_key));
         }
         const auto cs_mod = sel.modules[0];
+        const auto* precompiled_mod =
+            (v2_descs && ser_data.v2_module_key != 0) ? FindV2ModuleByKey(ser_data.v2_module_key)
+                                                      : nullptr;
+        const bool prewarmed_cs = precompiled_mod != nullptr && precompiled_mod->precompiled_compute;
         it.value() = std::make_unique<ComputePipeline>(
             instance, scheduler, desc_heap, profile, *pipeline_cache, compute_key, *cs_info,
-            cs_mod, ser_data, false, Deferral(), v2_descs);
+            cs_mod, ser_data, prewarmed_cs, prewarmed_cs ? nullptr : Deferral(), v2_descs);
         PipelineStore::SaveCompute(compute_key, ser_data);
     } else if (it->second->V2Stages() != 0) {
         // A v2 pipeline preloaded from the store was built with the Info of the dispatch that

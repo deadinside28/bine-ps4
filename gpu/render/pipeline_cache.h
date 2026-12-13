@@ -135,6 +135,7 @@ struct V2ProgramModule {
     u32 elided_tcs_factors = 0; ///< store-only Hull tess-factor V# descriptors elided
     u32 subgroup_size = 64; ///< effective subgroup size the module was generated for (32 or 64)
     bool auto_wave32 = false; ///< true when BB_V2_AUTO_WAVE32 chose Wave32 for this module
+    bool precompiled_compute = false; ///< warmed in driver VkPipelineCache during startup precompile
 };
 
 /// Indirect draws: the user data registers the vertex and instance offsets go to.

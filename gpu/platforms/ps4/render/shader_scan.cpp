@@ -563,7 +563,7 @@ std::optional<Program> ParseProgram(std::span<const u8> data, size_t at) {
                         return false;
                     }
                     if ((vs_regs[5] & 0xFFFF0000u) != 0u || (vs_regs[5] & 0xFu) == 0u ||
-                        (vs_regs[6] & 0xFFF00000u) != 0u) {
+                        (vs_regs[6] & 0xFF000000u) != 0u) {
                         return false;
                     }
                     const u8 num_in_sem = data[common_pos + common_size + 28u];

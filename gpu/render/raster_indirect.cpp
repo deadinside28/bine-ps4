@@ -12,12 +12,14 @@
 #include <csetjmp>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_set>
 
 #include <xxhash.h>
 
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "render/pass_mt.h"
 #include "render/pass_light.h"
 #include "shim/bine_host_bridge.h"
@@ -121,6 +123,25 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     if (GameVkDirect::ReportEnabled()) {
         GameVkDirect::NoteZeroAbInlineDraw();
         GameVkDirect::NoteZeroAbIndirectDraw();
+    }
+
+    std::optional<BbGnmReady::ScopedDraw> gnm_ready_slot;
+    if (guest_draw_addr != 0) {
+        if (GameVkDirect::OnDemandAdmitEnabled()) {
+            gnm_ready_slot.emplace(BbGnmReady::OnDemandTag{}, liverpool->regs, guest_draw_addr,
+                                   submit_stamp);
+            if (!gnm_ready_slot->active && !pipelined && V2Ready::Available() &&
+                V2Ready::HasPendingWork()) {
+                scheduler.PrepareInlinePass();
+                if (scheduler.IsRendering()) {
+                    scheduler.EndRendering();
+                }
+                (void)V2Ready::PreparePass(*this);
+                gnm_ready_slot.emplace(guest_draw_addr, submit_stamp);
+            }
+        } else {
+            gnm_ready_slot.emplace(guest_draw_addr, submit_stamp);
+        }
     }
 
     const DrawIndirectParams params = {

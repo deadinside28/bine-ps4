@@ -88,7 +88,8 @@ constexpr u32 kStageEnableContextOffset = 0x02D5;
 constexpr u32 kMaxIndirectDepth = 4;
 constexpr u32 kMaxNopRunDwords = 16;
 constexpr u32 kMaxReadyChunks = 32;
-constexpr u32 kMaxAdmittedPerDraw = 16;
+constexpr u32 kMaxAdmittedPerDraw = 32;
+constexpr u32 kMaxPublishedVariants = 24;
 
 constexpr u32 kRingSlots = 32768;
 constexpr u32 kIndexSlots = 131072;
@@ -870,8 +871,8 @@ enum class RejectReason : u8 {
 };
 
 struct DrawCandidates {
-    std::array<PublishedVariant, 8> vs_variants;
-    std::array<PublishedVariant, 8> ps_variants;
+    std::array<PublishedVariant, kMaxPublishedVariants> vs_variants;
+    std::array<PublishedVariant, kMaxPublishedVariants> ps_variants;
     u32 vs_count = 0;
     u32 ps_count = 0;
 };
@@ -927,7 +928,7 @@ auto MaterializePrecompiledLocked(u64 pgm_addr, u32 sw_stage) noexcept {
     auto& dst = g_published_stages[StageKey{pgm_addr, sw_stage}];
     dst.reserve(pre_it->second.size());
     for (const auto& src : pre_it->second) {
-        if (dst.size() >= 8) {
+        if (dst.size() >= kMaxPublishedVariants) {
             break;
         }
         PublishedVariant v = src;
@@ -939,7 +940,7 @@ auto MaterializePrecompiledLocked(u64 pgm_addr, u32 sw_stage) noexcept {
 }
 
 void LookupPublishedCandidates(u64 pgm_addr, u32 sw_stage, bool include_imageless,
-                               std::array<PublishedVariant, 8>& out,
+                               std::array<PublishedVariant, kMaxPublishedVariants>& out,
                                u32& out_count) noexcept {
     out_count = 0;
     if (pgm_addr == 0) {
@@ -953,7 +954,7 @@ void LookupPublishedCandidates(u64 pgm_addr, u32 sw_stage, bool include_imageles
             return;
         }
     }
-    std::array<PublishedVariant, 8> imageless{};
+    std::array<PublishedVariant, kMaxPublishedVariants> imageless{};
     u32 imageless_count = 0;
     for (const auto& v : it->second) {
         if (v.has_images) {
@@ -1269,7 +1270,7 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         std::array<u32, kUserDataDwords> ud{};
         u16 valid_ud = 0;
         bool have_header = false;
-        std::array<PublishedVariant, 8> variants{};
+        std::array<PublishedVariant, kMaxPublishedVariants> variants{};
         u32 variant_count = 0;
     };
     std::array<ActiveStage, 4> active{};
@@ -2602,7 +2603,7 @@ bool PublishReadyStage(const StagePublishInfo& info) noexcept {
             return false;
         }
     }
-    if (vec.size() >= 8) {
+    if (vec.size() >= kMaxPublishedVariants) {
         vec.erase(vec.begin());
     }
     vec.push_back(std::move(var));
@@ -2643,7 +2644,7 @@ bool PublishPrecompiledReadyStage(const StagePublishInfo& info) noexcept {
             return false;
         }
     }
-    if (vec.size() >= 8) {
+    if (vec.size() >= kMaxPublishedVariants) {
         return false;
     }
     vec.push_back(std::move(var));
@@ -2809,7 +2810,7 @@ u64 LoadPrecompiledReadyStages(const char* path, u32 v2_module_version, u64 tran
                 break;
             }
         }
-        if (!dup && vec.size() < 8) {
+        if (!dup && vec.size() < kMaxPublishedVariants) {
             vec.push_back(std::move(v));
             ++added;
         }

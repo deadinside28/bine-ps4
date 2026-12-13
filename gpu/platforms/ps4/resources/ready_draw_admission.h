@@ -91,7 +91,7 @@ struct AdmittedStageView {
 struct AdmissionVerdict {
     AdmitReason reason = AdmitReason::NoStage;
     std::uint8_t admitted_count = 0;
-    std::array<AdmittedStageView, 16> admitted{};
+    std::array<AdmittedStageView, 32> admitted{};
     std::uint64_t required_seq = 0;
     /// The 64 KiB chunks the draw's SRT words name, taken by the same collect pass the scan runs
     /// (BB_V2_READY_TRAP_TABLES arms the library-written ones there). `chunk_epoch` is their

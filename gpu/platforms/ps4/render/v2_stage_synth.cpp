@@ -561,36 +561,28 @@ void SynthesizeImageAndSamplerSpecs(
         }
     }
 
-    auto is_cube_uv_bias = [&](u32 value_id) -> bool {
-        if (!unify || value_id == GcnV2::Ps4Abi::NoValue || value_id >= ir.ValueCount()) {
-            return false;
-        }
-        const auto val = ir.Value(value_id);
-        if (val.kind != GcnV2::Ps4Abi::ValueKind::Inst || val.block == GcnV2::Ps4Abi::NoBlock) {
-            return false;
-        }
-        const auto ci = ir.Inst(val.block, val.index);
-        using Op = GcnV2::Ps4Abi::Op;
-        if (ci.op != Op::FFma && ci.op != Op::FAdd) {
-            return false;
-        }
-        for (const u32 a : ir.Args(ci)) {
-            if (a == GcnV2::Ps4Abi::NoValue || a >= ir.ValueCount()) {
+    const auto is_defined_coord = [&](u32 value_id) -> bool {
+        for (u32 depth = 0; depth < 8u; ++depth) {
+            if (value_id == GcnV2::Ps4Abi::NoValue || value_id >= ir.ValueCount()) {
+                return false;
+            }
+            const auto val = ir.Value(value_id);
+            if (val.kind == GcnV2::Ps4Abi::ValueKind::Phi) {
+                return true;
+            }
+            if (val.kind != GcnV2::Ps4Abi::ValueKind::Inst ||
+                val.block == GcnV2::Ps4Abi::NoBlock) {
+                return false;
+            }
+            const auto ci = ir.Inst(val.block, val.index);
+            using Op = GcnV2::Ps4Abi::Op;
+            if ((ci.op == Op::Bitcast || ci.op == Op::Copy) && !ir.Args(ci).empty()) {
+                value_id = ir.Args(ci)[0];
                 continue;
             }
-            const auto av = ir.Value(a);
-            if (av.kind == GcnV2::Ps4Abi::ValueKind::Inst && av.block != GcnV2::Ps4Abi::NoBlock) {
-                const auto ai = ir.Inst(av.block, av.index);
-                if (ai.op == Op::Const) {
-                    float f = 0.0f;
-                    std::memcpy(&f, &ai.imm, sizeof(f));
-                    if (f == 1.5f) {
-                        return true;
-                    }
-                }
-            }
+            return true;
         }
-        return false;
+        return true;
     };
 
     const u32 block_count = ir.BlockCount();
@@ -599,7 +591,8 @@ void SynthesizeImageAndSamplerSpecs(
         const u32 inst_count = ir.Block(bi).inst_count;
         for (u32 ii = 0; ii < inst_count; ++ii) {
             const auto inst = ir.Inst(bi, ii);
-            if (inst.imm >= mem_count || inst.imm >= plan.node_slots.size()) {
+            if (!GcnV2::Ps4Abi::IsMemoryOp(inst.op) || inst.imm >= mem_count ||
+                inst.imm >= plan.node_slots.size()) {
                 continue;
             }
             const auto mem = ir.Mem(inst.imm);
@@ -629,17 +622,16 @@ void SynthesizeImageAndSamplerSpecs(
             const u32 v_coord_idx = mem.address_arg + mod_words + 1u;
             const u32 third_coord_idx = mem.address_arg + mod_words + 2u;
             if (unify) {
-                // mem/image.cpp sets address_words = 4 + mod_words for ImageSample/ImageGather,
-                // so check the 3rd coordinate operand directly for V_CUBEID_F32 patterns, and
-                // also catch V_CUBESC/V_CUBETC (+1.5f bias on both U and V).
                 const bool is_arrayed =
                     (plan.resources[res_idx].usage & GcnV2::Plan::UsageArray) != 0;
-                if ((third_coord_idx < args.size() &&
-                     IsCubeIdSelectPattern(ir, args[third_coord_idx], true)) ||
-                    (u_coord_idx < args.size() && v_coord_idx < args.size() &&
-                     is_cube_uv_bias(args[u_coord_idx]) && is_cube_uv_bias(args[v_coord_idx]))) {
+                if (third_coord_idx < args.size() &&
+                    IsCubeIdSelectPattern(ir, args[third_coord_idx], true)) {
                     slot_cube[res_idx] = true;
-                } else if (coord_words == 3 && !is_arrayed) {
+                } else if (!slot_cube[res_idx] && !is_arrayed &&
+                           (coord_words == 3 ||
+                            (mem.kind == GcnV2::Ps4Abi::MemKind::ImageSample &&
+                             mem.image_mods == 0 && third_coord_idx < args.size() &&
+                             is_defined_coord(args[third_coord_idx])))) {
                     slot_3d[res_idx] = true;
                 }
             } else if (coord_words == 3) {
@@ -1587,7 +1579,8 @@ bool CanSynthesizeMotionVariant(const GcnV2::FrontEnd& front, GcnV2::Spirv::Stag
             }
         }
         if (targeted_auto) {
-            return std::popcount(mrt_mask | (1u << Shader::MotionVectors::Output)) >= 5;
+            return std::popcount(mrt_mask | (1u << Shader::MotionVectors::Output)) >= 5 ||
+                   (mrt_mask == 1u && canonical_fs->num_inputs >= 2u);
         }
         return mrt_mask != 0u;
     }

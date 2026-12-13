@@ -408,7 +408,15 @@ void Emitter::CollectCubeMemNodes() {
                 const auto ci = program.Inst(val.block, val.index);
                 const auto args = program.Args(ci);
                 switch (ci.op) {
+                case Op::Copy:
                 case Op::Bitcast:
+                case Op::CvtIToF:
+                case Op::CvtUToF:
+                case Op::CvtFToI:
+                case Op::CvtFToU:
+                case Op::FFloor:
+                case Op::FCeil:
+                case Op::FTrunc:
                 case Op::FAdd:
                 case Op::FSub:
                 case Op::FMul:
@@ -446,6 +454,9 @@ void Emitter::CollectCubeMemNodes() {
                 continue;
             }
             const auto mem = program.Mem(inst.imm);
+            if (inst.op != MemOpcode(mem.kind)) {
+                continue;
+            }
             if (mem.kind != MemKind::ImageSample && mem.kind != MemKind::ImageGather) {
                 continue;
             }

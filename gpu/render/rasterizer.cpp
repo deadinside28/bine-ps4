@@ -435,6 +435,15 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
             gnm_ready_slot.emplace(BbGnmReady::OnDemandTag{}, liverpool->regs, guest_draw_addr,
                                    submit_stamp, direct_dcb_lo, direct_dcb_hi, direct_ib_lo,
                                    direct_ib_hi);
+            if (!gnm_ready_slot->active && !pipelined && V2Ready::Available() &&
+                V2Ready::HasPendingWork()) {
+                scheduler.PrepareInlinePass();
+                if (scheduler.IsRendering()) {
+                    scheduler.EndRendering();
+                }
+                (void)V2Ready::PreparePass(*this);
+                gnm_ready_slot.emplace(guest_draw_addr, submit_stamp);
+            }
         } else {
             gnm_ready_slot.emplace(guest_draw_addr, submit_stamp);
         }
