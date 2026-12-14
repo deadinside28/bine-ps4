@@ -1781,6 +1781,57 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                             spcube.cube = true;
                                             try_cs_img_variant({spcube});
                                         }
+                                    } else if (img_slots.size() == 2u &&
+                                               res.compute_info->images.empty()) {
+                                        for (u32 s : img_slots) {
+                                            GcnV2::Spirv::ImageSpecialization sp3d{};
+                                            sp3d.slot = s;
+                                            sp3d.dim = GcnV2::Spirv::ImageDim::Dim3D;
+                                            try_cs_img_variant({sp3d});
+                                        }
+                                    }
+                                } else if (img_slots.empty() && profile.sparse_page_shift != 0u) {
+                                    // Precompile paged_buffer_mask combinations for small
+                                    // buffer-only CS (<=3 buffer slots) so paged guest-memory
+                                    // dispatches hit precompiled SPIR-V without runtime overhead.
+                                    std::vector<u32> buf_ordinals;
+                                    u32 ordinal = 0;
+                                    for (const auto& r : cached->front->plan.resources) {
+                                        if (r.kind != GcnV2::Plan::ResourceKind::Buffer &&
+                                            r.kind != GcnV2::Plan::ResourceKind::Gds) {
+                                            continue;
+                                        }
+                                        if (r.kind == GcnV2::Plan::ResourceKind::Buffer &&
+                                            r.dwords == 4u && ordinal < 64u) {
+                                            buf_ordinals.push_back(ordinal);
+                                        }
+                                        ++ordinal;
+                                    }
+                                    if (!buf_ordinals.empty() && buf_ordinals.size() <= 3u) {
+                                        const u32 combos = 1u << buf_ordinals.size();
+                                        for (u32 bits = 1u; bits < combos; ++bits) {
+                                            u64 pmask = 0;
+                                            for (size_t b = 0; b < buf_ordinals.size(); ++b) {
+                                                if ((bits & (1u << b)) != 0u) {
+                                                    pmask |= (u64{1} << buf_ordinals[b]);
+                                                }
+                                            }
+                                            GcnV2::Spirv::ComputeInfo vci = *res.compute_info;
+                                            vci.paged_buffer_mask = pmask;
+                                            GcnV2::TranslateOptions vopts{};
+                                            vopts.subgroup_size = res.subgroup_size;
+                                            vopts.user_data_binding = kUserDataBindingFragment;
+                                            vopts.user_data_vertex = false;
+                                            vopts.buffer_offsets = true;
+                                            vopts.program_hash = prog.hash;
+                                            vopts.sparse_page_shift = profile.sparse_page_shift;
+                                            vopts.compute = &vci;
+                                            vopts.float_modes = &vci.float_modes;
+                                            GcnV2::Translation vtr = GcnV2::Translate(
+                                                *cached->front, GcnV2::Spirv::Stage::Compute,
+                                                vopts);
+                                            emit_cs_result(vci, vtr, false);
+                                        }
                                     }
                                 }
                             }
