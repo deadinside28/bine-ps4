@@ -156,6 +156,12 @@ PRESENT_MODES = [("Mailbox", "Mailbox"), ("FIFO (VSync)", "Fifo"),
 # choice labels stay short, so the selected one is shown in full.
 DRAW_PIPE = [("Авто", "", "Включён при 8 и более потоках процессора"), ("Включён", "1"),
              ("Выключен", "0", "Стабильнее, но медленнее")]
+SHADER_PRECOMPILE_GPL = [
+    ("Дождаться при запуске (рекомендуется)", "sync", "Скомпилировать все шейдеры перед запуском: 0 фризов в игре."),
+    ("Фоновая", "async", "Компилировать шейдеры в фоне; возможны редкие микрофризы в начале."),
+    ("Авто", "auto", "Автоматический выбор слоя трансляции."),
+    ("Выключена", "off", "Отключена: шейдеры компилируются по мере появления в игре."),
+]
 # The game's text languages (dvdroot_ps4/msg) by the PS4 system language code (#249).
 LANGUAGES = [("Английский", "1"), ("Английский (Великобритания)", "18"), ("Русский", "8"),
              ("Японский", "0"), ("Французский", "2"), ("Испанский", "3"),
@@ -711,38 +717,3 @@ class FolderList:
     def add(self, key, row):
         self.group.add(row)
         self.rows.append((key, row))
-
-
-_FALLBACK_CONTRIBUTORS = [
-    ("deadinside28", "deadinside28", "Project author and maintainer", "bine and bbport (GitHub deadinside28)"),
-    ("georgemoralis", "George Moralis", "shadPS4 project lead; Orbis HLE and GPU foundations", "shadPS4 Emulator Project (GPL-2.0-or-later)"),
-    ("diegolix29", "diegolix29 (Diegolix29)", "Bloodborne-specific GPU, shader and audio workarounds", "BBFork / shadPS4 Bloodborne fork"),
-    ("Khronos Group", "The Khronos Group", "Vulkan-Headers and SPIRV-Headers", "Khronos (MIT/Apache-2.0)"),
-    ("AMD", "Advanced Micro Devices, Inc.", "FidelityFX shaders and headers; VMA; Mesa GCN tables", "AMD / GPUOpen / Mesa (MIT)"),
-]
-
-_CONTRIBUTOR_RE = re.compile(
-    r'\{\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\}'
-)
-
-
-def load_contributors(header_path=None):
-    """Return list of (handle, name, scope, origin) from gpu/shim/bbport_contributors.h,
-    falling back to a built-in summary when the header is absent (e.g. packaged builds)."""
-    path = Path(header_path) if header_path else (PORT_DIR / "gpu" / "shim" / "bbport_contributors.h")
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return list(_FALLBACK_CONTRIBUTORS)
-    start = text.find("kBineContributors[]")
-    if start == -1:
-        return list(_FALLBACK_CONTRIBUTORS)
-    end = text.find("};", start)
-    block = text[start:end] if end != -1 else text[start:]
-    entries = []
-    for match in _CONTRIBUTOR_RE.finditer(block):
-        entries.append(tuple(
-            bytes(group, "utf-8").decode("unicode_escape") if "\\" in group else group
-            for group in match.groups()
-        ))
-    return entries or list(_FALLBACK_CONTRIBUTORS)

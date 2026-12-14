@@ -1588,6 +1588,99 @@
             "zh_CN": "着色器",
             "fr_FR": "Shaders"
           }
+        },
+        {
+          "key": "shader_precompile_gpl",
+          "type": "choice",
+          "store": "settings",
+          "default": "sync",
+          "platforms": [
+            "linux",
+            "windows"
+          ],
+          "choices": [
+            {
+              "value": "sync",
+              "ru": "Дождаться при запуске (рекомендуется)",
+              "en": "Wait at startup (recommended)",
+              "pt_BR": "Aguardar na inicialização (recomendado)",
+              "zh_CN": "启动时等待完成（推荐）",
+              "fr_FR": "Attendre au démarrage (recommandé)",
+              "description": {
+                "ru": "Скомпилировать все шейдеры перед запуском: 0 фризов в игре.",
+                "en": "Precompile all shaders before launch: 0 in-game stutters.",
+                "pt_BR": "Pré-compilar todos os shaders antes de iniciar: 0 engasgos no jogo.",
+                "zh_CN": "启动前预编译所有着色器：游戏中 0 卡顿。",
+                "fr_FR": "Précompiler tous les shaders avant le lancement : 0 saccade en jeu."
+              }
+            },
+            {
+              "value": "async",
+              "ru": "Фоновая",
+              "en": "Background",
+              "pt_BR": "Em segundo plano",
+              "zh_CN": "后台编译",
+              "fr_FR": "En arrière-plan",
+              "description": {
+                "ru": "Компилировать шейдеры в фоне; возможны редкие микрофризы в начале.",
+                "en": "Precompile shaders in the background; rare early micro-stutters possible.",
+                "pt_BR": "Pré-compilar shaders em segundo plano; possíveis micro-engasgos no início.",
+                "zh_CN": "在后台预编译着色器；初期可能出现极少微卡顿。",
+                "fr_FR": "Précompiler les shaders en arrière-plan ; rares micro-saccades possibles au début."
+              }
+            },
+            {
+              "value": "auto",
+              "ru": "Авто",
+              "en": "Auto",
+              "pt_BR": "Automático",
+              "zh_CN": "自动",
+              "fr_FR": "Auto",
+              "description": {
+                "ru": "Автоматический выбор слоя трансляции.",
+                "en": "Automatic choice by the translation layer.",
+                "pt_BR": "Escolha automática da camada de tradução.",
+                "zh_CN": "由转译层自动选择。",
+                "fr_FR": "Choix automatique par la couche de traduction."
+              }
+            },
+            {
+              "value": "off",
+              "ru": "Выключена",
+              "en": "Off",
+              "pt_BR": "Desligada",
+              "zh_CN": "关闭",
+              "fr_FR": "Désactivée",
+              "description": {
+                "ru": "Отключена: шейдеры компилируются по мере появления в игре.",
+                "en": "Disabled: shaders compile on demand during gameplay.",
+                "pt_BR": "Desativada: os shaders são compilados sob demanda durante o jogo.",
+                "zh_CN": "关闭：着色器在游戏过程中按需编译。",
+                "fr_FR": "Désactivée : les shaders sont compilés à la demande en jeu."
+              }
+            }
+          ],
+          "title": {
+            "ru": "Прекомпиляция шейдеров (GPL)",
+            "en": "Shader precompilation (GPL)",
+            "pt_BR": "Pré-compilação de shaders (GPL)",
+            "zh_CN": "着色器预编译 (GPL)",
+            "fr_FR": "Précompilation des shaders (GPL)"
+          },
+          "description": {
+            "ru": "Убирает фризы от компиляции шейдеров во время игры (BB_SHADER_PRECOMPILE_GPL).",
+            "en": "Eliminates shader compilation stutters during gameplay (BB_SHADER_PRECOMPILE_GPL).",
+            "pt_BR": "Elimina engasgos de compilação de shaders durante o jogo (BB_SHADER_PRECOMPILE_GPL).",
+            "zh_CN": "消除游戏过程中着色器编译导致的卡顿 (BB_SHADER_PRECOMPILE_GPL)。",
+            "fr_FR": "Élimine les saccades de compilation des shaders en jeu (BB_SHADER_PRECOMPILE_GPL)."
+          },
+          "group": {
+            "ru": "Шейдеры",
+            "en": "Shaders",
+            "pt_BR": "Shaders",
+            "zh_CN": "着色器",
+            "fr_FR": "Shaders"
+          }
         }
       ]
     },

@@ -499,6 +499,15 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
         monitoring.add(self.mangohud_row)
         sec["performance"].add(monitoring)
         sec["performance"].add(mode)
+        shaders = Adw.PreferencesGroup(title=tr("Шейдеры"))
+        self.shader_precompile_gpl_row = combo_row(
+            tr("Прекомпиляция шейдеров (GPL)"),
+            None,
+            SHADER_PRECOMPILE_GPL,
+            self.settings.get("shader_precompile_gpl", "sync"),
+        )
+        shaders.add(self.shader_precompile_gpl_row)
+        sec["performance"].add(shaders)
 
         dev = Adw.PreferencesGroup(title=tr("Для разработчика"))
         sec["developer"].add(dev_game)
@@ -551,7 +560,9 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
             "mods_enabled": self.mods_enabled_row, "mangohud": self.mangohud_row,
             "save_log": self.save_log_row, "crash_diag": self.crash_diag_row,
             "frame_stats": self.stats_row, "gpu_profile": self.profile_row,
-            "vk_validation": self.validation_row, **self.camera_speed_rows, **self.effect_rows,
+            "vk_validation": self.validation_row,
+            "shader_precompile_gpl": self.shader_precompile_gpl_row,
+            **self.camera_speed_rows, **self.effect_rows,
         }
         # Rows whose subtitle shows a state (a path, a device): the description is a tooltip.
         stateful = {"game_dir", "user_dir", "gpu", "gamepad", "display"}
@@ -870,6 +881,7 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
         s["crash_diag"] = self.crash_diag_row.get_active()
         s["gpu_profile"] = self.profile_row.get_active()
         s["vk_validation"] = self.validation_row.get_active()
+        s["shader_precompile_gpl"] = combo_value(self.shader_precompile_gpl_row)
         s["extra_env"] = self.extra_row.get_text().strip()
         s["trophy_key"] = self.trophy_key_row.get_text().strip()
         s["mods_enabled"] = self.mods_enabled_row.get_active()

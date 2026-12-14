@@ -112,6 +112,53 @@ class LauncherGpuTests(unittest.TestCase):
             os.environ.pop("BB_DRAW_PIPE", None)
             self.assertEqual(launcher.game_environment(self.settings).get("BB_DRAW_PIPE"), "1")
 
+    def test_shader_precompile_gpl_env_mapping(self):
+        cases = {
+            "sync": ("1", "1"),
+            "async": ("1", "0"),
+            "auto": ("1", "1"),
+            "off": ("0", None),
+        }
+        for mode, (expected_gpl, expected_sync) in cases.items():
+            with self.subTest(mode=mode):
+                self.settings["shader_precompile_gpl"] = mode
+                self.settings["game_vk_direct"] = True
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("BB_SHADER_PRECOMPILE_GPL", None)
+                    os.environ.pop("BB_SHADER_PRECOMPILE_SYNC", None)
+                    os.environ.pop("BB_GAME_VK_DIRECT", None)
+                    env = launcher.game_environment(self.settings)
+                    self.assertEqual(env.get("BB_SHADER_PRECOMPILE_GPL"), expected_gpl)
+                    self.assertEqual(env.get("BB_SHADER_PRECOMPILE_SYNC"), expected_sync)
+
+    def test_shader_precompile_gpl_schema_and_choices(self):
+        perf = next(s for s in launcher.SETTINGS_SCHEMA["sections"] if s["id"] == "performance")
+        item = next(i for i in perf["items"] if i["key"] == "shader_precompile_gpl")
+        self.assertEqual(item["type"], "choice")
+        self.assertEqual(item["default"], "sync")
+        self.assertEqual(item["platforms"], ["linux", "windows"])
+        self.assertEqual([c["value"] for c in item["choices"]], ["sync", "async", "auto", "off"])
+        for c in item["choices"]:
+            for lang in ("ru", "en", "pt_BR", "zh_CN", "fr_FR"):
+                self.assertTrue(c.get(lang), f"missing {lang} label for {c['value']}")
+                self.assertTrue(c.get("description", {}).get(lang), f"missing {lang} description for {c['value']}")
+        self.assertEqual(
+            [v for _, v, *_ in launcher.SHADER_PRECOMPILE_GPL],
+            ["sync", "async", "auto", "off"],
+        )
+        import bbport_i18n
+        for lang_code, mapping in (
+            ("en", bbport_i18n.EN),
+            ("pt_BR", bbport_i18n.PT_BR),
+            ("zh_CN", bbport_i18n.ZH_CN),
+            ("fr_FR", bbport_i18n.FR_FR),
+        ):
+            self.assertIn("Прекомпиляция шейдеров (GPL)", mapping, lang_code)
+            self.assertIn("Шейдеры", mapping, lang_code)
+            for label, _val, note in launcher.SHADER_PRECOMPILE_GPL:
+                self.assertIn(label, mapping, f"{lang_code} missing {label}")
+                self.assertIn(note, mapping, f"{lang_code} missing {note}")
+
 
 class LauncherIntegrityTests(unittest.TestCase):
     def test_all_launcher_python_compiles(self):
@@ -165,8 +212,7 @@ class LauncherIntegrityTests(unittest.TestCase):
         window = launcher.LauncherWindow.__new__(launcher.LauncherWindow)
         with (mock.patch.object(launcher, "Adw") as adw,
               mock.patch.object(launcher, "Gtk"),
-              mock.patch.object(launcher, "tr", side_effect=lambda text: text),
-              mock.patch.object(launcher, "load_contributors", return_value=[])):
+              mock.patch.object(launcher, "tr", side_effect=lambda text: text)):
             window.build_about_page()
         adw.ActionRow.assert_any_call(title="Версия", subtitle=version)
 
