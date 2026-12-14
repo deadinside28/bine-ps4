@@ -398,8 +398,9 @@ void TestShaderScanner(const std::filesystem::path& tmp_dir) {
     ExpectEq(run1.frontend_warmed, 4, "Run1 warmed 4 FrontEnd entries");
     const bool fragment_motion =
         bb_env_on("BB_PRECOMPILE_MOTION_VARIANTS") && !bb_env_on("BB_V2_REFUSE_FS_MOTION");
-    ExpectEq(run1.spirv_compiled, 4 + int(fragment_motion) + int(!bb_env_off("BB_GPL_UNIFY_SYNTH")),
-             "Run1 compiled the base modules and the enabled fragment motion variant");
+    ExpectEq(run1.spirv_compiled,
+             4 + int(fragment_motion) + 2 * int(!bb_env_off("BB_GPL_UNIFY_SYNTH")),
+             "Run1 compiled the base modules, clip_disabled VS variants, and fragment motion");
     ExpectEq(run1.compute_compiled, 1, "Run1 compiled 1 CS module");
     ExpectEq(run1.gpl_states_loaded, 0, "Run1 loaded 0 gpl_states.bin entries");
     if (has_gpl_gpu) {
@@ -748,6 +749,34 @@ void TestPrecompileDefaultsAndStageHashParity() {
                      "Unified RdyStageStateHash matches runtime FloatModes + BufferFormatsState");
         }
     }
+
+    // BB_GPL_FS_DYNAMIC_SPEC changes emitted Ready single-stage SPIR-V (OpSpecConstant vs dynamic
+    // push-constant / row loads), so StageState must distinguish =1 and =0 to avoid cross-loading
+    // incompatible cached .v2 modules (e.g. BGRA->RGBA swap on rollback).
+    const char* prev_dyn = std::getenv("BB_GPL_FS_DYNAMIC_SPEC");
+    const std::string prev_dyn_val = prev_dyn != nullptr ? std::string(prev_dyn) : std::string{};
+    const bool had_dyn = prev_dyn != nullptr;
+#ifndef _WIN32
+    setenv("BB_GPL_FS_DYNAMIC_SPEC", "1", 1);
+    const u64 ss_dyn_on =
+        Vulkan::V2Ready::StageState(0x123456789abcdef0ull, 16u, true, false, false, false, false);
+    const u64 ss_multi_on =
+        Vulkan::V2Ready::StageState(0x123456789abcdef0ull, 16u, true, false, false, true, false);
+    setenv("BB_GPL_FS_DYNAMIC_SPEC", "0", 1);
+    const u64 ss_dyn_off =
+        Vulkan::V2Ready::StageState(0x123456789abcdef0ull, 16u, true, false, false, false, false);
+    const u64 ss_multi_off =
+        Vulkan::V2Ready::StageState(0x123456789abcdef0ull, 16u, true, false, false, true, false);
+    if (had_dyn) {
+        setenv("BB_GPL_FS_DYNAMIC_SPEC", prev_dyn_val.c_str(), 1);
+    } else {
+        unsetenv("BB_GPL_FS_DYNAMIC_SPEC");
+    }
+    Expect(ss_dyn_on != ss_dyn_off,
+           "V2Ready::StageState separates BB_GPL_FS_DYNAMIC_SPEC=1 and =0 for single-stage");
+    ExpectEq(ss_multi_on, ss_multi_off,
+             "V2Ready::StageState ignores BB_GPL_FS_DYNAMIC_SPEC for multistage");
+#endif
 }
 
 } // namespace

@@ -638,6 +638,7 @@ void Emitter::TranslateVector(const GcnV2::Inst& inst) {
             const u32 zf = Emit(Op::Select, Type::F32, false,
                                 {lt_zero(z), ConstF32(5.0f), ConstF32(4.0f)});
             result = choose(xf, yf, zf);
+            cube_id_values.insert(result);
         } else if (name == "V_CUBESC_F32") {
             const u32 x_neg = lt_zero(x);
             const u32 z_neg = lt_zero(z);
@@ -646,12 +647,14 @@ void Emitter::TranslateVector(const GcnV2::Inst& inst) {
             const u32 z_sc = Emit(Op::Select, Type::F32, false,
                                   {z_neg, Emit(Op::FNeg, Type::F32, false, {x}), x});
             result = choose(x_sc, x, z_sc);
+            cube_uv_values.insert(result);
         } else if (name == "V_CUBETC_F32") {
             const u32 y_neg = lt_zero(y);
             const u32 x_tc = Emit(Op::FNeg, Type::F32, false, {y});
             const u32 y_tc = Emit(Op::Select, Type::F32, false,
                                   {y_neg, Emit(Op::FNeg, Type::F32, false, {z}), z});
             result = choose(x_tc, y_tc, x_tc);
+            cube_uv_values.insert(result);
         } else {
             const u32 two = ConstF32(2.0f);
             result = choose(Emit(Op::FMul, Type::F32, false, {x, two}),

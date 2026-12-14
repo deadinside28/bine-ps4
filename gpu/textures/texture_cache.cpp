@@ -51,6 +51,46 @@ TextureCache::TextureCache(const Vulkan::Instance& bine_instance, Vulkan::Schedu
     trigger_gc_samplers = bine_maxSamplers * 3 / 4;
     pressure_gc_samplers = bine_maxSamplers * 7 / 8;
     critical_gc_samplers = bine_maxSamplers * 15 / 16;
+    if (!bb_env_off("BB_V2_CUBE_DUMMY") && instance.GetDevice()) {
+        // The shader addresses the six cube faces through a 2D array descriptor.
+        cube_dummy_image = HostImage{instance.GetDevice(), instance.GetAllocator()};
+        cube_dummy_image.Create({
+            .flags = vk::ImageCreateFlagBits::eCubeCompatible,
+            .imageType = vk::ImageType::e2D,
+            .format = vk::Format::eR8G8B8A8Unorm,
+            .extent = {1, 1, 1},
+            .mipLevels = 1, .arrayLayers = 6, .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+        });
+        const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 6};
+        const vk::Image image = cube_dummy_image;
+        cube_dummy_view = instance.GetDevice().createImageViewUnique({
+            .image = image, .viewType = vk::ImageViewType::e2DArray,
+            .format = vk::Format::eR8G8B8A8Unorm, .subresourceRange = range,
+        }).value;
+        scheduler.RecordInternal("initialize cube dummy", 24, [image, range](vk::CommandBuffer cb) {
+            vk::ImageMemoryBarrier2 barrier{
+                .dstStageMask = vk::PipelineStageFlagBits2::eClear,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image, .subresourceRange = range,
+            };
+            const vk::DependencyInfo dep{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier};
+            cb.pipelineBarrier2(dep);
+            cb.clearColorImage(image, barrier.newLayout, vk::ClearColorValue{}, range);
+            barrier.srcStageMask = barrier.dstStageMask;
+            barrier.srcAccessMask = barrier.dstAccessMask;
+            barrier.dstStageMask = vk::PipelineStageFlagBits2::eAllGraphics;
+            barrier.dstAccessMask = vk::AccessFlagBits2::eShaderSampledRead;
+            barrier.oldLayout = barrier.newLayout;
+            barrier.newLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            cb.pipelineBarrier2(dep);
+        });
+    }
     UpdateMemoryBudget();
     ImageSpares::Start(instance.GetDevice(), instance.GetAllocator(), instance.GetTotalMemoryBudget());
 }

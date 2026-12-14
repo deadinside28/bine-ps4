@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "gcn/formats.h"
+#include "render/stage_state_hash.h"
 #include "render/v2_frontend_cache.h"
 #include "render/v2_stage_synth.h"
 #include "shader/abi_v2/spec_constants.h"
@@ -324,7 +325,7 @@ void TestStageSynth() {
         if (vs_info.attributes.size() == 2u) {
             ExpectEq(vs_info.attributes[0].location, 0u, "attr0 loc == 0");
             ExpectEq(vs_info.attributes[0].dest_vgpr, 4u, "attr0 vgpr == 4");
-            ExpectEq(vs_info.attributes[1].location, 2u, "attr1 loc == 2");
+            ExpectEq(vs_info.attributes[1].location, 1u, "attr1 loc == 1 (sequential)");
             ExpectEq(vs_info.attributes[1].dest_vgpr, 7u, "attr1 vgpr == 7");
         }
         const auto compiled = TryCompileCanonicalStageSpirv(
@@ -369,6 +370,32 @@ void TestStageSynth() {
             Expect(compiled.compute_info->lds_size >= 256, "CS lds_size >= 256");
         }
         ValidateSpirv(compiled.spirv, "ComputeCS");
+    }
+
+    // 7. ComputeStageHash matches between scanner synth and runtime under BB_V2_UNIFIED_COMPUTE=1
+    {
+        auto fe = V2FrontEndCache::Global().GetOrBuild(0xCCC2ull, GcnV2::Spirv::Stage::Compute, 64,
+                                                        kComputeCsCode);
+        Expect(fe && fe->front && fe->front->ok, "Compute CS #2 FrontEnd ok");
+        auto synth = SynthesizeCanonicalComputeInfo(*fe->front, kComputeCsCode, std::nullopt,
+                                                    nullptr, &profile, 0xCCC2ull);
+        GcnV2::Spirv::ImageSpecialization img{};
+        img.slot = 0;
+        img.dim = GcnV2::Spirv::ImageDim::Dim3D;
+        img.format = GcnV2::Spirv::ImageFormatClass::Unknown;
+        synth.images.push_back(img);
+
+        auto runtime = synth;
+        runtime.images[0].is_srgb = true;
+        runtime.images[0].single_mip = true;
+
+        const u64 fp_hash = BinePs4::StageHashUtil::FloatModesHash(synth.float_modes);
+        const u64 synth_hash = BinePs4::StageHashUtil::ComputeStageHash(
+            synth, 64u, fp_hash, std::optional<u64>{0ull}, 0ull);
+        const u64 runtime_hash = BinePs4::StageHashUtil::ComputeStageHash(
+            runtime, 64u, fp_hash, std::optional<u64>{0ull}, 0ull);
+        ExpectEq(synth_hash, runtime_hash,
+                 "ComputeStageHash ignores is_srgb/single_mip under BB_V2_UNIFIED_COMPUTE=1");
     }
 }
 

@@ -66,6 +66,7 @@ extern char** environ;
 #include "render/shader_capture.h"
 #include "render/shader_v2.h"
 #include "render/v2_ready.h"
+#include "render/v2_ready_census.h"
 #include "render/v2_vertex_pull.h"
 #include "render/v2_ready_cpu.h"
 #include "render/v2_float_modes.h"
@@ -243,15 +244,35 @@ void PipelineCache::NoteDrawTarget(const Gcn::Regs& regs) {
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
                                                            const PreparedDraw* prepared,
-                                                           bool indirect) {
+                                                           bool indirect,
+                                                           boost::compat::function_ref<bool()> retry_admission) {
     V2Ready::DrawPhases::Phase ph_select{V2Ready::Active(), V2Ready::PhA_Select};
-    const GraphicsPipeline* pipeline = GetGraphicsPipelineImpl(params, prepared, indirect);
+    const GraphicsPipeline* pipeline = GetGraphicsPipelineImpl(params, prepared, indirect, false, retry_admission);
     ph_select.End();
     V2Ready::DrawPhases::Phase ph_fallback{V2Ready::Active(), V2Ready::PhA_Fallback};
-    if (pipeline != nullptr && pipeline->UsesReady() && pipeline->NonReadyFallback() == nullptr) {
+    // BB_V2_READY_LAZY_FALLBACK (default 1): under synchronous recording (no BB_DRAW_PIPE and no
+    // PassRecord replay), do not eagerly compile a monolithic ready=0 twin for every Ready GPL
+    // pipeline. GateReadySelection and Rasterizer's fallback sites build it on demand only if a
+    // draw actually falls back.
+    static const bool lazy_fallback = !bb_env_off("BB_V2_READY_LAZY_FALLBACK") &&
+                                      !bb_env_on("BB_DRAW_PIPE") && !PassRecord::Enabled();
+    if (!lazy_fallback && pipeline != nullptr && pipeline->UsesReady() &&
+        pipeline->NonReadyFallback() == nullptr) {
         EnsureNonReadyFallback(pipeline, params, indirect);
     }
     return pipeline;
+}
+
+const GraphicsPipeline* PipelineCache::GetOrBuildNonReadyFallback(const GraphicsPipeline* pipeline,
+                                                                  const DrawIndirectParams& params,
+                                                                  bool indirect) {
+    if (pipeline == nullptr || !pipeline->UsesReady()) {
+        return nullptr;
+    }
+    if (pipeline->NonReadyFallback() == nullptr) {
+        EnsureNonReadyFallback(pipeline, params, indirect);
+    }
+    return pipeline->NonReadyFallback();
 }
 
 const GraphicsPipeline* PipelineCache::CatalogTwin(const GraphicsPipeline* plain) {
@@ -402,7 +423,8 @@ const GraphicsPipeline* PipelineCache::GateReadySelection(const GraphicsPipeline
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirectParams params,
                                                                const PreparedDraw* prepared,
-                                                               bool indirect, bool skip_memo) {
+                                                               bool indirect, bool skip_memo,
+                                                               boost::compat::function_ref<bool()> retry_admission) {
     BB_SECTION(APipeline);
     SkipCensus::SetReason(SkipCensus::Reason::None);
     if (!suppress_ready_ && Shader::DrawSharpsEnabled()) {
@@ -468,6 +490,13 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
                             (const void*)fast);
             }
         }
+        return nullptr;
+    }
+    // The full selection just published the exact image variants. The inline draw may
+    // have run admission before those variants existed. Retry only before a real miss.
+    if (!suppress_ready_ && sel.ready_refusal == ShaderV2::ReadyRefusal::GateGnm &&
+        !graphics_pipelines.contains(sel.graphics_key) && retry_admission() &&
+        !RefreshGraphicsKey(sel)) {
         return nullptr;
     }
     if (const auto found = graphics_pipelines.find(sel.graphics_key);
@@ -555,6 +584,12 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipelineImpl(const DrawIndirec
     LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
     if (CompileTrace()) std::printf("Compile: graphics pipeline %#llx\n", (unsigned long long)pipeline_hash);
     TracePipelineKey("graphics", pipeline_hash, sel.graphics_key);
+    if (CompileTrace() && !(sel.graphics_key.v2_stages & Shader::AbiV2::ReadyStageBit)) {
+        std::printf("Ready refusal: pipeline=%#llx reason=%s stage=%u fallback=%u\n",
+                    static_cast<unsigned long long>(pipeline_hash),
+                    V2ReadyCensus::ReadyRefusalName(sel.ready_refusal), sel.ready_refusal_stage,
+                    unsigned(suppress_ready_));
+    }
     if (bb_env_on("BB_CACHE_TRACE") != 0) {
         std::printf("Cache trace: graphics key %#llx stages %#llx %#llx %#llx %#llx %#llx motion "
                     "%u mrt %#x\n",

@@ -52,7 +52,7 @@ namespace Vulkan::ShaderV2 {
 
 namespace {
 
-constexpr u32 PrintEvery = 16;
+constexpr u32 PrintEvery = 1000;
 
 struct HashList {
     bool all = false;
@@ -197,12 +197,8 @@ bool ByDesignFallback(std::string_view reason) {
     return reason.starts_with("stage_mode_");
 }
 
-void Note(bool ok, std::string_view reason) {
+void CountRefusal(std::string_view reason) {
     Stats& s = State();
-    if (ok) {
-        s.generated.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
     s.refused.fetch_add(1, std::memory_order_relaxed);
     std::scoped_lock lock{s.mutex};
     ++s.refused_reasons[std::string(reason)];
@@ -686,7 +682,7 @@ u64 StageHash(u64 pgm_hash, u32 sw_stage, u64 stage_state) {
 }
 
 void NoteRefusal(std::string reason) {
-    Note(false, reason);
+    CountRefusal(reason);
 }
 
 bool Enabled() {
@@ -1212,6 +1208,42 @@ bool ReadyMipBiasWanted() {
     return on;
 }
 
+bool ReadyUnifiedMipBiasWanted() {
+    static const bool on = [] {
+        return ReadyMipBiasWanted() && !bb_env_off("BB_V2_READY_UNIFIED_MIP_BIAS");
+    }();
+    return on;
+}
+
+bool ReadyUnifiedFormatsWanted() {
+    static const bool on = [] {
+        return ReadyWanted() && !bb_env_off("BB_V2_READY_UNIFIED_FORMATS");
+    }();
+    return on;
+}
+
+bool ReadyUnifiedFormatsActive() {
+    static const bool on = [] {
+        return ReadyFormattedWanted() && !ReadyTypedSpecWanted() && ReadyUnifiedFormatsWanted();
+    }();
+    return on;
+}
+
+bool UnifiedImageSpecsWanted() {
+    static const bool on = [] { return !bb_env_off("BB_V2_UNIFIED_IMAGE_SPECS"); }();
+    return on;
+}
+
+bool UnifiedComputeWanted() {
+    static const bool on = [] { return !bb_env_off("BB_V2_UNIFIED_COMPUTE"); }();
+    return on;
+}
+
+bool UnifiedMotionJitterWanted() {
+    static const bool on = [] { return !bb_env_off("BB_V2_UNIFIED_MOTION_JITTER"); }();
+    return on;
+}
+
 bool ReadyMotionWanted() {
     static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_MOTION"); }();
     return on;
@@ -1391,19 +1423,19 @@ Generated Generate(const Shader::Info& info, std::span<const u32> code, u32 user
     if (!vertex_class && !fragment_class && stage != GcnV2::Spirv::Stage::Hull &&
         stage != GcnV2::Spirv::Stage::Domain && stage != GcnV2::Spirv::Stage::Geometry) {
         result.reason = "stage";
-        Note(false, result.reason);
+        CountRefusal(result.reason);
         return result;
     }
     if (stage == GcnV2::Spirv::Stage::Hull || stage == GcnV2::Spirv::Stage::Domain) {
         if (tess == nullptr) {
             result.reason = "tess_state";
-            Note(false, result.reason);
+            CountRefusal(result.reason);
             return result;
         }
     }
     if (stage == GcnV2::Spirv::Stage::Geometry && geometry == nullptr) {
         result.reason = "geometry_state";
-        Note(false, result.reason);
+        CountRefusal(result.reason);
         return result;
     }
     // The push block carries 32 user-data slots. A plain VS+PS pair gives the vertex stage the
@@ -1604,7 +1636,7 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
     if (!translation.ok) {
         result.reason = translation.reason;
         result.detail = translation.detail;
-        Note(false, result.reason);
+        CountRefusal(result.reason);
         return result;
     }
     if (ready != nullptr) {
@@ -1643,7 +1675,7 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
         }
     }
     if (!GcnV2::Slice::ProgramCompatible(translation.ir, translation.plan, stage, result.reason)) {
-        Note(false, result.reason);
+        CountRefusal(result.reason);
         return result;
     }
     const u32 mem_count = translation.ir.MemCount();
@@ -1663,7 +1695,7 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
         !bb_env_off("BB_V2_DYNAMIC_SAMPLER") && (ready == nullptr || ready->allow_images);
     if (!BindablePlan(translation.plan, buffer_offsets, stage, writable_on, result.reason,
                       &translation.ir, allow_dynamic_bda, allow_dynamic_sampler)) {
-        Note(false, result.reason);
+        CountRefusal(result.reason);
         return result;
     }
     if (multistage) {
@@ -1679,7 +1711,7 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
             }));
         if (!Shader::AbiV2::MultistageBufferOffsetsFit(stage_slot, num_buffers)) {
             result.reason = "plan_buffer_offsets";
-            Note(false, result.reason);
+            CountRefusal(result.reason);
             return result;
         }
     }
@@ -1881,6 +1913,9 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
             descriptor.kind == DescriptorKind::SampledImage && stage_images != nullptr
                 ? GcnV2::Spirv::FindImageSpecialization(stage_images, resource.slot)
                 : nullptr;
+        if (image_spec && image_spec->cube && fragment_class && !bb_env_off("BB_V2_CUBE_DUMMY")) {
+            descriptor.usage |= GcnV2::Plan::UsageCubeSlot;
+        }
         const bool bindless_all =
             fragment_class && fragment_info != nullptr && fragment_info->bindless_all;
         descriptor.bindless =
@@ -1911,7 +1946,7 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
                                  descriptor.kind == DescriptorKind::Sampler)) {
             if (resource.source_count != descriptor.dwords || descriptor.dwords > 8) {
                 result.reason = "ready_sharp_source";
-                Note(false, result.reason);
+                CountRefusal(result.reason);
                 return result;
             }
             for (u32 i = 0; i < descriptor.dwords; ++i) {
@@ -1927,7 +1962,7 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
                                       : src.kind == GcnV2::Plan::RefKind::Immediate));
                 if (!src_ok) {
                     result.reason = "ready_sharp_source";
-                    Note(false, result.reason);
+                    CountRefusal(result.reason);
                     return result;
                 }
             }
@@ -2042,13 +2077,13 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
                 std::fclose(file);
             }
         }
-        Note(false, result.reason);
+        CountRefusal(result.reason);
         return result;
     }
     result.spirv = std::move(translation.spirv);
     result.bindless = translation.bindless;
     result.ok = true;
-    Note(true, {});
+    const u64 generated = State().generated.fetch_add(1, std::memory_order_relaxed) + 1;
     {
         // The allowlist is chosen from these lines: which programs the v2 gate accepts.
         std::scoped_lock lock{State().mutex};
@@ -2060,8 +2095,7 @@ Generated FinishGenerated(const Shader::Info& info, GcnV2::Translation& translat
                         result.descriptors.size());
         }
     }
-    const u64 considered = State().considered.load(std::memory_order_relaxed);
-    if (considered % PrintEvery == 0) {
+    if (generated % PrintEvery == 0) {
         std::scoped_lock lock{State().mutex};
         PrintLocked("progress");
     }

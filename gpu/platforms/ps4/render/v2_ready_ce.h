@@ -12,6 +12,7 @@
 #include "gnm_lib/bbport_gnm_admit_contracts.h"
 #include "shader/abi_v2/ready.h"
 #include "shader/profile.h"
+#include "shim/bb_env.h"
 
 namespace Vulkan::V2Ready {
 
@@ -27,7 +28,7 @@ public:
     CeTracker() : bits{std::make_unique<std::atomic<u64>[]>(Shader::AbiV2::ReadyCeBitmapWords)} {}
 
     bool Note(VAddr address, u64 size) noexcept {
-        if (BbGnmAdmitContracts::Enabled()) {
+        if (FineEnabled()) {
             return NoteFine(address, size);
         }
         u64 first, end;
@@ -81,7 +82,7 @@ public:
     }
 
     bool Touches(VAddr address, u64 size) const noexcept {
-        if (BbGnmAdmitContracts::Enabled()) {
+        if (FineEnabled()) {
             return TouchesFine(address, size);
         }
         if (!Any()) {
@@ -100,10 +101,15 @@ public:
     }
 
     bool Any() const noexcept {
-        if (BbGnmAdmitContracts::Enabled()) {
+        if (FineEnabled()) {
             return fine_any.load(std::memory_order_acquire);
         }
         return any.load(std::memory_order_acquire);
+    }
+
+    static bool FineEnabled() noexcept {
+        static const bool fine_wanted = !bb_env_off("BB_V2_READY_CE_FINE");
+        return fine_wanted || BbGnmAdmitContracts::Enabled();
     }
 
     void ResetForUnitTest() noexcept {

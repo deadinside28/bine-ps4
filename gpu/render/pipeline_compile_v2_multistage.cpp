@@ -213,12 +213,14 @@ GcnV2::Spirv::FloatModes MultiStageFloatModes(const PipelineSelection& selection
 
 u64 MultiStageStateHash(const PipelineSelection& selection, const Shader::Profile& profile,
                         const Shader::Info& info, std::span<const u32> code, u64 base,
-                        u64 pipeline_state) {
+                        u64 pipeline_state, bool ready_unified_formats = false) {
     u64 hash = HashCombine(base, pipeline_state);
     hash = HashCombine(
         hash, ShaderV2::FloatModesHash(MultiStageFloatModes(selection, profile, info.sw_stage)));
-    hash = HashCombine(hash, ShaderV2::BufferFormatsState(info));
-    hash = HashCombine(hash, ShaderV2::TableFormatsState(info, code));
+    hash = HashCombine(hash, ready_unified_formats ? u64(info.buffers.size())
+                                                   : ShaderV2::BufferFormatsState(info));
+    hash = HashCombine(hash, ready_unified_formats ? 0ull
+                                                   : ShaderV2::TableFormatsState(info, code));
     return hash;
 }
 
@@ -422,7 +424,8 @@ bool PipelineCache::TryV2MultiStageReady(
                                 const GcnV2::Spirv::VertexStageInfo* vertex,
                                 const GcnV2::Spirv::FragmentStageInfo* fragment) {
         const Shader::Info& info = *selection.infos[u32(sw)];
-        u64 hash = MultiStageStateHash(selection, profile, info, code, state, pipeline_state);
+        u64 hash = MultiStageStateHash(selection, profile, info, code, state, pipeline_state,
+                                       ShaderV2::ReadyUnifiedFormatsActive());
         hash = HashCombine(hash, u64(ShaderV2::EffectiveSubgroupSize(info, code, profile)));
         u64 ready_key = 0;
         ShaderV2::ReadyRefusal refusal = ShaderV2::ReadyRefusal::Unknown;
@@ -570,7 +573,8 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
                           const GcnV2::Spirv::VertexStageInfo* vertex,
                           const GcnV2::Spirv::FragmentStageInfo* fragment, bool bindless) {
         const Shader::Info& info = *selection.infos[u32(sw)];
-        u64 hash = MultiStageStateHash(selection, profile, info, code, state, pipeline_state);
+        u64 hash = MultiStageStateHash(selection, profile, info, code, state, pipeline_state,
+                                       ShaderV2::ReadyUnifiedFormatsActive());
         hash = HashCombine(hash, u64(ShaderV2::EffectiveSubgroupSize(info, code, profile)));
         if (bindless) {
             hash = ShaderV2::BindlessStageState(info, hash);

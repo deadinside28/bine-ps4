@@ -59,11 +59,14 @@ namespace Vulkan::ShaderV2 {
     const GcnV2::FrontEnd& front, const Shader::Profile& profile, bool pulled = false,
     const BbShaderScan::VsShaderMeta* vs_meta = nullptr);
 
-/// Game-agnostic synthesis of `ComputeInfo` directly from `GcnV2::FrontEnd` (canonical {64,1,1}
-/// workgroup size, LDS size from shared memory ops, user-data dwords, Cube/3D image dims).
+/// Game-agnostic synthesis of `ComputeInfo` directly from `GcnV2::FrontEnd` (Gnmx `CsShaderMeta`
+/// registers when available, else canonical {64,1,1} workgroup size, LDS size from shared memory
+/// ops, user-data dwords, Cube/3D/atomic image specs).
 [[nodiscard]] GcnV2::Spirv::ComputeInfo SynthesizeCanonicalComputeInfo(
     const GcnV2::FrontEnd& front, std::span<const u32> code,
-    std::optional<std::array<u32, 3>> num_thread_override = std::nullopt);
+    std::optional<std::array<u32, 3>> num_thread_override = std::nullopt,
+    const BbShaderScan::CsShaderMeta* cs_meta = nullptr,
+    const Shader::Profile* profile = nullptr, u64 program_hash = 0);
 
 struct CanonicalStageCompileResult {
     bool ok = false;
@@ -89,7 +92,8 @@ struct CanonicalStageCompileResult {
     std::optional<std::array<u32, 3>> compute_num_thread = std::nullopt,
     const BbShaderScan::VsShaderMeta* vs_meta = nullptr,
     const BbShaderScan::PsShaderMeta* ps_meta = nullptr,
-    bool force_clip_disabled = false);
+    bool force_clip_disabled = false,
+    const BbShaderScan::CsShaderMeta* cs_meta = nullptr);
 
 /// Convenience overload using a `CachedFrontEnd` from `V2FrontEndCache`.
 [[nodiscard]] CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
@@ -98,7 +102,8 @@ struct CanonicalStageCompileResult {
     std::optional<std::array<u32, 3>> compute_num_thread = std::nullopt,
     const BbShaderScan::VsShaderMeta* vs_meta = nullptr,
     const BbShaderScan::PsShaderMeta* ps_meta = nullptr,
-    bool force_clip_disabled = false);
+    bool force_clip_disabled = false,
+    const BbShaderScan::CsShaderMeta* cs_meta = nullptr);
 
 /// Returns true when `front` is eligible for a second canonical `motion_vectors = true` Ready
 /// variant during `ShaderScanner::RunStartupPrecompile`.

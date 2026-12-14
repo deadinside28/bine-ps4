@@ -360,6 +360,25 @@ enum class ReadyResourceDetail : u8 {
 /// when the temporal upscaler's scene LOD bias is active instead of failing the scene_mip_bias gate.
 [[nodiscard]] bool ReadyMipBiasWanted();
 
+/// BB_V2_READY_UNIFIED_MIP_BIAS: always tag eligible >=5-MRT Ready fragment samplers with bit 8
+/// (apply_scene_mip_bias) so a single FS SPIR-V serves both native (extra_lod_bias=0) and upscaled
+/// modes without compiling a second FS variant or failing scene_mip_bias gates on native draws.
+[[nodiscard]] bool ReadyUnifiedMipBiasWanted();
+
+/// BB_V2_READY_UNIFIED_FORMATS: omit BufferFormatsState and TableFormatsState from Ready stage
+/// keys when BB_V2_READY_FORMATTED=1 and BB_V2_READY_TYPED_SPEC=0.
+[[nodiscard]] bool ReadyUnifiedFormatsWanted();
+[[nodiscard]] bool ReadyUnifiedFormatsActive();
+
+/// BB_V2_UNIFIED_IMAGE_SPECS: omit single_mip from v2/Ready image specialization keys.
+[[nodiscard]] bool UnifiedImageSpecsWanted();
+
+/// BB_V2_UNIFIED_COMPUTE: unify compute stage state hashes and specializations.
+[[nodiscard]] bool UnifiedComputeWanted();
+
+/// BB_V2_UNIFIED_MOTION_JITTER: unify dynamic scene_jitter across native/upscaled VS modules.
+[[nodiscard]] bool UnifiedMotionJitterWanted();
+
 /// BB_V2_READY_MOTION: Ready VS/PS and VertexPull modules may carry object motion vectors
 /// (selection.motion) while the recorder supplies the camera and bone/instance descriptors.
 [[nodiscard]] bool ReadyMotionWanted();
@@ -657,7 +676,8 @@ struct Generated {
                                     GcnV2::Spirv::VertexStageInfo* vertex,
                                     GcnV2::Spirv::FragmentStageInfo* fragment,
                                     GcnV2::Spirv::FloatModes* float_modes,
-                                    std::string& reason);
+                                    std::string& reason,
+                                    bool ready_unified_formats = false);
 
 /// Counts a module refusal the caller found before Generate (the same counters and summary as
 /// Generate's own refusals).

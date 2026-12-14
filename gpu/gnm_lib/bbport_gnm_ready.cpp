@@ -88,7 +88,8 @@ constexpr u32 kStageEnableContextOffset = 0x02D5;
 constexpr u32 kMaxIndirectDepth = 4;
 constexpr u32 kMaxNopRunDwords = 16;
 constexpr u32 kMaxReadyChunks = 32;
-constexpr u32 kMaxAdmittedPerDraw = 16;
+constexpr u32 kMaxAdmittedPerDraw = 32;
+constexpr u32 kMaxPublishedVariants = 24;
 
 constexpr u32 kRingSlots = 32768;
 constexpr u32 kIndexSlots = 131072;
@@ -233,6 +234,23 @@ std::atomic<int> g_scan_mode{int(BbGnmReadyQueue::Mode::Off)};
 
 std::mutex g_publish_mutex;
 std::unordered_map<StageKey, std::vector<PublishedVariant>, StageKeyHash> g_published_stages;
+
+struct HashStageKey {
+    u64 pgm_hash = 0;
+    u32 sw_stage = 0;
+    bool operator==(const HashStageKey&) const = default;
+};
+
+struct HashStageKeyHash {
+    std::size_t operator()(const HashStageKey& k) const noexcept {
+        u64 h = k.pgm_hash * 0x9E3779B97F4A7C15ull;
+        h ^= u64(k.sw_stage) * 0xBF58476D1CE4E5B9ull;
+        return std::size_t(h ^ (h >> 30));
+    }
+};
+
+std::unordered_map<HashStageKey, std::vector<PublishedVariant>, HashStageKeyHash>
+    g_precompiled_stages;
 
 /// Moves on every write to `g_published_stages` (a new variant, a replacement, a clear). A
 /// published variant's fetch description is immutable for its (pgm_hash, stage_state) key, so a
@@ -853,25 +871,108 @@ enum class RejectReason : u8 {
 };
 
 struct DrawCandidates {
-    std::array<PublishedVariant, 8> vs_variants;
-    std::array<PublishedVariant, 8> ps_variants;
+    std::array<PublishedVariant, kMaxPublishedVariants> vs_variants;
+    std::array<PublishedVariant, kMaxPublishedVariants> ps_variants;
     u32 vs_count = 0;
     u32 ps_count = 0;
 };
 
+[[nodiscard]] u64 TryReadProgramHashAt(u64 pgm_addr) noexcept {
+    if (pgm_addr == 0 || (pgm_addr & 3u) != 0) {
+        return 0;
+    }
+    static const bool host_header = !bb_env_off("BB_GPL_READY_HOST_HEADER");
+    if (host_header) {
+        // This is a CPU read of the executable. It need not be resident in the shader BDA window.
+        u64 hash = 0;
+        if (BinePs4::Host::IsMapped(pgm_addr, 8)) {
+            Guarded([&] {
+                const auto* code = reinterpret_cast<const u32*>(pgm_addr);
+                const u64 offset = (u64(code[1]) + 1u) * 8u;
+                if (code[0] != 0xBEEB03FFu || offset > 0x400000u ||
+                    !BinePs4::Host::IsMapped(pgm_addr + offset, sizeof(Gcn::BinaryInfo))) {
+                    return;
+                }
+                const auto* header = reinterpret_cast<const Gcn::BinaryInfo*>(pgm_addr + offset);
+                if (header->Valid()) hash = header->shader_hash;
+            });
+        }
+        if (hash != 0) return hash;
+    }
+    const auto* ops = BinePs4::Ready();
+    if (ops == nullptr || ops->stage_roots_backed == nullptr) {
+        return 0;
+    }
+    std::array<u32, 16> ud{};
+    ud[0] = static_cast<u32>(pgm_addr & 0xFFFFFFFFull);
+    ud[1] = static_cast<u32>(pgm_addr >> 32);
+    std::array<u32, 16> bytes{};
+    bytes[0] = 8u;
+    if (ops->stage_roots_backed(1u, ud.data(), u32(ud.size()), bytes.data(), u32(bytes.size())) ==
+        0) {
+        return 0;
+    }
+    const auto* code = reinterpret_cast<const u32*>(pgm_addr);
+    constexpr u32 kMovVccHi = 0xBEEB03FFu;
+    if (code[0] != kMovVccHi) {
+        return 0;
+    }
+    const u32 at_dword = (code[1] + 1u) * 2u;
+    if (at_dword > 0x100000u) {
+        return 0;
+    }
+    bytes[0] = at_dword * 4u + static_cast<u32>(sizeof(Gcn::BinaryInfo));
+    if (ops->stage_roots_backed(1u, ud.data(), u32(ud.size()), bytes.data(), u32(bytes.size())) ==
+        0) {
+        return 0;
+    }
+    const Gcn::BinaryInfo* info = Gcn::DirectBinaryInfo(code);
+    return info != nullptr ? info->shader_hash : 0ull;
+}
+
+auto MaterializePrecompiledLocked(u64 pgm_addr, u32 sw_stage) noexcept {
+    if (g_precompiled_stages.empty() || bb_env_off("BB_GPL_PREPUBLISH_READY") != 0) {
+        return g_published_stages.end();
+    }
+    const u64 pgm_hash = TryReadProgramHashAt(pgm_addr);
+    if (pgm_hash == 0) {
+        return g_published_stages.end();
+    }
+    const auto pre_it = g_precompiled_stages.find(HashStageKey{pgm_hash, sw_stage});
+    if (pre_it == g_precompiled_stages.end() || pre_it->second.empty()) {
+        return g_published_stages.end();
+    }
+    g_publish_generation.fetch_add(1, std::memory_order_release);
+    auto& dst = g_published_stages[StageKey{pgm_addr, sw_stage}];
+    dst.reserve(pre_it->second.size());
+    for (const auto& src : pre_it->second) {
+        if (dst.size() >= kMaxPublishedVariants) {
+            break;
+        }
+        PublishedVariant v = src;
+        v.pgm_addr = pgm_addr;
+        dst.push_back(std::move(v));
+    }
+    g_stages_published.fetch_add(dst.size(), std::memory_order_relaxed);
+    return g_published_stages.find(StageKey{pgm_addr, sw_stage});
+}
+
 void LookupPublishedCandidates(u64 pgm_addr, u32 sw_stage, bool include_imageless,
-                               std::array<PublishedVariant, 8>& out,
+                               std::array<PublishedVariant, kMaxPublishedVariants>& out,
                                u32& out_count) noexcept {
     out_count = 0;
     if (pgm_addr == 0) {
         return;
     }
     std::scoped_lock lock{g_publish_mutex};
-    const auto it = g_published_stages.find(StageKey{pgm_addr, sw_stage});
+    auto it = g_published_stages.find(StageKey{pgm_addr, sw_stage});
     if (it == g_published_stages.end()) {
-        return;
+        it = MaterializePrecompiledLocked(pgm_addr, sw_stage);
+        if (it == g_published_stages.end()) {
+            return;
+        }
     }
-    std::array<PublishedVariant, 8> imageless{};
+    std::array<PublishedVariant, kMaxPublishedVariants> imageless{};
     u32 imageless_count = 0;
     for (const auto& v : it->second) {
         if (v.has_images) {
@@ -1187,7 +1288,7 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
         std::array<u32, kUserDataDwords> ud{};
         u16 valid_ud = 0;
         bool have_header = false;
-        std::array<PublishedVariant, 8> variants{};
+        std::array<PublishedVariant, kMaxPublishedVariants> variants{};
         u32 variant_count = 0;
     };
     std::array<ActiveStage, 4> active{};
@@ -1481,10 +1582,14 @@ void HandleDrawPacket(const CpMirror& m, u64 guest_draw_addr, u64 submit_stamp, 
                                       std::span<const u32> ud_span,
                                       u16 ud_lib_mask, u16 valid_ud_mask) {
         static const bool mip_bias_wanted = !bb_env_off("BB_V2_READY_MIP_BIAS");
+        static const bool unified_mip_bias =
+            mip_bias_wanted && !bb_env_off("BB_V2_READY_UNIFIED_MIP_BIAS");
+        const bool active_bias = BinePs4::Ready()->scene_mip_bias_active() != 0;
+        const bool mip_bias_mismatch =
+            active_bias ? !v.uses_scene_mip_bias : (!unified_mip_bias && v.uses_scene_mip_bias);
         if (v.sw_stage == u32(Shader::SwStage::Fragment) &&
             std::popcount(v.mrt_mask & 0xffu) >= 5 &&
-            mip_bias_wanted &&
-            v.uses_scene_mip_bias != (BinePs4::Ready()->scene_mip_bias_active() != 0)) {
+            mip_bias_wanted && mip_bias_mismatch) {
             note_reject(RejectReason::Resolve);
             return;
         }
@@ -2520,13 +2625,219 @@ bool PublishReadyStage(const StagePublishInfo& info) noexcept {
             return false;
         }
     }
-    if (vec.size() >= 8) {
+    if (vec.size() >= kMaxPublishedVariants) {
         vec.erase(vec.begin());
     }
     vec.push_back(std::move(var));
     NoteLastPublished(pgm_addr, info.sw_stage, info.pgm_hash, info.stage_state, info.mrt_mask);
     g_stages_published.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+bool PublishPrecompiledReadyStage(const StagePublishInfo& info) noexcept {
+    if (!info.ready || info.pgm_hash == 0 || !info.has_images || info.resources.empty() ||
+        bb_env_off("BB_GPL_PREPUBLISH_READY") != 0) {
+        return false;
+    }
+    PublishedVariant var;
+    var.pgm_addr = 0;
+    var.pgm_hash = info.pgm_hash;
+    var.sw_stage = info.sw_stage;
+    var.stage_state = info.stage_state;
+    var.root_ptr_mask = info.root_ptr_mask;
+    var.cpu_root_ptr_mask = info.cpu_root_ptr_mask;
+    var.root_read_bytes = info.root_read_bytes;
+    var.sharp_ud_mask = info.sharp_ud_mask;
+    var.force_degamma = info.force_degamma;
+    var.uses_scene_mip_bias = info.uses_scene_mip_bias;
+    var.flags = info.flags;
+    var.mrt_mask = info.mrt_mask;
+    var.fetch = info.fetch;
+    var.has_images = true;
+    var.resources.assign(info.resources.begin(), info.resources.end());
+    var.vertex_sharps_known = info.vertex_sharps_known;
+    var.vertex_sharps.assign(info.vertex_sharps.begin(), info.vertex_sharps.end());
+
+    std::scoped_lock lock{g_publish_mutex};
+    auto& vec = g_precompiled_stages[HashStageKey{info.pgm_hash, info.sw_stage}];
+    for (auto& existing : vec) {
+        if (existing.stage_state == var.stage_state) {
+            existing = std::move(var);
+            return false;
+        }
+    }
+    if (vec.size() >= kMaxPublishedVariants) {
+        return false;
+    }
+    vec.push_back(std::move(var));
+    return true;
+}
+
+namespace {
+
+struct PrecompiledMetaHeader {
+    u32 magic = 0x4D524742u; // "BGRM"
+    u32 version = 1u;
+    u32 v2_module_version = 0;
+    u32 variant_count = 0;
+    u64 translator_hash = 0;
+    u64 ready_flags = 0;
+    u64 game_scan_fingerprint = 0;
+};
+
+struct PrecompiledVariantDisk {
+    u64 pgm_hash = 0;
+    u64 stage_state = 0;
+    u32 sw_stage = 0;
+    u32 flags = 0;
+    u32 mrt_mask = 0;
+    u32 resource_count = 0;
+    u16 root_ptr_mask = 0;
+    u16 cpu_root_ptr_mask = 0;
+    u16 sharp_ud_mask = 0;
+    u8 force_degamma = 0;
+    u8 uses_scene_mip_bias = 0;
+    std::array<u32, 16> root_read_bytes{};
+};
+
+} // namespace
+
+bool SavePrecompiledReadyStages(const char* path, u32 v2_module_version, u64 translator_hash,
+                                u64 ready_flags, u64 game_scan_fingerprint) noexcept {
+    if (path == nullptr || path[0] == '\0' || bb_env_off("BB_GPL_PREPUBLISH_READY") != 0) {
+        return false;
+    }
+    std::vector<PublishedVariant> snapshot;
+    {
+        std::scoped_lock lock{g_publish_mutex};
+        if (g_precompiled_stages.empty()) {
+            return false;
+        }
+        snapshot.reserve(g_precompiled_stages.size() * 2);
+        for (const auto& [key, vec] : g_precompiled_stages) {
+            for (const auto& v : vec) {
+                if (v.has_images && !v.resources.empty()) {
+                    snapshot.push_back(v);
+                }
+            }
+        }
+    }
+    if (snapshot.empty()) {
+        return false;
+    }
+    const std::string tmp_path = std::string{path} + ".tmp";
+    FILE* f = std::fopen(tmp_path.c_str(), "wb");
+    if (f == nullptr) {
+        return false;
+    }
+    PrecompiledMetaHeader hdr{};
+    hdr.v2_module_version = v2_module_version;
+    hdr.variant_count = static_cast<u32>(snapshot.size());
+    hdr.translator_hash = translator_hash;
+    hdr.ready_flags = ready_flags;
+    hdr.game_scan_fingerprint = game_scan_fingerprint;
+    bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1;
+    for (const auto& v : snapshot) {
+        if (!ok) {
+            break;
+        }
+        PrecompiledVariantDisk rec{};
+        rec.pgm_hash = v.pgm_hash;
+        rec.stage_state = v.stage_state;
+        rec.sw_stage = v.sw_stage;
+        rec.flags = v.flags;
+        rec.mrt_mask = v.mrt_mask;
+        rec.resource_count = static_cast<u32>(v.resources.size());
+        rec.root_ptr_mask = v.root_ptr_mask;
+        rec.cpu_root_ptr_mask = v.cpu_root_ptr_mask;
+        rec.sharp_ud_mask = v.sharp_ud_mask;
+        rec.force_degamma = v.force_degamma ? 1u : 0u;
+        rec.uses_scene_mip_bias = v.uses_scene_mip_bias ? 1u : 0u;
+        rec.root_read_bytes = v.root_read_bytes;
+        ok = std::fwrite(&rec, sizeof(rec), 1, f) == 1 &&
+             std::fwrite(v.resources.data(), sizeof(BineReadyResourceSlot), v.resources.size(), f) ==
+                 v.resources.size();
+    }
+    if (std::fclose(f) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    if (std::rename(tmp_path.c_str(), path) != 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+u64 LoadPrecompiledReadyStages(const char* path, u32 v2_module_version, u64 translator_hash,
+                               u64 ready_flags, u64 game_scan_fingerprint) noexcept {
+    if (path == nullptr || path[0] == '\0' || bb_env_off("BB_GPL_PREPUBLISH_READY") != 0) {
+        return 0;
+    }
+    FILE* f = std::fopen(path, "rb");
+    if (f == nullptr) {
+        return 0;
+    }
+    PrecompiledMetaHeader hdr{};
+    if (std::fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != 0x4D524742u || hdr.version != 1u ||
+        hdr.v2_module_version != v2_module_version || hdr.translator_hash != translator_hash ||
+        hdr.ready_flags != ready_flags || hdr.game_scan_fingerprint != game_scan_fingerprint ||
+        hdr.variant_count == 0 || hdr.variant_count > 262144u) {
+        std::fclose(f);
+        return 0;
+    }
+    std::vector<PublishedVariant> loaded;
+    loaded.reserve(hdr.variant_count);
+    for (u32 i = 0; i < hdr.variant_count; ++i) {
+        PrecompiledVariantDisk rec{};
+        if (std::fread(&rec, sizeof(rec), 1, f) != 1 || rec.resource_count == 0 ||
+            rec.resource_count > 256u) {
+            std::fclose(f);
+            return 0;
+        }
+        PublishedVariant v;
+        v.pgm_hash = rec.pgm_hash;
+        v.stage_state = rec.stage_state;
+        v.sw_stage = rec.sw_stage;
+        v.flags = rec.flags;
+        v.mrt_mask = rec.mrt_mask;
+        v.root_ptr_mask = rec.root_ptr_mask;
+        v.cpu_root_ptr_mask = rec.cpu_root_ptr_mask;
+        v.sharp_ud_mask = rec.sharp_ud_mask;
+        v.force_degamma = rec.force_degamma != 0;
+        v.uses_scene_mip_bias = rec.uses_scene_mip_bias != 0;
+        v.root_read_bytes = rec.root_read_bytes;
+        v.has_images = true;
+        v.resources.resize(rec.resource_count);
+        if (std::fread(v.resources.data(), sizeof(BineReadyResourceSlot), rec.resource_count, f) !=
+            rec.resource_count) {
+            std::fclose(f);
+            return 0;
+        }
+        loaded.push_back(std::move(v));
+    }
+    std::fclose(f);
+    std::scoped_lock lock{g_publish_mutex};
+    u64 added = 0;
+    for (auto& v : loaded) {
+        auto& vec = g_precompiled_stages[HashStageKey{v.pgm_hash, v.sw_stage}];
+        bool dup = false;
+        for (auto& existing : vec) {
+            if (existing.stage_state == v.stage_state) {
+                existing = std::move(v);
+                dup = true;
+                break;
+            }
+        }
+        if (!dup && vec.size() < kMaxPublishedVariants) {
+            vec.push_back(std::move(v));
+            ++added;
+        }
+    }
+    return added;
 }
 
 void VisitRecordedStages(u64 pgm_addr, u32 sw_stage, RecordedStageVisitor visit,
@@ -2538,7 +2849,13 @@ void VisitRecordedStages(u64 pgm_addr, u32 sw_stage, RecordedStageVisitor visit,
     const bool want_imageless = imageless_cp || CaptureKeyOnce();
     const u64 addr = pgm_addr & kAddressMask;
     std::scoped_lock lock{g_publish_mutex};
-    const auto it = g_published_stages.find(StageKey{addr, sw_stage});
+    const auto it = [&] {
+        auto found = g_published_stages.find(StageKey{addr, sw_stage});
+        if (found == g_published_stages.end()) {
+            found = MaterializePrecompiledLocked(addr, sw_stage);
+        }
+        return found;
+    }();
     if (it == g_published_stages.end()) {
         return;
     }
@@ -3947,6 +4264,7 @@ void ResetForTest() noexcept {
     {
         std::scoped_lock lock{g_publish_mutex};
         g_published_stages.clear();
+        g_precompiled_stages.clear();
         g_publish_generation.fetch_add(1, std::memory_order_release);
         g_last_published = {};
     }

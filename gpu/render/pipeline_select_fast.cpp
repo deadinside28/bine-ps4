@@ -200,7 +200,8 @@ u64 PipelineCache::StageDrawSpec(const Shader::Info& info,
 }
 
 u64 PipelineCache::V2StageState(const Shader::Info& info, SwStage stage,
-                                std::span<const u32> code) const {
+                                std::span<const u32> code,
+                                bool ready_unified_formats) const {
     if (!ShaderV2::Enabled()) {
         return 0;
     }
@@ -209,7 +210,7 @@ u64 PipelineCache::V2StageState(const Shader::Info& info, SwStage stage,
     std::string reason;
     if (!ShaderV2::ModuleStageState(info, sel.runtime_infos[u32(stage)], profile,
                                     regs.vs_output_control, regs.clip_user_data, code, state,
-                                    nullptr, nullptr, nullptr, reason)) {
+                                    nullptr, nullptr, nullptr, reason, ready_unified_formats)) {
         return 0;
     }
     return state;
@@ -550,8 +551,10 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             // The vertex sharp set is not part of the memo key, so the sibling's ReadyFetchSpec
             // is compared first; a mismatch means this draw is another specialization.
             const u8 want_scene_mip_bias =
-                u8(ShaderV2::ReadyMipBiasWanted() && V2Ready::SceneMipBiasActive());
+                u8(ShaderV2::ReadyMipBiasWanted() &&
+                   (ShaderV2::ReadyUnifiedMipBiasWanted() || V2Ready::SceneMipBiasActive()));
             bool skip_upgrade = false;
+            const bool ready_unified = ShaderV2::ReadyUnifiedFormatsActive();
             if (PlainUpgradeWanted() && !suppress_ready_ && V2Ready::Available()) {
                 RememberedVariant* plain_sibling = nullptr;
                 RememberedVariant* ready_sibling = nullptr;
@@ -559,8 +562,12 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                     RememberedVariant& v = h.variants[variant];
                     if (v.pipeline == nullptr || v.vs_spec != vs_spec || v.ps_spec != ps_spec ||
                         v.fetch != fetch_spec || v.motion != u8(motion) ||
-                        v.scene_mip_bias != want_scene_mip_bias ||
-                        v.table_formats != spec_table_formats) {
+                        v.scene_mip_bias != want_scene_mip_bias) {
+                        continue;
+                    }
+                    const u64 expected_tf =
+                        (v.pipeline->UsesReady() && ready_unified) ? 0ull : spec_table_formats;
+                    if (v.table_formats != expected_tf) {
                         continue;
                     }
                     if (v.pipeline->UsesReady()) {
@@ -611,8 +618,12 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
                 // fetch shader, the permutation pair, motion and the v2 table formats.
                 if (v.pipeline == nullptr || v.vs_spec != vs_spec || v.ps_spec != ps_spec ||
                     v.fetch != fetch_spec || v.motion != u8(motion) ||
-                    v.scene_mip_bias != want_scene_mip_bias ||
-                    v.table_formats != spec_table_formats) {
+                    v.scene_mip_bias != want_scene_mip_bias) {
+                    continue;
+                }
+                const u64 expected_tf =
+                    (v.pipeline->UsesReady() && ready_unified) ? 0ull : spec_table_formats;
+                if (v.table_formats != expected_tf) {
                     continue;
                 }
                 // A catalog publication wants the pulled form, an inline draw the hardware
@@ -772,15 +783,36 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         u64 pulled_fetch = 0;
         const bool want_pull = V2VertexPull::Wanted();
         const u8 want_scene_mip_bias =
-            u8(ShaderV2::ReadyMipBiasWanted() && V2Ready::SceneMipBiasActive());
+            u8(ShaderV2::ReadyMipBiasWanted() &&
+               (ShaderV2::ReadyUnifiedMipBiasWanted() || V2Ready::SceneMipBiasActive()));
+        const bool ready_unified = ShaderV2::ReadyUnifiedFormatsActive();
+        bool ready_v2_state_known = false;
+        u64 ready_vs_v2_state = 0;
+        u64 ready_ps_v2_state = 0;
         for (size_t entry_way = 0; entry_way < RememberedEntryWays; ++entry_way) {
             RememberedEntry& e = remembered_entries[entry_base + entry_way];
             if (e.pipeline == nullptr || !(e.key == select_key) || e.vs != h.vs ||
                 e.ps != h.ps || e.vs_perm != vs_perm || e.ps_perm != ps_perm ||
                 e.motion != u8(motion) || e.scene_mip_bias != want_scene_mip_bias ||
-                e.table_formats != table_formats ||
-                e.vs_v2_state != vs_v2_state || e.ps_v2_state != ps_v2_state ||
                 e.pipeline->VertexPulled() != want_pull) {
+                continue;
+            }
+            if (e.pipeline->UsesReady() && ready_unified) {
+                if (!ready_v2_state_known) {
+                    ready_vs_v2_state =
+                        h.vs != nullptr ? V2StageState(h.vs->info, SwStage::Vertex, vs_code, true)
+                                        : 0;
+                    ready_ps_v2_state =
+                        h.ps != nullptr ? V2StageState(h.ps->info, SwStage::Fragment, ps_code, true)
+                                        : 0;
+                    ready_v2_state_known = true;
+                }
+                if (e.table_formats != 0 || e.vs_v2_state != ready_vs_v2_state ||
+                    e.ps_v2_state != ready_ps_v2_state) {
+                    continue;
+                }
+            } else if (e.table_formats != table_formats || e.vs_v2_state != vs_v2_state ||
+                       e.ps_v2_state != ps_v2_state) {
                 continue;
             }
             // The form is part of the match, so an entry of the other form cannot answer this
@@ -935,16 +967,20 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
             ++remembered_why[9];
             return;
         }
-        const u64 v2_state = V2StageState(program->info, sw, params.code);
+        const bool use_ready_unified =
+            pipeline->UsesReady() && ShaderV2::ReadyUnifiedFormatsActive();
+        const u64 v2_state = V2StageState(program->info, sw, params.code, use_ready_unified);
         if (sw == SwStage::Fragment) {
             ps_prog = program;
-            ps_formats = ShaderV2::TableFormatsState(program->info, params.code);
+            ps_formats =
+                use_ready_unified ? 0ull : ShaderV2::TableFormatsState(program->info, params.code);
             ps_v2_state = v2_state;
             ps_hash = hash;
             ps_perm = u32(program->last_used);
         } else {
             vs_prog = program;
-            vs_formats = ShaderV2::TableFormatsState(program->info, params.code);
+            vs_formats =
+                use_ready_unified ? 0ull : ShaderV2::TableFormatsState(program->info, params.code);
             vs_v2_state = v2_state;
             vs_hash = hash;
             vs_perm = u32(program->last_used);
@@ -1003,7 +1039,9 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
                                               false, ShaderV2::ReadyFlatOnlyWanted())
                         : 0;
     };
-    const bool scene_mip_bias = ShaderV2::ReadyMipBiasWanted() && V2Ready::SceneMipBiasActive();
+    const bool scene_mip_bias =
+        ShaderV2::ReadyMipBiasWanted() &&
+        (ShaderV2::ReadyUnifiedMipBiasWanted() || V2Ready::SceneMipBiasActive());
     const bool ps_scene_mip_bias =
         std::popcount(pipeline->GetGraphicsKey().mrt_mask & 0xffu) >= 5 && scene_mip_bias;
     const u64 vs_gate_state =

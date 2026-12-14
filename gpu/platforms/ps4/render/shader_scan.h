@@ -29,6 +29,18 @@ struct VsInputSemanticMeta {
     u8 reserved = 0;
 };
 
+struct VsExportSemanticMeta {
+    u8 semantic = 0;
+    u8 out_index = 0;
+};
+
+struct PsInputSemanticMeta {
+    u8 semantic = 0;
+    u8 default_value = 0;
+    bool is_flat = false;
+    bool is_custom = false;
+};
+
 struct VsShaderMeta {
     u32 spi_shader_pgm_rsrc1_vs = 0;
     u32 spi_shader_pgm_rsrc2_vs = 0;
@@ -36,7 +48,9 @@ struct VsShaderMeta {
     u32 spi_shader_pos_format = 0;
     u32 pa_cl_vs_out_cntl = 0;
     u8 num_input_semantics = 0;
+    u8 num_export_semantics = 0;
     std::array<VsInputSemanticMeta, 32> input_semantics{};
+    std::array<VsExportSemanticMeta, 32> export_semantics{};
 };
 
 struct PsShaderMeta {
@@ -50,6 +64,14 @@ struct PsShaderMeta {
     u32 spi_baryc_cntl = 0;
     u32 db_shader_control = 0;
     u32 cb_shader_mask = 0;
+    u8 num_input_semantics = 0;
+    std::array<PsInputSemanticMeta, 32> input_semantics{};
+};
+
+struct CsShaderMeta {
+    u32 compute_pgm_rsrc1 = 0;
+    u32 compute_pgm_rsrc2 = 0;
+    std::array<u32, 3> num_thread{64u, 1u, 1u};
 };
 
 /// One program in a buffer: where its block and code are, and what the block says.
@@ -61,8 +83,10 @@ struct Program {
     u64 code_offset = 0;   ///< its first instruction in the scanned buffer
     std::array<u32, 3> compute_num_thread{64u, 1u, 1u};
     bool has_compute_num_thread = false;
+    bool has_cs_meta = false;
     bool has_vs_meta = false;
     bool has_ps_meta = false;
+    CsShaderMeta cs_meta{};
     VsShaderMeta vs_meta{};
     PsShaderMeta ps_meta{};
 };

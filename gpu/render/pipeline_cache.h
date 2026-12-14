@@ -28,6 +28,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <boost/compat/function_ref.hpp>
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 #include <tsl/robin_map.h>
@@ -233,6 +234,9 @@ public:
 
     /// Preloads the pipeline cache on disk: after the object motion buffers exist (their
     /// addresses decide whether cached motion shaders are valid).
+    const GraphicsPipeline* GetOrBuildNonReadyFallback(const GraphicsPipeline* pipeline,
+                                                       const DrawIndirectParams& params = {},
+                                                       bool indirect = false);
     /// `RunStartupGplPrecompile()` is invoked separately from `Presenter::Presenter` after
     /// `BbOverlay::Init` so the startup ImGui progress bar can render.
     void Preload() {
@@ -273,7 +277,8 @@ public:
     /// `indirect`: the draw's arguments are in memory (never skipped while compiling).
     const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams bine_params = {},
                                                 const PreparedDraw* bine_prepared = nullptr,
-                                                bool bine_indirect = false);
+                                                bool bine_indirect = false,
+                                                boost::compat::function_ref<bool()> retry_admission = +[] { return false; });
 
     /// BB_GAME_VK_DIRECT: the pulled twin of a non-pulled Ready pipeline for the recorder's
     /// catalog (BB_GAME_VK_DIRECT), built by a full selection in V2VertexPull::CatalogScope and
@@ -447,7 +452,8 @@ private:
     const GraphicsPipeline* GetGraphicsPipelineImpl(const DrawIndirectParams bine_params,
                                                     const PreparedDraw* bine_prepared,
                                                     bool bine_indirect,
-                                                    bool bine_skipMemo = false);
+                                                    bool bine_skipMemo = false,
+                                                    boost::compat::function_ref<bool()> retry_admission = +[] { return false; });
     void EnsureNonReadyFallback(const GraphicsPipeline* pipeline, const DrawIndirectParams& params,
                                 bool indirect);
     /// A Ready pipeline returned from a cached/pending selection must still pass the draw-time
@@ -483,7 +489,8 @@ private:
     /// v2 module fields a v1 permutation does not name. 0 when v2 is off or the stage has no
     /// v2 module state.
     u64 V2StageState(const Shader::Info& bine_info, Shader::SwStage bine_stage,
-                     std::span<const u32> bine_code) const;
+                     std::span<const u32> bine_code,
+                     bool bine_ready_unified_formats = false) const;
     /// The parsed fetch shader's compared fields (null: the stage has none).
     static u64 FetchDrawSpec(const Shader::Gcn::FetchShaderData* bine_fetch);
     void RememberDrawVariant(RememberedHeader& bine_header, u64 bine_vsSpec, u64 bine_psSpec,

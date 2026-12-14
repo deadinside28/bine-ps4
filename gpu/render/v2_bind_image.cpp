@@ -1366,6 +1366,26 @@ void Rasterizer::BindV2Descriptors(const Pipeline& pipeline, const Shader::Info&
         }
         Gcn::Image sharp{};
         std::memcpy(&sharp, dwords.data(), sizeof(sharp));
+        if (readable && !depth && (resource.usage & GcnV2::Plan::UsageCubeSlot) &&
+            sharp.IsCubePlaceholder() && texture_cache.CubeDummyView()) {
+            const auto view = texture_cache.CubeDummyView();
+            const auto layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            can_populate_set = false;
+            material_populate = false;
+            if (resource.bindless) {
+                bool created = false;
+                const auto kind = Shader::AbiV2::BindlessImageKind(resource.bindless_kind);
+                const u32 index = Bindless::AcquireExternalImage(kind, view, layout, &created);
+                ctx.bindless_descriptor_written |= created;
+                ctx.bindless_push.image[bindless_image] = index == Bindless::InvalidIndex ? 0 : index;
+                if (keep_image_infos) image_infos.emplace_back(VK_NULL_HANDLE, view, layout);
+            } else {
+                image_infos.emplace_back(VK_NULL_HANDLE, view, layout);
+                set_writes[write_index++] = MakeImageDescWrite(resource.binding, image_type, &image_infos.back());
+            }
+            ++bindless_image;
+            continue;
+        }
         if (!readable) {
             // No bundle: the normal path binds a null view, and a later draw may see the same
             // words become readable (a mapping appeared) without the table changing.

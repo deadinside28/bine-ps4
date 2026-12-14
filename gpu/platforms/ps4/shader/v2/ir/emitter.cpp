@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport translator v2, step 3: GCN ISA SSA lowering emitter.
 #include "shader/v2/decode/gcn_register_model.h"
+#include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/ir/emitter.h"
 #include "shim/bb_env.h"
 
@@ -368,6 +369,127 @@ void Emitter::FinishPhis() {
     }
 }
 
+void Emitter::CollectCubeMemNodes() {
+    cube_mem_nodes.clear();
+    if (cube_id_values.empty() && cube_uv_values.empty()) {
+        return;
+    }
+    const u32 value_count = program.ValueCount();
+    const auto traces_to = [&](u32 root, const std::unordered_set<u32>& seeds) -> bool {
+        if (seeds.empty() || root == NoValue || root >= value_count) {
+            return false;
+        }
+        // BFS (not LIFO DFS) so Op::LaneSelect / Phi merges in divergent blocks inspect the
+        // direct active-lane arm at depth 1 before traversing deep prior register history.
+        std::vector<u32> queue;
+        queue.reserve(64);
+        std::unordered_set<u32> visited;
+        visited.reserve(64);
+        queue.push_back(root);
+        visited.insert(root);
+        for (size_t head = 0; head < queue.size() && visited.size() <= 512u; ++head) {
+            const u32 v = queue[head];
+            if (seeds.contains(v)) {
+                return true;
+            }
+            if (v >= value_count) {
+                continue;
+            }
+            const auto val = program.Value(v);
+            auto push = [&](u32 next) {
+                if (next != NoValue && next < value_count && visited.insert(next).second) {
+                    queue.push_back(next);
+                }
+            };
+            if (val.kind == ValueKind::Phi && val.block != NoBlock) {
+                for (const u32 inc : program.Incoming(program.Phi(val.block, val.index))) {
+                    push(inc);
+                }
+            } else if (val.kind == ValueKind::Inst && val.block != NoBlock) {
+                const auto ci = program.Inst(val.block, val.index);
+                const auto args = program.Args(ci);
+                switch (ci.op) {
+                case Op::Copy:
+                case Op::Bitcast:
+                case Op::CvtIToF:
+                case Op::CvtUToF:
+                case Op::CvtFToI:
+                case Op::CvtFToU:
+                case Op::FFloor:
+                case Op::FCeil:
+                case Op::FTrunc:
+                case Op::FRndNe:
+                case Op::FAdd:
+                case Op::FSub:
+                case Op::FMul:
+                case Op::FFma:
+                case Op::FMin:
+                case Op::FMax:
+                case Op::FAbs:
+                case Op::FNeg:
+                    for (const u32 a : args) {
+                        push(a);
+                    }
+                    break;
+                case Op::Select:
+                case Op::LaneSelect:
+                    if (args.size() >= 3) {
+                        push(args[1]);
+                        push(args[2]);
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+        return false;
+    };
+
+    const u32 bc = program.BlockCount();
+    const u32 mem_count = program.MemCount();
+    for (u32 b = 0; b < bc; ++b) {
+        const u32 ic = program.Block(b).inst_count;
+        for (u32 ii = 0; ii < ic; ++ii) {
+            const auto inst = program.Inst(b, ii);
+            if (inst.imm >= mem_count) {
+                continue;
+            }
+            const auto mem = program.Mem(inst.imm);
+            if (inst.op != MemOpcode(mem.kind)) {
+                continue;
+            }
+            if (mem.kind != MemKind::ImageSample && mem.kind != MemKind::ImageGather) {
+                continue;
+            }
+            if (mem.address_arg == NoArg) {
+                continue;
+            }
+            const u32 mods = mem.image_mods;
+            u32 mod_words = 0;
+            mod_words += (mods & (1u << u32(GcnV2::MimgModifier::Offset))) != 0 ? 1u : 0u;
+            mod_words += (mods & (1u << u32(GcnV2::MimgModifier::LodBias))) != 0 ? 1u : 0u;
+            mod_words += (mods & (1u << u32(GcnV2::MimgModifier::Pcf))) != 0 ? 1u : 0u;
+            if ((mods & ((1u << u32(GcnV2::MimgModifier::Derivative)) |
+                         (1u << u32(GcnV2::MimgModifier::CoarseDerivative)))) != 0) {
+                mod_words += 4u;
+            }
+            const auto args = program.Args(inst);
+            const u32 u_idx = mem.address_arg + mod_words;
+            const u32 v_idx = mem.address_arg + mod_words + 1u;
+            const u32 z_idx = mem.address_arg + mod_words + 2u;
+            const bool is_cube =
+                (z_idx < args.size() && traces_to(args[z_idx], cube_id_values)) ||
+                (u_idx < args.size() && v_idx < args.size() &&
+                 traces_to(args[u_idx], cube_uv_values) &&
+                 traces_to(args[v_idx], cube_uv_values));
+            if (is_cube) {
+                cube_mem_nodes.push_back(inst.imm);
+            }
+        }
+    }
+}
+
 void Emitter::Run() {
     const u32 cfg_count = cfg.BlockCount();
     const u32 entry = cfg.Entry();
@@ -385,6 +507,7 @@ void Emitter::Run() {
         RenameBlock(entry);
     }
     FinishPhis();
+    CollectCubeMemNodes();
     program.AddStats(stats_delta);
     stats_delta = {};
 }

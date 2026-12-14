@@ -128,7 +128,17 @@ constexpr u32 PipelineKeyVersion = 17u;  // 17: ComputePipeline::SerializationSu
 // 46: Ready V2 module persistence in BlobStore::ShaderV2Module (BB_V2_READY_MODULE_CACHE=1) and
 //     dynamic read-only BDA support in Ready graphics (BB_V2_READY_DYNAMIC_BDA=1).
 // 47: Ready draw rows carry dynamic user clip-plane coefficients.
-constexpr u32 ShaderV2ModuleVersion = 47u;
+// 48: V2Ready::StageState includes BB_GPL_FS_DYNAMIC_SPEC bit (47) so =1/=0 caches never alias.
+// 49: Exact V_CUBEID_F32 / V_CUBESC/TC cubemap synthesis + sequential VS semantic attribute locations.
+// 50: Op::Copy + IsMemoryOp cubemap/3D synthesis, PA_CL_VS_OUT_CNTL bit 22 VS scan, 1-MRT FS motion.
+// 51: 3D ResInfo.z synthesis (fixes false dim=2), BFS cubemap trace, direct VS attr nfmt + live sys VGPRs, Shdr CS meta.
+// 52: 1x1 cube dummy, CS precompile.
+// 53: CS StageHash alignment (FloatModesHash + std::nullopt formats), BB_V2_READY_MIP_BIAS scanner fix, HDR cube placeholder, CE ring/fine CE default on, multistage GPL PreRaster.
+// 54: BB_V2_READY_UNIFIED_MIP_BIAS, CS FormatSalt alignment.
+// 55: Unified Ready formats/pulled VS/image specs/compute/jitter + non-Ready GPL.
+// 56: Multistage LS/ES precompile + compute read-write storage image synth.
+// 57: Compute runtime V#[3] formatted buffer load/store (BB_V2_COMPUTE_FORMATTED).
+constexpr u32 ShaderV2ModuleVersion = 58u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();
@@ -168,7 +178,8 @@ constexpr u32 ShaderV2ModuleVersion = 47u;
            (bb_env_on("BB_V2_BRANCHLESS_TABLE_LOAD") ? 0x800000000000ull : 0) ^
            (bb_env_on("BB_V2_READONLY_SSBO_DECOR") ? 0x1000000000000ull : 0) ^
            (bb_env_on("BB_V2_SINK_BDA_ADDR") ? 0x2000000000000ull : 0) ^
-           (bb_env_on("BB_V2_SCOPED_LOCAL_BALLOT") ? 0x4000000000000ull : 0);
+           (bb_env_on("BB_V2_SCOPED_LOCAL_BALLOT") ? 0x4000000000000ull : 0) ^
+           (!bb_env_off("BB_V2_CUBE_DUMMY") ? 0x8000000000000ull : 0);
 }
 
 /// Composite epoch combining `bb_env_cache_epoch()` and the active `BineGameHints` flag mask so

@@ -40,7 +40,7 @@ bool PipelineAllowed(const Pipeline& pipeline, std::string_view* out_reason) {
                         gfx.StageHasReadyResources(u32(Shader::SwStage::Vertex))) {
                         return fail("scene_mip_bias");
                     }
-                } else if (gfx.UsesReadySceneMipBias()) {
+                } else if (!ShaderV2::ReadyUnifiedMipBiasWanted() && gfx.UsesReadySceneMipBias()) {
                     return fail("scene_mip_bias");
                 }
             }
@@ -133,7 +133,8 @@ u64 StageState(u64 state, u32 page_shift, bool allow_images, bool verify, bool s
                       (u64(ShaderV2::ReadyDynamicBdaWanted()) << 43) |
                       (u64(PassParamsBdaUsable()) << 44) |
                       (u64(UpscalerHints::SmartMipBias()) << 45) |
-                      (u64(bb_env_on("BB_V2_READY_TYPED") != 0) << 46);
+                      (u64(bb_env_on("BB_V2_READY_TYPED") != 0) << 46) |
+                      (u64(!multistage && !bb_env_off("BB_GPL_FS_DYNAMIC_SPEC")) << 47);
     return HashCombine(HashCombine(state, 0x5245414459303031ull), flags);
 }
 

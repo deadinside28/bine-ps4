@@ -3,6 +3,8 @@
 // Pure PS4 stage-state hashes for scanner and runtime V2 module keys.
 #pragma once
 
+#include <optional>
+
 #include "common/hash.h"
 #include "platform/ps4_core_api.h"
 #include "shader/v2/spirv/spirv.h"
@@ -14,9 +16,72 @@ namespace BinePs4::StageHashUtil {
     return enabled;
 }
 
+[[nodiscard]] inline bool UnifiedComputeWanted() {
+    static const bool enabled = !bb_env_off("BB_V2_UNIFIED_COMPUTE");
+    return enabled;
+}
+
 [[nodiscard]] inline u64 StageHash(u64 pgm_hash, u32 sw_stage, u64 stage_state = 0) noexcept {
     // The outer GPL key uses the runtime combiner. BinePs4::HashCombine mixes stage data differently.
     return ::HashCombine(::HashCombine(pgm_hash, 0x5632000000000000ull | u64(sw_stage)), stage_state);
+}
+
+[[nodiscard]] inline u64 FloatModesHash(const GcnV2::Spirv::FloatModes& modes) noexcept {
+    const bool bits[] = {
+        modes.denorm_flush32,   modes.denorm_flush16,     modes.denorm_flush64,
+        modes.denorm_preserve16, modes.denorm_preserve64, modes.round_to_zero32,
+        modes.round_to_zero16,   modes.round_to_zero64,   modes.signed_zero_inf_nan16,
+        modes.signed_zero_inf_nan32, modes.signed_zero_inf_nan64,
+    };
+    u64 hash = 0;
+    for (u32 i = 0; i < sizeof(bits) / sizeof(bits[0]); ++i) {
+        hash |= u64(bits[i]) << i;
+    }
+    return hash;
+}
+
+[[nodiscard]] inline u64 ComputeStageHash(const GcnV2::Spirv::ComputeInfo& compute,
+                                          u32 subgroup_size, u64 fp_flags,
+                                          std::optional<u64> formats, u64 table_formats) {
+    u64 state = ::HashCombine(u64(compute.user_data_dwords), u64(subgroup_size));
+    for (u32 i = 0; i < 3; ++i) {
+        state = ::HashCombine(state, u64(compute.num_thread[i]) |
+                                       (u64(compute.tgid_enable[i]) << 32));
+    }
+    state = ::HashCombine(state, u64(compute.lds_size));
+    state = ::HashCombine(state, u64(fp_flags));
+
+    if (formats) {
+        state = ::HashCombine(state, *formats);
+    }
+    // FetchBufferFormat also lowers formatted V#s read from a constant table: the salt above sees
+    // the words flattened for this dispatch, and this keys the table's live words as well.
+    state = ::HashCombine(state, table_formats);
+    // The module declares the images' dimensions, sampled types and storage-image formats; a
+    // dispatch whose T#s differ must not reuse another's module (the cache hit path performs no
+    // other format check).
+    const bool unify_compute = UnifiedComputeWanted();
+    for (const auto& image : compute.images) {
+        state = ::HashCombine(state, u64(image.slot) | (u64(u32(image.dim)) << 8) |
+                                       (u64(image.arrayed) << 12) | (u64(image.cube) << 13) |
+                                       (u64(u32(image.sample)) << 14) |
+                                       (u64(u32(image.format)) << 16) |
+                                       (unify_compute ? 0ull : (u64(image.is_srgb) << 20)) |
+                                       (unify_compute ? 0ull : (u64(image.single_mip) << 21)) |
+                                       (u64(image.storage_swizzle) << 24));
+    }
+    for (const auto& sampler : compute.samplers) {
+        state = ::HashCombine(state, u64(sampler.slot) | (u64(sampler.force_unnormalized) << 32) |
+                                       (u64(sampler.force_degamma) << 33));
+    }
+    state = ::HashCombine(state, compute.paged_buffer_mask);
+    state = ::HashCombine(state, u64(compute.sparse_page_shift) |
+                                   (u64(compute.is_buffer_copy_shader) << 32));
+    return state;
+}
+
+[[nodiscard]] inline u64 ComputePipelineHash(u64 backing, u64 state) {
+    return ::HashCombine(backing, 0x43324D5055544531ull ^ state);
 }
 
 [[nodiscard]] inline u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info) noexcept {

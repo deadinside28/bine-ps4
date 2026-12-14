@@ -1186,7 +1186,8 @@ std::vector<BineShaderResourceBinding> ConvertResources(
                 desc.sample_class = ToCoreSampleClassByte(spec->sample);
                 desc.storage_format = ToCoreImageFormatClassByte(spec->format);
                 desc.is_srgb = spec->is_srgb ? 1u : 0u;
-                if (spec->single_mip && !bb_env_off("BB_V2_GATHER_OPT")) {
+                if (spec->single_mip && !bb_env_off("BB_V2_GATHER_OPT") &&
+                    bb_env_off("BB_V2_UNIFIED_IMAGE_SPECS")) {
                     desc.opaque_frontend_key |= 1ull;
                 }
                 desc.num_conversion = u32(ToCoreNumberConversion(spec->num_conversion));
@@ -1196,6 +1197,10 @@ std::vector<BineShaderResourceBinding> ConvertResources(
                 desc.arrayed = (res.usage & Plan::UsageArray) != 0 ? 1u : 0u;
                 desc.sample_class = u8(Ps4Abi::CoreSampleClass::Float);
                 desc.storage_format = u8(Ps4Abi::CoreImageFormatClass::Unknown);
+            }
+            if (stage == Stage::Compute && !bb_env_off("BB_V2_COMPUTE_FORMATTED") &&
+                IsStorageImageUsage(res)) {
+                desc.storage_swizzle = 0xFFFFu;
             }
             desc.bindless_class = u32(BindlessImageKindOf(res, spec));
             desc.bindless_eligible =
@@ -2207,6 +2212,13 @@ void Ps4SpirvContext::DeclareFunctions() {
 }
 
 void Ps4SpirvContext::DeclareEntryLocals() {
+    if (stage_ == Stage::Compute && !bb_env_off("BB_V2_COMPUTE_FORMATTED")) {
+        const auto fn = spv::StorageClass::Function;
+        const auto fn_u32_ptr = Ptr(fn, T(Basic::U32));
+        for (u32 i = 0; i < 4; ++i) {
+            compute_fmt_raw_vars_[i] = module_.AddLocalVariable(fn_u32_ptr, fn);
+        }
+    }
     if (ready_ != nullptr) {
         DeclareReadyIndexScratch();
         DeclareReadyWide();
@@ -2306,6 +2318,16 @@ bool Ps4SpirvContext::CheckMemorySupported(const Ir::Inst& inst, const Ir::MemIn
                 if (mem.words < 1 || mem.words > 4) {
                     return Fail("buffer_form",
                                 "formatted load with " + std::to_string(mem.words) + " words");
+                }
+                return true;
+            }
+            if (stage_ == Stage::Compute && (mem.flags & Ir::MemTyped) == 0 &&
+                (mem.kind == Ir::MemKind::BufferLoad || mem.kind == Ir::MemKind::BufferStore) &&
+                !bb_env_off("BB_V2_COMPUTE_FORMATTED")) {
+                if (mem.kind == Ir::MemKind::BufferLoad && (mem.words < 1 || mem.words > 4)) {
+                    return Fail("buffer_form",
+                                "compute formatted load with " + std::to_string(mem.words) +
+                                    " words");
                 }
                 return true;
             }
@@ -2600,6 +2622,10 @@ bool Ps4SpirvContext::TryEmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo&
         if (ready_ != nullptr && ready_->allow_formatted && (mem.flags & Ir::MemTyped) == 0) {
             return EmitReadyFormattedLoad(inst, mem);
         }
+        if (stage_ == Stage::Compute && (mem.flags & Ir::MemTyped) == 0 &&
+            !bb_env_off("BB_V2_COMPUTE_FORMATTED")) {
+            return EmitComputeFormattedLoad(inst, mem);
+        }
         Plan::BufferFormat format;
         std::string detail;
         if (!FormatOfMem(inst, mem, format, detail)) {
@@ -2690,6 +2716,10 @@ bool Ps4SpirvContext::TryEmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo
     }
     if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
         handled = true;
+        if (stage_ == Stage::Compute && (mem.flags & Ir::MemTyped) == 0 &&
+            !bb_env_off("BB_V2_COMPUTE_FORMATTED")) {
+            return EmitComputeFormattedStore(inst, mem);
+        }
         Plan::BufferFormat format;
         std::string detail;
         if (!FormatOfMem(inst, mem, format, detail)) {

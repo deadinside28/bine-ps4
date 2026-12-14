@@ -332,10 +332,12 @@ private:
     [[nodiscard]] Sirit::Id ReadyVertexPullFn(const ReadyTypedFormat* spec) const;
     Sirit::Id PulledVertexComponent(u32 attribute, u32 component);
 
-    // Formatted buffers (spirv_buffer_format.cpp)
+    // Formatted buffers (spirv_buffer_format.cpp, spirv_compute_format.cpp)
     [[nodiscard]] bool FormatOfMem(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                    Plan::BufferFormat& format, std::string& detail);
     [[nodiscard]] bool EmitReadyFormattedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem);
+    [[nodiscard]] bool EmitComputeFormattedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem);
+    [[nodiscard]] bool EmitComputeFormattedStore(const Ir::Inst& inst, const Ir::MemInfo& mem);
     [[nodiscard]] bool EmitFormattedBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                                const Plan::BufferFormat& format);
     [[nodiscard]] bool EmitFormattedBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem,
@@ -599,6 +601,7 @@ private:
     Sirit::Id ready_cache_page_var_{};
     Sirit::Id ready_cache_base_var_{};
     Sirit::Id ready_read_result_var_{};
+    std::array<Sirit::Id, 4> compute_fmt_raw_vars_{};
     std::array<Sirit::Id, 8> ready_wide_vars_{};
     Sirit::Id ready_flat_bda_var_{};
     Sirit::Id ready_row_bda_var_{};

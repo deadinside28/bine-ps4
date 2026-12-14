@@ -162,8 +162,11 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
     out.max_viewport_width = profile.max_viewport_width;
     out.max_viewport_height = profile.max_viewport_height;
     out.motion_vectors = vs.motion_vectors;
-    out.scene_jitter =
-        V2JitterShader::Enabled() && !vs.clip_disable && V2JitterShader::BufferAddress() != 0;
+    const bool jitter_active =
+        (V2JitterShader::Enabled() ||
+         (ShaderV2::UnifiedMotionJitterWanted() && V2JitterShader::DynamicBinding())) &&
+        !vs.clip_disable && V2JitterShader::BufferAddress() != 0;
+    out.scene_jitter = jitter_active;
     out.scene_jitter_address = out.scene_jitter && !V2JitterShader::DynamicBinding()
                                    ? V2JitterShader::BufferAddress()
                                    : 0;
@@ -489,7 +492,8 @@ bool ModuleStageState(const Shader::Info& info, const Shader::RuntimeInfo& runti
                       std::span<const u32> code, u64& hash,
                       GcnV2::Spirv::VertexStageInfo* vertex,
                       GcnV2::Spirv::FragmentStageInfo* fragment,
-                      GcnV2::Spirv::FloatModes* float_modes, std::string& reason) {
+                      GcnV2::Spirv::FloatModes* float_modes, std::string& reason,
+                      bool ready_unified_formats) {
     hash = 0;
     // The modes come from the stage's runtime registers and the program's widths; a module
     // under another mode is another module (the old backend declares them in the module).
@@ -527,8 +531,9 @@ bool ModuleStageState(const Shader::Info& info, const Shader::RuntimeInfo& runti
     // the selection and admission match the non-Ready path's per-format state.
     state ^= profile.needs_buffer_offsets ? (1ull << 63) : 0;
     state = HashCombine(state, FloatModesHash(modes));
-    state = HashCombine(state, BufferFormatsState(info));
-    state = HashCombine(state, TableFormatsState(info, code));
+    state = HashCombine(state, ready_unified_formats ? u64(info.buffers.size())
+                                                     : BufferFormatsState(info));
+    state = HashCombine(state, ready_unified_formats ? 0ull : TableFormatsState(info, code));
     if (info.sw_stage == Shader::SwStage::Fragment) {
         state = BindlessStageState(info, state);
     }
@@ -793,6 +798,14 @@ std::shared_ptr<const PlanImageSet> DecodePlanImages(const Shader::Info& info,
                 if (resource.kind == GcnV2::Plan::ResourceKind::Sampler) {
                     set->samplers.push_back(slot);
                 } else {
+                    if (info.sw_stage == Shader::SwStage::Fragment &&
+                        !bb_env_off("BB_V2_CUBE_DUMMY") &&
+                        std::ranges::any_of(fe->cube_mem_nodes, [&](u32 mid) {
+                            return mid < fe->plan.node_slots.size() &&
+                                   fe->plan.node_slots[mid] == resource.slot;
+                        })) {
+                        slot.binding.usage |= GcnV2::Plan::UsageCubeSlot;
+                    }
                     set->slots.push_back(slot);
                 }
             }
@@ -1174,15 +1187,21 @@ bool FillImageSpecs(const Shader::Info& info, std::span<const u32> code, bool fo
             reason = "image_dim";
             return false;
         }
-        spec.cube = tsharp.IsCube();
+        const bool cube_placeholder =
+            (entry.binding.usage & GcnV2::Plan::UsageCubeSlot) != 0 &&
+            tsharp.IsCubePlaceholder() && !bb_env_off("BB_V2_CUBE_DUMMY");
+        spec.cube = tsharp.IsCube() || cube_placeholder;
+        spec.arrayed |= spec.cube;
         if (!ImageSampleClassOf(tsharp, spec, reason)) {
             return false;
         }
         // The host decodes an sRGB view itself, so only a non-sRGB T# needs the module's
         // software decode (the old frontend's condition). The flag is code when a degamma
         // sampler exists; without one it stays false and the module is unchanged.
-        spec.is_srgb = force_degamma && tsharp.GetNumberFmt() == ::Gcn::NumberFormat::Srgb;
-        spec.single_mip = (entry.binding.usage & u32(GcnV2::Plan::UsageGatherLevelZero)) != 0 &&
+        spec.is_srgb = !cube_placeholder && force_degamma &&
+                       tsharp.GetNumberFmt() == ::Gcn::NumberFormat::Srgb;
+        spec.single_mip = !UnifiedImageSpecsWanted() &&
+                          (entry.binding.usage & u32(GcnV2::Plan::UsageGatherLevelZero)) != 0 &&
                           tsharp.NumViewLevels(arrayed) == 1u;
         // A plain 2-D float view is the ABI's default: the generator declares and samples the
         // same type for a slot with no entry (the array bit comes from the plan on both sides).
@@ -1311,7 +1330,11 @@ bool MatchReadyImageSlot(std::span<const u32, 8> dwords, u16 usage, bool force_d
         }
         return false;
     }
-    spec.cube = tsharp.IsCube();
+    const bool cube_placeholder =
+        (usage & GcnV2::Plan::UsageCubeSlot) != 0 && tsharp.IsCubePlaceholder() &&
+        !bb_env_off("BB_V2_CUBE_DUMMY");
+    spec.cube = tsharp.IsCube() || cube_placeholder;
+    spec.arrayed |= spec.cube;
     std::string tmp_reason;
     if (!ImageSampleClassOf(tsharp, spec, tmp_reason)) {
         if (reason != nullptr) {
@@ -1319,7 +1342,8 @@ bool MatchReadyImageSlot(std::span<const u32, 8> dwords, u16 usage, bool force_d
         }
         return false;
     }
-    spec.is_srgb = force_degamma && tsharp.GetNumberFmt() == ::Gcn::NumberFormat::Srgb;
+    spec.is_srgb =
+        !cube_placeholder && force_degamma && tsharp.GetNumberFmt() == ::Gcn::NumberFormat::Srgb;
     out_spec_key = GcnV2::Spirv::ReadyImageSpecKey(tmp_res, &spec);
     out_bindless_kind = u8(GcnV2::Spirv::BindlessImageKindOf(tmp_res, &spec));
     out_is_null = false;

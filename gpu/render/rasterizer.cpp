@@ -438,14 +438,43 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         } else {
             gnm_ready_slot.emplace(guest_draw_addr, submit_stamp);
         }
+        if (!gnm_ready_slot->active && !pipelined && V2Ready::Available() &&
+            V2Ready::HasPendingWork()) {
+            scheduler.PrepareInlinePass();
+            if (scheduler.IsRendering()) {
+                scheduler.EndRendering();
+            }
+            (void)V2Ready::PreparePass(*this);
+            gnm_ready_slot.emplace(BbGnmReady::OnDemandTag{}, liverpool->regs, guest_draw_addr,
+                                   submit_stamp, direct_dcb_lo, direct_dcb_hi, direct_ib_lo,
+                                   direct_ib_hi);
+        }
     }
     const u64 slots_ticks = slots_start ? V2Ready::CpuNow() - slots_start : 0;
     if (ShaderV2::ReadyWanted()) {
         UpdateReadyMipBias();
     }
     const u64 pipeline_start = ready_cpu.enabled ? V2Ready::CpuNow() : 0;
+    const auto retry_admission = [&] {
+        static const bool retry = !bb_env_off("BB_V2_READY_RETRY_PUBLISHED");
+        if (!retry || pipelined || !guest_draw_addr || !GameVkDirect::OnDemandAdmitEnabled()) {
+            return false;
+        }
+        const auto admit = [&] {
+            gnm_ready_slot.emplace(BbGnmReady::OnDemandTag{}, liverpool->regs, guest_draw_addr,
+                                   submit_stamp, direct_dcb_lo, direct_dcb_hi, direct_ib_lo, direct_ib_hi);
+        };
+        admit();
+        if (!gnm_ready_slot->active && V2Ready::HasPendingWork()) {
+            scheduler.PrepareInlinePass();
+            if (scheduler.IsRendering()) scheduler.EndRendering();
+            (void)V2Ready::PreparePass(*this);
+            admit();
+        }
+        return gnm_ready_slot->active;
+    };
     const GraphicsPipeline* pipeline =
-        pipeline_cache.GetGraphicsPipeline({}, prepared, false);
+        pipeline_cache.GetGraphicsPipeline({}, prepared, false, retry_admission);
     const u64 pipeline_ticks = pipeline_start ? V2Ready::CpuNow() - pipeline_start : 0;
     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
     const bool ready_draw = pipeline && pipeline->UsesReady() && pipelined;
@@ -2442,7 +2471,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // the same state through the old path. BindResources (below) prepares its bindings, so the
     // answer must be taken before it; the swapped pointer is what the record and the draw use.
     const auto use_non_ready_twin = [&]() -> bool {
-        const GraphicsPipeline* const fb = pipeline->NonReadyFallback();
+        const GraphicsPipeline* fb = pipeline->NonReadyFallback();
+        if (fb == nullptr && !DrawPipe::OnStageB() && !DrawPipe::InPassWorker()) {
+            fb = pipeline_cache.GetOrBuildNonReadyFallback(pipeline, {}, false);
+        }
         if (fb == nullptr) {
             return false;
         }
@@ -2959,7 +2991,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             (hw_vfetch || DrawPipe::OnStageB()) ? pipeline : pipeline_cache.CatalogTwin(pipeline);
         if (catalog != nullptr) {
             GameVkDirect::NotePublishPipeline(*catalog, *catalog, regs, pipeline->Handle());
-            if (hw_vfetch && !DrawPipe::OnStageB() &&
+            static const bool skip_sync_pulled_twin =
+                !bb_env_off("BB_GPL_NO_SYNC_PULLED_TWIN") && bb_gpl_precompile_enabled();
+            if (hw_vfetch && !DrawPipe::OnStageB() && !skip_sync_pulled_twin &&
                 GameVkDirect::NeedsPulledTwin(*pipeline, regs)) {
                 if (const GraphicsPipeline* const twin = pipeline_cache.CatalogTwin(pipeline);
                     twin != nullptr) {

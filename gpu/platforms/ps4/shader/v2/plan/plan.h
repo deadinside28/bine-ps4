@@ -61,6 +61,7 @@ enum ResourceUsage : u32 {
     /// force_unnormalized set is refused/falls back for the draw; clearing it on the clone only
     /// makes the emitted normalized coordinates read correctly.
     UsageGatherLevelZero = 1u << 13,
+    UsageCubeSlot = 1u << 14, ///< Host descriptor expects cube sampling coordinates.
 };
 
 const char* ResourceKindName(ResourceKind kind) noexcept;

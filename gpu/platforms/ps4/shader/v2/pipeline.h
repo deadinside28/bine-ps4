@@ -34,6 +34,9 @@ struct FrontEnd {
     Plan::Plan plan;
     bool has_fetch_shader = false;
     u32 fetch_sgpr_base = 0;
+    /// Memory node indices (IrProgram::Mem) whose coordinates trace to V_CUBEID_F32 /
+    /// V_CUBESC_F32 / V_CUBETC_F32, identifying cubemap image slots even when MIMG da=0.
+    std::vector<u32> cube_mem_nodes;
 };
 
 struct FrontEndCacheStats {

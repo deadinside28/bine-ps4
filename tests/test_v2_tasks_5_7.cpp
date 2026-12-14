@@ -24,6 +24,7 @@
 #include "render/shader_v2.h"
 #include "render/stage_state_hash.h"
 #include "render/v2_frontend_cache.h"
+#include "render/v2_ready_ce.h"
 #include "render/v2_stage_synth.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/abi_v2/spec_constants.h"
@@ -521,9 +522,9 @@ void TestTaskBCanonicalColorSpecAndStageHashes() {
             *fs_fe, GcnV2::Spirv::Stage::Fragment, profile, ready, 0x2222ull, 64);
         Expect(base_vs.ok && base_fs.ok, "Task B: base canonical VS/FS compile");
 
-        Expect(!Vulkan::ShaderV2::CanSynthesizeMotionVariant(
+        Expect(Vulkan::ShaderV2::CanSynthesizeMotionVariant(
                    *vs_fe, GcnV2::Spirv::Stage::Vertex, &*base_vs.vertex_info, nullptr),
-               "Task B: BB_PRECOMPILE_MOTION_VARIANTS defaults to opt-in (0)");
+               "Task B: BB_PRECOMPILE_MOTION_VARIANTS defaults to targeted auto for Scene3D VS");
 
         {
             ScopedEnv on{"BB_PRECOMPILE_MOTION_VARIANTS", "1"};
@@ -555,12 +556,77 @@ void TestTaskBCanonicalColorSpecAndStageHashes() {
     }
 }
 
+void TestCubePlaceholderAndComputeHashAndCeFine() {
+    // 1. IsCubePlaceholder: 1x1 2D/2DArray float-sampleable textures match; Uint/Sint/2x2/Cube do not.
+    {
+        Gcn::Image sharp{};
+        sharp.type = u32(Gcn::ImageType::Color2D);
+        sharp.data_format = u32(Gcn::DataFormat::Format8_8_8_8);
+        sharp.num_format = u32(Gcn::NumberFormat::Unorm);
+        Expect(sharp.IsCubePlaceholder(), "1x1 Color2D RGBA8 Unorm is cube placeholder");
+
+        sharp.num_format = u32(Gcn::NumberFormat::Srgb);
+        Expect(sharp.IsCubePlaceholder(), "1x1 Color2D RGBA8 Srgb is cube placeholder");
+
+        sharp.data_format = u32(Gcn::DataFormat::Format16_16_16_16);
+        sharp.num_format = u32(Gcn::NumberFormat::Float);
+        Expect(sharp.IsCubePlaceholder(), "1x1 Color2D RGBA16F is cube placeholder");
+
+        sharp.type = u32(Gcn::ImageType::Color2DArray);
+        Expect(sharp.IsCubePlaceholder(), "1x1 Color2DArray RGBA16F is cube placeholder");
+
+        sharp.num_format = u32(Gcn::NumberFormat::Uint);
+        Expect(!sharp.IsCubePlaceholder(), "1x1 Uint is not cube placeholder");
+
+        sharp.num_format = u32(Gcn::NumberFormat::Float);
+        sharp.width = 1;
+        Expect(!sharp.IsCubePlaceholder(), "2x1 is not cube placeholder");
+
+        sharp.width = 0;
+        sharp.type = u32(Gcn::ImageType::Cube);
+        Expect(!sharp.IsCubePlaceholder(), "Real Cube is not cube placeholder");
+    }
+
+    // 2. ComputeStageHash + ComputePipelineHash: std::nullopt formats != 0ull, FloatModesHash matches.
+    {
+        GcnV2::Spirv::ComputeInfo ci{};
+        ci.num_thread = {64, 1, 1};
+        ci.tgid_enable = {true, true, true};
+        ci.user_data_dwords = 8;
+        ci.float_modes.signed_zero_inf_nan32 = true;
+        const u64 fp_hash = BinePs4::StageHashUtil::FloatModesHash(ci.float_modes);
+        const u64 sh_nullopt =
+            BinePs4::StageHashUtil::ComputeStageHash(ci, 64u, fp_hash, std::nullopt, 0ull);
+        const u64 sh_zero =
+            BinePs4::StageHashUtil::ComputeStageHash(ci, 64u, fp_hash, u64{0}, 0ull);
+        Expect(sh_nullopt != sh_zero,
+               "ComputeStageHash distinguishes std::nullopt formats from 0ull");
+        const u64 pgm = 0x123456789abcdef0ull;
+        const u64 k1 = BinePs4::StageHashUtil::ComputePipelineHash(::HashCombine(pgm, u64{0}),
+                                                                    sh_nullopt);
+        const u64 k2 = BinePs4::StageHashUtil::ComputePipelineHash(::HashCombine(pgm, u64{0}),
+                                                                    sh_nullopt);
+        Expect(k1 == k2, "ComputePipelineHash is deterministic for scanner and runtime");
+    }
+
+    // 3. CeTracker fine-line granularity: CE dump taints its 64B lines, not unrelated lines in same 64 KiB chunk.
+    {
+        Vulkan::V2Ready::CeTracker ce;
+        const VAddr base = Shader::PageTableBase + 0x10000ull;
+        Expect(ce.Note(base, 64), "CeTracker notes 64B CE dump");
+        Expect(ce.Touches(base, 64), "CeTracker detects exact CE line");
+        Expect(!ce.Touches(base + 128, 64),
+               "CeTracker fine granularity does not false-taint unrelated line in same 64 KiB chunk");
+    }
+}
+
 } // namespace
 
 int main() {
     TestTaskAVertexDynamicBdaReadyAndNonReady();
     TestTaskAVertexDynamicSamplerReadyAndNonReady();
     TestTaskBCanonicalColorSpecAndStageHashes();
+    TestCubePlaceholderAndComputeHashAndCeFine();
     if (g_failures != 0) {
         std::fprintf(stderr, "v2-tasks-5-7-test: %d failure(s)\n", g_failures);
         return 1;

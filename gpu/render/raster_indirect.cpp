@@ -12,12 +12,14 @@
 #include <csetjmp>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_set>
 
 #include <xxhash.h>
 
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "render/pass_mt.h"
 #include "render/pass_light.h"
 #include "shim/bine_host_bridge.h"
@@ -123,11 +125,49 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         GameVkDirect::NoteZeroAbIndirectDraw();
     }
 
+    std::optional<BbGnmReady::ScopedDraw> gnm_ready_slot;
+    if (guest_draw_addr != 0) {
+        if (GameVkDirect::OnDemandAdmitEnabled()) {
+            gnm_ready_slot.emplace(BbGnmReady::OnDemandTag{}, liverpool->regs, guest_draw_addr,
+                                   submit_stamp);
+        } else {
+            gnm_ready_slot.emplace(guest_draw_addr, submit_stamp);
+        }
+        if (!gnm_ready_slot->active && !pipelined && V2Ready::Available() &&
+            V2Ready::HasPendingWork()) {
+            scheduler.PrepareInlinePass();
+            if (scheduler.IsRendering()) {
+                scheduler.EndRendering();
+            }
+            (void)V2Ready::PreparePass(*this);
+            gnm_ready_slot.emplace(BbGnmReady::OnDemandTag{}, liverpool->regs, guest_draw_addr,
+                                   submit_stamp);
+        }
+    }
+
     const DrawIndirectParams params = {
         .vertex_sgpr_offset = vertex_sgpr_offset,
         .instance_sgpr_offset = instance_sgpr_offset,
     };
-    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params, nullptr, true);
+    const auto retry_admission = [&] {
+        static const bool retry = !bb_env_off("BB_V2_READY_RETRY_PUBLISHED");
+        if (!retry || pipelined || !guest_draw_addr || !GameVkDirect::OnDemandAdmitEnabled()) {
+            return false;
+        }
+        const auto admit = [&] {
+            gnm_ready_slot.emplace(BbGnmReady::OnDemandTag{}, liverpool->regs, guest_draw_addr,
+                                   submit_stamp);
+        };
+        admit();
+        if (!gnm_ready_slot->active && V2Ready::HasPendingWork()) {
+            scheduler.PrepareInlinePass();
+            if (scheduler.IsRendering()) scheduler.EndRendering();
+            (void)V2Ready::PreparePass(*this);
+            admit();
+        }
+        return gnm_ready_slot->active;
+    };
+    const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params, nullptr, true, retry_admission);
     if (!pipeline) {
         SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline, SkipCensus::TakeReason());
         return;
@@ -194,7 +234,14 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
             (void)V2Ready::PreparePass(*this);
         }
         if (!ready_images_supported || !V2Ready::Available() || !GateReadyIndex(*pipeline, ctx)) {
-            const GraphicsPipeline* const fb = pipeline->NonReadyFallback();
+            const GraphicsPipeline* fb = pipeline->NonReadyFallback();
+            if (fb == nullptr && !DrawPipe::OnStageB() && !DrawPipe::InPassWorker()) {
+                const DrawIndirectParams fb_params{
+                    .vertex_sgpr_offset = u16(indirect.vertex_sgpr_offset),
+                    .instance_sgpr_offset = indirect.instance_sgpr_offset,
+                };
+                fb = pipeline_cache.GetOrBuildNonReadyFallback(pipeline, fb_params, true);
+            }
             V2Ready::NoteRecordFallback();
             if (!fb) {
                 SkipCensus::NoteDraw(SkipCensus::Site::NoPipeline,

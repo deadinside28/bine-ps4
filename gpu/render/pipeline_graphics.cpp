@@ -710,15 +710,18 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     if (!gpl_manager.IsSupported()) {
         return refuse("unsupported");
     }
-    if (!UsesReady()) {
+    const bool gpl_non_ready =
+        !UsesReady() && key.v2_stages != 0 && bb_env_on("BB_GPL_NON_READY") != 0;
+    if (!UsesReady() && !gpl_non_ready) {
         return refuse("not_ready");
     }
-    if (IsMultiStageReady()) {
+    const bool is_multistage = IsMultiStageReady();
+    if (is_multistage && bb_env_off("BB_GPL_MULTISTAGE")) {
         return refuse("multistage");
     }
     // Dynamic GPL libraries omit specialization values. The full Ready push layout
     // has no draw ID to carry them, so use the specialized monolithic pipeline.
-    if (BbToggle::GplFsDynamicSpec() && !V2Ready::GpuFlatPrepUsable()) {
+    if (UsesReady() && BbToggle::GplFsDynamicSpec() && !V2Ready::GpuFlatPrepUsable()) {
         return refuse("no_compact_draw_id");
     }
     if (BbShaderStats::PipelineFlags() != vk::PipelineCreateFlags{}) {
@@ -726,13 +729,25 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     }
     const bool is_rect_list = key.prim_type == Gcn::PrimitiveType::RectList;
     const bool is_quad_list = key.prim_type == Gcn::PrimitiveType::QuadList;
-    if (is_rect_list || is_quad_list) {
-        return refuse("rect_quad");
-    }
     constexpr u32 kVs = u32(Shader::SwStage::Vertex);
     constexpr u32 kFs = u32(Shader::SwStage::Fragment);
-    if (stages[kVs] == nullptr || !modules[kVs] || stages[kFs] == nullptr || !modules[kFs]) {
+    constexpr u32 kTcs = u32(Shader::SwStage::TessellationControl);
+    constexpr u32 kTes = u32(Shader::SwStage::TessellationEval);
+    constexpr u32 kGs = u32(Shader::SwStage::Geometry);
+    const bool has_fs = stages[kFs] != nullptr;
+    const bool has_tcs = stages[kTcs] != nullptr;
+    const bool has_tes = stages[kTes] != nullptr;
+    const bool has_gs = stages[kGs] != nullptr;
+    if (stages[kVs] == nullptr || !modules[kVs] || (has_fs && !modules[kFs]) ||
+        (has_tcs && !modules[kTcs]) || (has_tes && !modules[kTes]) ||
+        (has_gs && !modules[kGs])) {
         return refuse("missing_stage_module");
+    }
+    const u32 active_stage_mask =
+        (1u << kVs) | (has_fs ? (1u << kFs) : 0u) | (has_tcs ? (1u << kTcs) : 0u) |
+        (has_tes ? (1u << kTes) : 0u) | (has_gs ? (1u << kGs) : 0u);
+    if (gpl_non_ready && (key.v2_stages & active_stage_mask) != active_stage_mask) {
+        return refuse("not_all_v2");
     }
     const auto& fs_info = runtime_infos[kFs].hw.fs;
     if (fs_info.clip_distance_emulation) {
@@ -752,7 +767,7 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     sdata.multisampling = vk::PipelineMultisampleStateCreateInfo{
         .rasterizationSamples = num_samples,
         .sampleShadingEnable =
-            fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena,
+            has_fs && (fs_info.addr_flags.persp_sample_ena || fs_info.addr_flags.linear_sample_ena),
     };
 
     // 1. Vertex Input key
@@ -775,23 +790,61 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         }
         return std::nullopt;
     };
-    const u64 vs_stage_state = ready_module_stage_states[kVs] != 0
-                                   ? ready_module_stage_states[kVs]
-                                   : v2_ready_stage_states[kVs];
-    const u64 vs_gpl_hash = ShaderV2::StageHash(stages[kVs]->pgm_hash, kVs, vs_stage_state);
+    const auto stage_gpl_hash = [&](u32 sw, u64* out_state = nullptr) -> u64 {
+        if (stages[sw] == nullptr) {
+            if (out_state != nullptr) {
+                *out_state = 0;
+            }
+            return 0ull;
+        }
+        const u64 st = UsesReady()
+                           ? (ready_module_stage_states[sw] != 0 ? ready_module_stage_states[sw]
+                                                                 : v2_ready_stage_states[sw])
+                           : 0ull;
+        if (out_state != nullptr) {
+            *out_state = st;
+        }
+        return UsesReady() ? ShaderV2::StageHash(stages[sw]->pgm_hash, sw, st)
+                           : key.stage_hashes[sw];
+    };
+    u64 vs_stage_state = 0;
+    const u64 vs_gpl_hash = stage_gpl_hash(kVs, &vs_stage_state);
+    const u64 tcs_gpl_hash = stage_gpl_hash(kTcs);
+    const u64 tes_gpl_hash = stage_gpl_hash(kTes);
+    const u64 gs_gpl_hash = stage_gpl_hash(kGs);
     const bool statics_ext = GameVkDirect::DynamicDepthClipClampEnabled();
     const bool dyn_neg_one =
         statics_ext && instance.IsDynamicDepthClipNegativeOneToOneSupported();
     const bool dyn_depth_clip = statics_ext && instance.IsDynamicDepthClipEnableSupported();
     const bool dyn_depth_clamp = statics_ext && instance.IsDynamicDepthClampEnableSupported();
+    u64 aux_tcs_hash = 0;
+    u64 aux_tes_hash = 0;
+    const bool use_aux_tess = !has_tcs && !has_tes && (is_rect_list || is_quad_list);
+    if (use_aux_tess) {
+        const bool forward_ready_row = SupportsReadyMultiDraw();
+        Shader::HwFragmentRuntimeInfo empty_fs_info{};
+        const auto& eff_fs_info = has_fs ? fs_info : empty_fs_info;
+        sdata.tcs = GcnV2::Spirv::EmitAuxTessShader(
+            is_quad_list ? GcnV2::Spirv::AuxTessKind::QuadListTCS
+                         : GcnV2::Spirv::AuxTessKind::RectListTCS,
+            eff_fs_info, forward_ready_row);
+        sdata.tes = GcnV2::Spirv::EmitAuxTessShader(
+            GcnV2::Spirv::AuxTessKind::PassthroughTES, eff_fs_info, forward_ready_row);
+        aux_tcs_hash = XXH3_64bits(sdata.tcs.data(), sdata.tcs.size() * sizeof(u32));
+        aux_tes_hash = XXH3_64bits(sdata.tes.data(), sdata.tes.size() * sizeof(u32));
+    }
     GplPreRasterKey pr_key{
         .vs_hash = vs_gpl_hash,
+        .gs_hash = gs_gpl_hash,
+        .tcs_hash = has_tcs ? tcs_gpl_hash : aux_tcs_hash,
+        .tes_hash = has_tes ? tes_gpl_hash : aux_tes_hash,
         .layout = layout,
         .polygon_mode = GcnToVk::PolygonMode(key.polygon_mode),
         .provoking_vertex = key.provoking_vtx_last == Gcn::ProvokingVtxLast::First
                                 ? vk::ProvokingVertexModeEXT::eFirstVertex
                                 : vk::ProvokingVertexModeEXT::eLastVertex,
-        .patch_control_points = key.patch_control_points,
+        .patch_control_points =
+            use_aux_tess ? (is_rect_list ? 3U : 4U) : key.patch_control_points,
         .negative_one_to_one =
             dyn_neg_one ? false : (key.clip_space == Gcn::ClipSpace::MinusWToW),
         .depth_clip_enable = dyn_depth_clip ? true : static_cast<bool>(key.depth_clip_enable),
@@ -804,22 +857,57 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     if (gpl_manager.IsEds3PreRasterEnabled()) {
         NormalizePreRasterKeyEds3(pr_key);
     }
+    vk::UniqueShaderModule owned_aux_tcs;
+    vk::UniqueShaderModule owned_aux_tes;
+    if (use_aux_tess && !gpl_manager.HasPreRaster(pr_key)) {
+        auto [r1, m1] = device.createShaderModuleUnique({
+            .codeSize = sdata.tcs.size() * sizeof(u32),
+            .pCode = sdata.tcs.data(),
+        });
+        auto [r2, m2] = device.createShaderModuleUnique({
+            .codeSize = sdata.tes.size() * sizeof(u32),
+            .pCode = sdata.tes.data(),
+        });
+        if (r1 != vk::Result::eSuccess || !m1 || r2 != vk::Result::eSuccess || !m2) {
+            return refuse("aux_tess_module_failed");
+        }
+        owned_aux_tcs = std::move(m1);
+        owned_aux_tes = std::move(m2);
+    }
     const GplPreRasterDesc pr_desc{
         .vs_module = modules[kVs],
+        .gs_module = has_gs ? modules[kGs] : vk::ShaderModule{},
+        .tcs_module =
+            has_tcs ? modules[kTcs] : (owned_aux_tcs ? *owned_aux_tcs : vk::ShaderModule{}),
+        .tes_module =
+            has_tes ? modules[kTes] : (owned_aux_tes ? *owned_aux_tes : vk::ShaderModule{}),
         .vs_subgroup_size = resolve_subgroup(vk::ShaderStageFlagBits::eVertex, kVs),
+        .gs_subgroup_size =
+            has_gs ? resolve_subgroup(vk::ShaderStageFlagBits::eGeometry, kGs) : std::nullopt,
+        .tcs_subgroup_size =
+            has_tcs ? resolve_subgroup(vk::ShaderStageFlagBits::eTessellationControl, kTcs)
+                    : std::nullopt,
+        .tes_subgroup_size =
+            has_tes ? resolve_subgroup(vk::ShaderStageFlagBits::eTessellationEvaluation, kTes)
+                    : std::nullopt,
     };
 
     // 3. Fragment Shader key
-    const u64 fs_stage_state = ready_module_stage_states[kFs] != 0
-                                   ? ready_module_stage_states[kFs]
-                                   : v2_ready_stage_states[kFs];
-    const u64 fs_gpl_hash = ShaderV2::StageHash(stages[kFs]->pgm_hash, kFs, fs_stage_state);
-    const bool dyn_fs_spec = BbToggle::GplFsDynamicSpec();
+    const u64 fs_stage_state =
+        (UsesReady() && has_fs) ? (ready_module_stage_states[kFs] != 0 ? ready_module_stage_states[kFs]
+                                                                        : v2_ready_stage_states[kFs])
+                                : 0ull;
+    const u64 fs_gpl_hash =
+        has_fs ? (UsesReady() ? ShaderV2::StageHash(stages[kFs]->pgm_hash, kFs, fs_stage_state)
+                              : key.stage_hashes[kFs])
+               : 0ull;
+    const bool dyn_fs_spec = (UsesReady() && BbToggle::GplFsDynamicSpec()) || !has_fs;
     GplFragmentShaderDesc fs_desc{
-        .fs_module = modules[kFs],
-        .fs_subgroup_size = resolve_subgroup(vk::ShaderStageFlagBits::eFragment, kFs),
+        .fs_module = has_fs ? modules[kFs] : vk::ShaderModule{},
+        .fs_subgroup_size =
+            has_fs ? resolve_subgroup(vk::ShaderStageFlagBits::eFragment, kFs) : std::nullopt,
     };
-    if (!dyn_fs_spec) {
+    if (!dyn_fs_spec && has_fs) {
         if (!bb_env_off("BB_GPL_CANONICAL_COLOR_SPEC")) {
             Shader::AbiV2::FillCanonicalColorConstants(fs_desc.spec_values, key.color_buffers,
                                                        u32(stages[kFs]->mrt_mask));
@@ -834,7 +922,7 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         .layout = layout,
         .rasterization_samples = num_samples,
         .sample_shading_enable = static_cast<bool>(sdata.multisampling.sampleShadingEnable),
-        .has_spec_constants = !dyn_fs_spec,
+        .has_spec_constants = !dyn_fs_spec && has_fs,
     };
 
     // 4. Fragment Output key
@@ -893,7 +981,7 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     }
 
     // Record unknown full pipeline state so the next precompile LTO-links it ahead of time.
-    {
+    if (UsesReady() && has_fs && !is_rect_list && !is_quad_list && !is_multistage) {
         GplPipelineStateEntry rec{};
         rec.vi_key = vi_key;
         rec.pr_key = pr_key;
@@ -920,13 +1008,14 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     const vk::Pipeline pr_lib = gpl_manager.GetOrCreatePreRaster(pr_key, pr_desc, cache, &pr_miss);
     const vk::Pipeline fs_lib = gpl_manager.GetOrCreateFragmentShader(fs_key, fs_desc, cache, &fs_miss);
     const vk::Pipeline fo_lib = gpl_manager.GetOrCreateFragmentOutput(fo_key, fo_desc, cache, &fo_miss);
-    if ((pr_miss || fs_miss) && BbToggle::GplMissDiagEnabled()) [[unlikely]] {
+    const bool real_fs_miss = has_fs && fs_miss;
+    if ((pr_miss || real_fs_miss) && BbToggle::GplMissDiagEnabled()) [[unlikely]] {
         const vk::PipelineLayout ready_pipe_layout = V2Ready::PipelineLayout();
         if (pr_miss) {
             ReportRuntimeGplPreRasterMiss(stages[kVs]->pgm_hash, vs_stage_state, pr_key,
                                           pr_desc.vs_subgroup_size, ready_pipe_layout);
         }
-        if (fs_miss) {
+        if (real_fs_miss) {
             ReportRuntimeGplFragmentMiss(stages[kFs]->pgm_hash, fs_stage_state, fs_key,
                                          fs_desc, u32(stages[kFs]->mrt_mask),
                                          ready_pipe_layout);
@@ -936,9 +1025,10 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     pipeline = gpl_manager.LinkFast(vi_lib, pr_lib, fs_lib, fo_lib, layout, cache);
     // A real vkCreateGraphicsPipelines link (the optimized-cache hit above returned early).
     // The background LTO link (LinkOptimized) is cache preparation, not this count.
-    // Only increment g_bb_compiles / g_bb_compiles_total on an actual stage library miss so
-    // ~2.8 us LinkFast hits do not spam the HUD shader-compile counter.
-    if (vi_miss || pr_miss || fs_miss || fo_miss) {
+    // Only increment g_bb_compiles / g_bb_compiles_total on an actual shader stage library miss
+    // (PreRaster / FragmentShader) so ~2.8 us LinkFast hits and shaderless vi/fo/depth-only
+    // state-lib misses do not spam the HUD shader-compile counter.
+    if (pr_miss || real_fs_miss) {
         ++g_bb_compiles;
         g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
     }
@@ -946,10 +1036,10 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         std::printf("Pipe trace: gpl_link %#llx vi_miss=%d pr_miss=%d fs_miss=%d "
                     "fo_miss=%d vs=%016llx:%016llx fs=%016llx:%016llx color_spec=%016llx "
                     "poly=%u provoking=%u depth=%u%u%u samples=%u mrt=%u blend=%016llx\n",
-                    static_cast<unsigned long long>(trace_hash), vi_miss, pr_miss, fs_miss, fo_miss,
+                    static_cast<unsigned long long>(trace_hash), vi_miss, pr_miss, real_fs_miss, fo_miss,
                     static_cast<unsigned long long>(stages[kVs]->pgm_hash),
                     static_cast<unsigned long long>(vs_stage_state),
-                    static_cast<unsigned long long>(stages[kFs]->pgm_hash),
+                    static_cast<unsigned long long>(has_fs ? stages[kFs]->pgm_hash : 0ull),
                     static_cast<unsigned long long>(fs_stage_state),
                     static_cast<unsigned long long>(fs_key.color_spec_hash),
                     u32(pr_key.polygon_mode), u32(pr_key.provoking_vertex), pr_key.negative_one_to_one,

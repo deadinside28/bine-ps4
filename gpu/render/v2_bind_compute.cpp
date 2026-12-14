@@ -8,6 +8,7 @@
 // raster_bind.cpp and shader_v2.cpp in parallel; compute only needs one call site in each.
 
 #include "render/v2_bind_compute.h"
+#include "render/stage_state_hash.h"
 
 #include <vector>
 #include <unordered_map>
@@ -57,7 +58,6 @@
 namespace Vulkan {
 namespace {
 
-constexpr u64 ComputeSalt = 0x43324D5055544531ull; ///< a v2 compute key never equals an old one
 
 struct Stats {
     std::atomic<u64> seen{0};  ///< dispatches seen while the gate is on
@@ -697,12 +697,18 @@ bool FillComputeSpecializations(const Shader::Info& info, const GcnV2::Plan::Pla
                       : num_cls == Gcn::NumberClass::Sint
                           ? GcnV2::Spirv::ImageSampleClass::SInt
                           : GcnV2::Spirv::ImageSampleClass::Float;
-        spec.is_srgb = force_degamma && sharp.GetNumberFmt() == Gcn::NumberFormat::Srgb;
-        spec.single_mip = (resource.usage & GcnV2::Plan::UsageGatherLevelZero) != 0 &&
+        const bool unify_compute = ShaderV2::UnifiedComputeWanted();
+        spec.is_srgb =
+            !unify_compute && force_degamma && sharp.GetNumberFmt() == Gcn::NumberFormat::Srgb;
+        spec.single_mip = !ShaderV2::UnifiedImageSpecsWanted() && !unify_compute &&
+                          (resource.usage & GcnV2::Plan::UsageGatherLevelZero) != 0 &&
                           sharp.NumViewLevels(arrayed) == 1u;
         if (GcnV2::Spirv::IsStorageImageUsage(resource)) {
-            // The view carries no swizzle for storage use: the module applies the T#'s selects.
-            spec.storage_swizzle = GcnV2::Spirv::PackStorageSwizzle(sharp.DstSelect());
+            // The view carries no swizzle for storage use: under BB_V2_COMPUTE_FORMATTED=1
+            // the compute module reads T#[1]/T#[3] DST_SEL at runtime (storage_swizzle=0 in key).
+            spec.storage_swizzle = bb_env_off("BB_V2_COMPUTE_FORMATTED")
+                                       ? GcnV2::Spirv::PackStorageSwizzle(sharp.DstSelect())
+                                       : 0u;
             const bool atomic = (resource.usage & GcnV2::Plan::UsageAtomic) != 0;
             const bool read = (resource.usage & GcnV2::Plan::UsageLoad) != 0;
             const bool write = (resource.usage & GcnV2::Plan::UsageStore) != 0;
@@ -859,7 +865,9 @@ void Attach(PipelineSelection& selection, ModuleEntry& entry, u64& compute_key) 
         selection.v2_compute_module_key = PipelineStore::ShaderV2ModuleKey(
             ShaderV2::StageHash(entry.pgm, stage, entry.state));
     }
-    compute_key = HashCombine(compute_key, ComputeSalt ^ entry.state);
+    const u64 backing =
+        ShaderV2::UnifiedComputeWanted() ? ::HashCombine(entry.pgm, u64(0)) : compute_key;
+    compute_key = BinePs4::StageHashUtil::ComputePipelineHash(backing, entry.state);
     State().bound.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1111,39 +1119,12 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
             discovery_detail = plan->detail;
         }
     }
-    u64 state = HashCombine(u64(compute.user_data_dwords), u64(subgroup_size));
-    for (u32 i = 0; i < 3; ++i) {
-        state = HashCombine(state, u64(compute.num_thread[i]) |
-                                       (u64(compute.tgid_enable[i]) << 32));
-    }
-    state = HashCombine(state, u64(compute.lds_size));
-    state = HashCombine(state, ShaderV2::FloatModesHash(compute.float_modes));
-    const std::optional<u64> formats = FormatSalt(*info);
-    if (formats) {
-        state = HashCombine(state, *formats);
-    }
-    // FetchBufferFormat also lowers formatted V#s read from a constant table: the salt above sees
-    // the words flattened for this dispatch, and this keys the table's live words as well.
-    state = HashCombine(state, ShaderV2::TableFormatsState(*info, code));
-    // The module declares the images' dimensions, sampled types and storage-image formats; a
-    // dispatch whose T#s differ must not reuse another's module (the cache hit path performs no
-    // other format check).
-    for (const auto& image : compute.images) {
-        state = HashCombine(state, u64(image.slot) | (u64(u32(image.dim)) << 8) |
-                                       (u64(image.arrayed) << 12) | (u64(image.cube) << 13) |
-                                       (u64(u32(image.sample)) << 14) |
-                                       (u64(u32(image.format)) << 16) |
-                                       (u64(image.is_srgb) << 20) |
-                                       (u64(image.single_mip) << 21) |
-                                       (u64(image.storage_swizzle) << 24));
-    }
-    for (const auto& sampler : compute.samplers) {
-        state = HashCombine(state, u64(sampler.slot) | (u64(sampler.force_unnormalized) << 32) |
-                                       (u64(sampler.force_degamma) << 33));
-    }
-    state = HashCombine(state, compute.paged_buffer_mask);
-    state = HashCombine(state, u64(compute.sparse_page_shift) |
-                                   (u64(compute.is_buffer_copy_shader) << 32));
+    const bool compute_fmt_runtime = !bb_env_off("BB_V2_COMPUTE_FORMATTED");
+    const auto formats = compute_fmt_runtime ? std::optional<u64>{0ull} : FormatSalt(*info);
+    const u64 table_formats = compute_fmt_runtime ? 0ull : ShaderV2::TableFormatsState(*info, code);
+    const u64 state = BinePs4::StageHashUtil::ComputeStageHash(
+        compute, subgroup_size, ShaderV2::FloatModesHash(compute.float_modes), formats,
+        table_formats);
     const u64 key = HashCombine(info->pgm_hash, state);
     bool cached = false;
     {
@@ -1159,6 +1140,24 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
         // under CacheMutex (the PrintProgramsLocked order), and that must not be entered twice.
         MaybePrintRates();
         return;
+    }
+    if (bb_env_on("BB_COMPILE_TRACE") != 0) {
+        std::printf("CS miss: pgm=%016llx state=%016llx sg=%u ud=%u nt=%ux%ux%u lds=%u fp=%llx "
+                    "imgs=%zu paged=%llx fmt=%d:%llx tbl=%llx",
+                    static_cast<unsigned long long>(info->pgm_hash),
+                    static_cast<unsigned long long>(state), subgroup_size,
+                    compute.user_data_dwords, compute.num_thread[0], compute.num_thread[1],
+                    compute.num_thread[2], compute.lds_size,
+                    static_cast<unsigned long long>(ShaderV2::FloatModesHash(compute.float_modes)),
+                    compute.images.size(), static_cast<unsigned long long>(compute.paged_buffer_mask),
+                    formats ? 1 : 0, static_cast<unsigned long long>(formats.value_or(0ull)),
+                    static_cast<unsigned long long>(ShaderV2::TableFormatsState(*info, code)));
+        for (const auto& img : compute.images) {
+            std::printf(" [s=%u d=%u a=%u c=%u t=%u f=%u sw=%03x]", img.slot, u32(img.dim),
+                        img.arrayed ? 1u : 0u, img.cube ? 1u : 0u, u32(img.sample), u32(img.format),
+                        u32(img.storage_swizzle));
+        }
+        std::printf("\n");
     }
 
     ModuleEntry entry;
@@ -1192,7 +1191,8 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     if (reason.empty()) {
         translation = GcnV2::Translate(code, GcnV2::Spirv::Stage::Compute, nullptr,
                                        subgroup_size, &compute,
-                                       ShaderV2::UserDataBindingFragment, &fetch, nullptr,
+                                       ShaderV2::UserDataBindingFragment,
+                                       compute_fmt_runtime ? nullptr : &fetch, nullptr,
                                        nullptr, nullptr, 0, false, true, nullptr, nullptr,
                                        false, false, false, nullptr, info->pgm_hash);
         if (!translation.ok) {

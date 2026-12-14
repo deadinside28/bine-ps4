@@ -864,14 +864,96 @@ int32_t RdyGplCreatePreRaster(void* gpl_manager, uint64_t device_handle, uint64_
         .pCode = spirv_words,
     });
     if (res != vk::Result::eSuccess || !mod) return 0;
+    const vk::PipelineLayout pipe_layout{reinterpret_cast<VkPipelineLayout>(layout_handle)};
+    const vk::PipelineCache pc{reinterpret_cast<VkPipelineCache>(cache_handle)};
+    const std::optional<u32> vs_sg =
+        subgroup_size != 0u ? std::optional<u32>{subgroup_size} : std::nullopt;
     Vulkan::GplPreRasterKey key{};
     key.vs_hash = vs_hash;
-    key.layout = vk::PipelineLayout{reinterpret_cast<VkPipelineLayout>(layout_handle)};
+    key.layout = pipe_layout;
     Vulkan::GplPreRasterDesc desc{};
     desc.vs_module = *mod;
-    desc.vs_subgroup_size = subgroup_size != 0u ? std::optional<u32>{subgroup_size} : std::nullopt;
-    const vk::PipelineCache pc{reinterpret_cast<VkPipelineCache>(cache_handle)};
-    return bool(gm->GetOrCreatePreRaster(key, desc, pc)) ? 1 : 0;
+    desc.vs_subgroup_size = vs_sg;
+    const bool ok = bool(gm->GetOrCreatePreRaster(key, desc, pc));
+
+    // Also prewarm RectList auxiliary tessellation PreRaster libraries for small screen-space VS
+    // modules (<= 2 vertex input locations and <= 4 varying output locations) so fullscreen
+    // RectList passes hit GPL on both cold and warm cache startups without runtime compilation.
+    if (ok && word_count >= 5u && word_count <= 2048u) {
+        std::unordered_map<u32, u32> loc_decorations;
+        std::vector<u32> in_vars;
+        std::vector<u32> out_vars;
+        for (uint64_t idx = 5u; idx < word_count;) {
+            const u32 hdr = spirv_words[idx];
+            const u32 wc = hdr >> 16;
+            const u32 op = hdr & 0xFFFFu;
+            if (wc == 0u || idx + wc > word_count) break;
+            if (op == 71u && wc >= 4u && spirv_words[idx + 2u] == 30u) { // OpDecorate Location
+                loc_decorations[spirv_words[idx + 1u]] = spirv_words[idx + 3u];
+            } else if (op == 59u && wc >= 4u) { // OpVariable
+                const u32 var_id = spirv_words[idx + 2u];
+                const u32 storage_cls = spirv_words[idx + 3u];
+                if (storage_cls == 1u) { // Input
+                    in_vars.push_back(var_id);
+                } else if (storage_cls == 3u) { // Output
+                    out_vars.push_back(var_id);
+                }
+            }
+            idx += wc;
+        }
+        u32 num_in_locs = 0;
+        for (const u32 id : in_vars) {
+            if (loc_decorations.contains(id)) ++num_in_locs;
+        }
+        std::vector<u32> out_locs;
+        for (const u32 id : out_vars) {
+            if (const auto it = loc_decorations.find(id);
+                it != loc_decorations.end() && it->second < Shader::AbiV2::TableRowLocation) {
+                out_locs.push_back(it->second);
+            }
+        }
+        std::sort(out_locs.begin(), out_locs.end());
+        out_locs.erase(std::unique(out_locs.begin(), out_locs.end()), out_locs.end());
+        if (num_in_locs <= 2u && out_locs.size() <= 4u) {
+            const bool forward_row = Vulkan::V2Ready::GpuFlatPrepUsable();
+            const auto warm_rect_locs = [&](std::span<const u32> locs) {
+                Shader::HwFragmentRuntimeInfo dummy_fs{};
+                dummy_fs.num_inputs = static_cast<u32>(locs.size());
+                for (size_t k = 0; k < locs.size() && k < dummy_fs.inputs.size(); ++k) {
+                    dummy_fs.inputs[k].param_index = static_cast<u8>(locs[k]);
+                    dummy_fs.inputs[k].is_default = false;
+                }
+                const auto tcs_spv = GcnV2::Spirv::EmitAuxTessShader(
+                    GcnV2::Spirv::AuxTessKind::RectListTCS, dummy_fs, forward_row);
+                const auto tes_spv = GcnV2::Spirv::EmitAuxTessShader(
+                    GcnV2::Spirv::AuxTessKind::PassthroughTES, dummy_fs, forward_row);
+                Vulkan::GplPreRasterKey rkey = key;
+                rkey.tcs_hash = XXH3_64bits(tcs_spv.data(), tcs_spv.size() * sizeof(u32));
+                rkey.tes_hash = XXH3_64bits(tes_spv.data(), tes_spv.size() * sizeof(u32));
+                rkey.patch_control_points = 3u;
+                if (gm->HasPreRaster(rkey)) return;
+                auto [r1, m1] = dev.createShaderModuleUnique({
+                    .codeSize = tcs_spv.size() * sizeof(u32),
+                    .pCode = tcs_spv.data(),
+                });
+                auto [r2, m2] = dev.createShaderModuleUnique({
+                    .codeSize = tes_spv.size() * sizeof(u32),
+                    .pCode = tes_spv.data(),
+                });
+                if (r1 == vk::Result::eSuccess && m1 && r2 == vk::Result::eSuccess && m2) {
+                    Vulkan::GplPreRasterDesc rdesc = desc;
+                    rdesc.tcs_module = *m1;
+                    rdesc.tes_module = *m2;
+                    (void)gm->GetOrCreatePreRaster(rkey, rdesc, pc);
+                }
+            };
+            warm_rect_locs({});
+            if (!out_locs.empty()) {
+                warm_rect_locs(out_locs);
+            }
+        }
+    }
+    return ok ? 1 : 0;
 }
 int32_t RdyGplCreateFragment(void* gpl_manager, uint64_t device_handle, uint64_t layout_handle,
                              uint64_t cache_handle, uint64_t fs_hash, uint64_t color_spec_hash,

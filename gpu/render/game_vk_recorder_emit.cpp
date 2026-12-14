@@ -798,10 +798,8 @@ bool BeginSecondary(GameThreadCtx& ctx) noexcept {
                     ctx.build.has_last_index = false;
                     ctx.build.last_emitted_draw_id = ~0u;
                     ctx.build.multi_draw.Reset();
-                    if (bs_vbib_fast) {
-                        ctx.build.has_last_vertex_input = false;
-                        ctx.build.last_vb_count = 0;
-                    }
+                    ctx.build.has_last_vertex_input = false;
+                    ctx.build.last_vb_count = 0;
                     ctx.build.primary_stream = pstream;
                     ctx.build.cmdbuf = pcmd;
                     return true;
@@ -890,12 +888,18 @@ bool BeginSecondary(GameThreadCtx& ctx) noexcept {
     ctx.build.has_last_index = false;
     ctx.build.last_emitted_draw_id = ~0u;
     ctx.build.multi_draw.Reset();
-    if (bs_vbib_fast) {
-        ctx.build.has_last_vertex_input = false;
-        ctx.build.last_vb_count = 0;
-    }
+    ctx.build.has_last_vertex_input = false;
+    ctx.build.last_vb_count = 0;
     ctx.build.cmdbuf = cmd;
     return true;
+}
+
+inline bool TrappedStampHolds(u64 stamp, VAddr va, u64 size) noexcept {
+    static const bool strict = !bb_env_off("BB_D1_TRAPPED_STAMP_FIX");
+    if (strict && (stamp & BbMem::ChunkEpoch::GlobalFlag) != 0) {
+        return false;
+    }
+    return BbMem::ChunkEpoch::StampHolds(stamp, va, size);
 }
 
 bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_addr,
@@ -1346,8 +1350,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 srt_holds_fp = true;
                 for (u32 k = 0; k < fp.srt_root_count; ++k) {
                     if (fp.srt_roots[k] != 0 &&
-                        !BbMem::ChunkEpoch::StampHolds(fp.srt_epochs[k], fp.srt_roots[k],
-                                                       fp.srt_sizes[k])) {
+                        !TrappedStampHolds(fp.srt_epochs[k], fp.srt_roots[k], fp.srt_sizes[k])) {
                         srt_holds_fp = false;
                         break;
                     }
@@ -1357,8 +1360,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             if (ctx.build.has_last_resolved_hw_vb) {
                 for (u32 k = 0; k < ctx.build.last_resolved_hw_vb_table_count; ++k) {
                     const auto& ts = ctx.build.last_resolved_hw_vb_tables[k];
-                    if (ts.va != 0 &&
-                        !BbMem::ChunkEpoch::StampHolds(ts.stamp, ts.va, ts.bytes)) {
+                    if (ts.va != 0 && !TrappedStampHolds(ts.stamp, ts.va, ts.bytes)) {
                         fetch_tables_hold_fp = false;
                         break;
                     }
@@ -1645,8 +1647,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         srt_fast_ok = true;
                         for (u32 k = 0; k < tok.srt_root_count; ++k) {
                             if (tok.srt_roots[k] != 0 &&
-                                !BbMem::ChunkEpoch::StampHolds(
-                                    tok.srt_epochs[k], tok.srt_roots[k], tok.srt_sizes[k])) {
+                                !TrappedStampHolds(tok.srt_epochs[k], tok.srt_roots[k],
+                                                   tok.srt_sizes[k])) {
                                 srt_fast_ok = false;
                                 break;
                             }
@@ -1726,8 +1728,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         if (sc.roots[k] != srt_extracted.roots[k] ||
                             sc.sizes[k] != srt_extracted.sizes[k] ||
                             (sc.roots[k] != 0 &&
-                             !BbMem::ChunkEpoch::StampHolds(sc.epochs[k], sc.roots[k],
-                                                            sc.sizes[k]))) {
+                             !TrappedStampHolds(sc.epochs[k], sc.roots[k], sc.sizes[k]))) {
                             roots_match = false;
                             break;
                         }
@@ -2100,7 +2101,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 (witness_key_active && ensure_draw_witness()) ? draw_witness : 0;
             if (!witness_key_active || draw_witness_ok) {
                 const bool want_mip_bias =
-                    witness_key_active && env.scene_mip_bias_active &&
+                    witness_key_active &&
+                    (ShaderV2::ReadyUnifiedMipBiasWanted() || env.scene_mip_bias_active) &&
                     formats.num_color_attachments >= 5;
                 const u64 primary_witness =
                     witness_key_active ? SaltWitnessForSceneMipBias(base_witness, want_mip_bias)
@@ -2753,8 +2755,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             bool tables_hold = true;
             for (u32 k = 0; k < ctx.build.last_resolved_hw_vb_table_count; ++k) {
                 const auto& ts = ctx.build.last_resolved_hw_vb_tables[k];
-                if (ts.va != 0 &&
-                    !BbMem::ChunkEpoch::StampHolds(ts.stamp, ts.va, ts.bytes)) {
+                if (ts.va != 0 && !TrappedStampHolds(ts.stamp, ts.va, ts.bytes)) {
                     tables_hold = false;
                     break;
                 }
@@ -3442,7 +3443,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             FillPrepClipPlanes(*input, *effective);
             if (needs_row_fallback) {
                 static_assert(sizeof(input->clip_planes) >= 24 * sizeof(u32));
-                input->clip_planes = {};
+                if ((input->flags & Shader::AbiV2::ReadyGpuPrepInputClipPlanes) == 0u) {
+                    input->clip_planes = {};
+                }
                 std::memcpy(reinterpret_cast<u8*>(&input->clip_planes) +
                                 Shader::AbiV2::DynamicColorSpecRowClipDwordBase * sizeof(u32),
                             packed_dyn_color_spec.words.data(), sizeof(packed_dyn_color_spec.words));

@@ -237,6 +237,18 @@ struct ScopedTicketScan {
 /// uses it to move the program's Ready publication generation (BB_V2_READY_PLAIN_UPGRADE).
 bool PublishReadyStage(const StagePublishInfo& info) noexcept;
 
+/// BB_GPL_PREPUBLISH_READY: register a ShaderScanner-precompiled Ready image-bearing stage keyed
+/// by (pgm_hash, sw_stage) before its guest load address is known. The first submission referencing
+/// that program address materializes it into the published table on demand via DirectBinaryInfo so
+/// the first frame admits immediately through GPL without compiling a monolithic ready=0 fallback.
+bool PublishPrecompiledReadyStage(const StagePublishInfo& info) noexcept;
+
+/// Persist/load the precompiled Ready stage table (gpl_ready_meta.bin) across warm GPL starts.
+bool SavePrecompiledReadyStages(const char* path, u32 v2_module_version, u64 translator_hash,
+                                u64 ready_flags, u64 game_scan_fingerprint) noexcept;
+u64 LoadPrecompiledReadyStages(const char* path, u32 v2_module_version, u64 translator_hash,
+                               u64 ready_flags, u64 game_scan_fingerprint) noexcept;
+
 /// Stage B thread, when the pair gate has chosen the actual variant for (program address, stage)
 /// under these draw conditions. Only the key shadow and the draw pool consume it; the admission
 /// table and the Ready path stay as they are. The memo is keyed by the variant too, so a repeated

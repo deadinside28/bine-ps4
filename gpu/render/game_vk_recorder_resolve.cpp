@@ -992,7 +992,8 @@ bool CheckSceneMipBias(const PublishedPipeline& entry, bool scene_mip_bias_activ
                 ? (!ShaderV2::ReadyMipBiasWanted() ||
                    !entry.pipeline->UsesReadySceneMipBias() ||
                    entry.pipeline->StageHasReadyResources(u32(Shader::SwStage::Vertex)))
-                : entry.pipeline->UsesReadySceneMipBias();
+                : (!ShaderV2::ReadyUnifiedMipBiasWanted() &&
+                   entry.pipeline->UsesReadySceneMipBias());
         if (mismatch) {
             return false;
         }

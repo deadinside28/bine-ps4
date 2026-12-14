@@ -407,7 +407,7 @@ bool Rasterizer::PassLightWants(PassLight::Refusal& refusal, const GraphicsPipel
         (V2Ready::SceneMipBiasActive()
              ? (!ShaderV2::ReadyMipBiasWanted() || !pipeline->UsesReadySceneMipBias() ||
                 pipeline->StageHasReadyResources(u32(Shader::SwStage::Vertex)))
-             : pipeline->UsesReadySceneMipBias());
+             : (!ShaderV2::ReadyUnifiedMipBiasWanted() && pipeline->UsesReadySceneMipBias()));
     const bool available = V2Ready::Available();
     const bool pending = available && V2Ready::HasPendingWork();
     const bool epoch_ok = available && !V2Ready::NeedsEpochSync();

@@ -35,6 +35,7 @@ extern char** environ;
 #include "bbport_sections.h"
 #include "bbport_toggles.h"
 #include "buffers/buffer_cache.h"
+#include "gnm_lib/bbport_gnm_ready.h"
 #include "common/hash.h"
 #include "common/scope_exit.h"
 #include "render/compile_log.h"
@@ -431,6 +432,28 @@ void PipelineCache::RunStartupGplPrecompile(bool show_ui) {
         opts.out_async_spirv = nullptr;
         if (stats.ran) {
             gpl_scan_fingerprint = stats.game_scan_fingerprint;
+            if (!bb_env_off("BB_GPL_PREPUBLISH_READY")) {
+                const auto meta_path =
+                    ShaderV2::GplStateCache::DefaultPath().parent_path() / "gpl_ready_meta.bin";
+                const auto meta_key = ShaderV2::MakeDefaultGplStateCacheKey(
+                    opts.ready_info, &profile, gpl_scan_fingerprint);
+                const std::string meta_str = meta_path.string();
+                if (warm_hit) {
+                    const u64 loaded = BbGnmReady::LoadPrecompiledReadyStages(
+                        meta_str.c_str(), meta_key.v2_module_version, meta_key.translator_hash,
+                        meta_key.ready_flags, meta_key.game_scan_fingerprint);
+                    if (loaded > 0) {
+                        std::printf("ShaderScanner: pre-published %llu Ready image stages from "
+                                    "gpl_ready_meta.bin\n",
+                                    static_cast<unsigned long long>(loaded));
+                        std::fflush(stdout);
+                    }
+                } else {
+                    (void)BbGnmReady::SavePrecompiledReadyStages(
+                        meta_str.c_str(), meta_key.v2_module_version, meta_key.translator_hash,
+                        meta_key.ready_flags, meta_key.game_scan_fingerprint);
+                }
+            }
             if (driver_pcache) {
                 driver_pcache->SaveNow();
             }
