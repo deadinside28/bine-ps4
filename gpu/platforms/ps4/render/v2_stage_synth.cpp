@@ -626,6 +626,7 @@ void SynthesizeImageAndSamplerSpecs(
     const u32 mem_count = ir.MemCount();
     const u32 val_count = ir.ValueCount();
     std::vector<bool> slot_resinfo_z(plan.resources.size(), false);
+    std::vector<bool> slot_1d(plan.resources.size(), false);
     if (unify) {
         std::vector<u8> val_used(val_count, 0u);
         for (u32 bi = 0; bi < block_count; ++bi) {
@@ -714,6 +715,10 @@ void SynthesizeImageAndSamplerSpecs(
                 if (third_coord_idx < args.size() &&
                     IsCubeIdSelectPattern(ir, args[third_coord_idx], true)) {
                     slot_cube[res_idx] = true;
+                } else if (is_compute &&
+                           ((!is_arrayed && coord_words == 1u) ||
+                            (is_arrayed && coord_words == 2u))) {
+                    slot_1d[res_idx] = true;
                 } else if (!slot_cube[res_idx] && !is_arrayed &&
                            (coord_words == 3 || slot_resinfo_z[res_idx])) {
                     slot_3d[res_idx] = true;
@@ -735,17 +740,19 @@ void SynthesizeImageAndSamplerSpecs(
             continue;
         }
         const bool is_cube = slot_cube[i];
-        const bool is_3d = !is_cube && slot_3d[i];
+        const bool is_1d = !is_cube && slot_1d[i];
+        const bool is_3d = !is_cube && !is_1d && slot_3d[i];
         const bool is_cs_atomic = is_compute && (res.usage & GcnV2::Plan::UsageAtomic) != 0;
         const bool is_cs_rw = is_compute && !is_cs_atomic &&
                               (res.usage & GcnV2::Plan::UsageLoad) != 0 &&
                               (res.usage & GcnV2::Plan::UsageStore) != 0;
-        if (!is_cube && !is_3d && !is_cs_atomic && !is_cs_rw) {
+        if (!is_cube && !is_1d && !is_3d && !is_cs_atomic && !is_cs_rw) {
             continue;
         }
         GcnV2::Spirv::ImageSpecialization spec{};
         spec.slot = res.slot;
-        spec.dim = is_3d ? GcnV2::Spirv::ImageDim::Dim3D : GcnV2::Spirv::ImageDim::Dim2D;
+        spec.dim = is_1d ? GcnV2::Spirv::ImageDim::Dim1D
+                         : (is_3d ? GcnV2::Spirv::ImageDim::Dim3D : GcnV2::Spirv::ImageDim::Dim2D);
         // Gcn::Image::GetViewType returns Color2DArray for all cube T#s regardless of da/UsageArray.
         spec.arrayed = unify ? (!is_3d && (is_cube || (res.usage & GcnV2::Plan::UsageArray) != 0))
                              : (!is_3d && ((res.usage & GcnV2::Plan::UsageArray) != 0));

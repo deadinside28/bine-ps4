@@ -442,12 +442,18 @@ int PipelineCache::StorePrecompiledReadyV2Module(
     info.ud_mask.mask = ud_mask;
     ShaderV2::Generated generated = ShaderV2::FinishGenerated(
         info, translation, ShaderV2::UserDataBinding(sw_stage), vertex, fragment,
-        /*buffer_offsets=*/false, /*multistage=*/false, &ready_info, std::nullopt,
+        /*buffer_offsets=*/false, ready_info.multistage, &ready_info, std::nullopt,
         /*force_validate=*/true);
     if (!generated.ok) {
-        ShaderV2::NoteModuleRefusal(key, generated.detail.empty()
-                                             ? generated.reason
-                                             : generated.reason + ": " + generated.detail);
+        const std::string msg = generated.detail.empty()
+                                    ? generated.reason
+                                    : generated.reason + ": " + generated.detail;
+        if (bb_env_on("BB_COMPILE_TRACE") != 0) {
+            std::printf("Scan ready refuse: pgm=%016llx sw=%u ms=%u reason=%s\n",
+                        static_cast<unsigned long long>(pgm_hash), sw_stage,
+                        ready_info.multistage ? 1u : 0u, msg.c_str());
+        }
+        ShaderV2::NoteModuleRefusal(key, msg);
         return -1;
     }
     // Keep translation.spirv intact for ShaderScanner's GPL stage library & SPIR-V cache.

@@ -1524,6 +1524,12 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                         shifted_mot.motion_vectors = true;
                                         GcnV2::Spirv::ReadyInfo mot_ready = res.ready_info;
                                         mot_ready.allow_motion = true;
+                                        if (unified_mip_bias &&
+                                            std::popcount(active_mrt_mask |
+                                                          (1u << Shader::MotionVectors::Output)) >=
+                                                5) {
+                                            mot_ready.scene_mip_bias = true;
+                                        }
                                         GcnV2::TranslateOptions m_opts = s_opts;
                                         m_opts.ready = &mot_ready;
                                         m_opts.fragment = &shifted_mot;
@@ -1613,6 +1619,12 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                             sub_mot.motion_vectors = true;
                                             GcnV2::Spirv::ReadyInfo mot_ready = res.ready_info;
                                             mot_ready.allow_motion = true;
+                                            if (unified_mip_bias &&
+                                                std::popcount(
+                                                    active_mrt_mask |
+                                                    (1u << Shader::MotionVectors::Output)) >= 5) {
+                                                mot_ready.scene_mip_bias = true;
+                                            }
                                             GcnV2::TranslateOptions m_opts = c_opts;
                                             m_opts.ready = &mot_ready;
                                             m_opts.fragment = &sub_mot;
@@ -1657,37 +1669,110 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                     } else if (prog.stage == GcnV2::Spirv::Stage::Compute &&
                                res.compute_info.has_value()) {
                         if (options.compile_compute) {
-                            spirv_compiled.fetch_add(1, std::memory_order_relaxed);
-                            const auto& ci = *res.compute_info;
-                            // FormatSalt() in v2_bind_compute.cpp returns std::optional<u64>(0)
-                            // (not std::nullopt) when a compute shader has no formatted buffers.
-                            const u64 sh = BinePs4::StageHashUtil::ComputeStageHash(
-                                ci, res.subgroup_size,
-                                BinePs4::StageHashUtil::FloatModesHash(ci.float_modes),
-                                std::optional<u64>{0ull}, 0ull);
-                            if (trace) {
-                                std::printf("Scan trace: pgm=%016llx stage=%u state=%016llx sg=%u\n",
-                                            static_cast<unsigned long long>(prog.hash), prog.orb_type,
-                                            static_cast<unsigned long long>(sh), res.subgroup_size);
-                            }
-                            has_canonical = true;
-                            canonical_sh = sh;
-                            canonical_sg = res.subgroup_size;
-                            if (options.on_compute_module && res.translation.has_value()) {
+                            const auto emit_cs_result =
+                                [&](const GcnV2::Spirv::ComputeInfo& ci,
+                                    GcnV2::Translation& tr, bool is_primary) {
+                                    if (!tr.ok || tr.spirv.empty()) {
+                                        return;
+                                    }
+                                    spirv_compiled.fetch_add(1, std::memory_order_relaxed);
+                                    const u64 sh = BinePs4::StageHashUtil::ComputeStageHash(
+                                        ci, res.subgroup_size,
+                                        BinePs4::StageHashUtil::FloatModesHash(ci.float_modes),
+                                        std::optional<u64>{0ull}, 0ull);
+                                    if (trace) {
+                                        std::printf(
+                                            "Scan trace: pgm=%016llx stage=%u state=%016llx sg=%u\n",
+                                            static_cast<unsigned long long>(prog.hash),
+                                            prog.orb_type, static_cast<unsigned long long>(sh),
+                                            res.subgroup_size);
+                                    }
+                                    if (is_primary) {
+                                        has_canonical = true;
+                                        canonical_sh = sh;
+                                        canonical_sg = res.subgroup_size;
+                                    }
+                                    if (options.on_compute_module) {
+                                        const int rc = options.on_compute_module(
+                                            prog.hash, sh, res.subgroup_size, ci, tr);
+                                        if (rc > 0) {
+                                            v2_modules_populated.fetch_add(
+                                                1, std::memory_order_relaxed);
+                                        }
+                                    }
+                                    compute_compiled.fetch_add(1, std::memory_order_relaxed);
+                                    if (options.use_spirv_cache && !tr.spirv.empty()) {
+                                        local_spirv.push_back(MakeSpirvCacheEntry(
+                                            SpirvCacheItem::StageCompute, prog.hash, sh,
+                                            res.subgroup_size, false, nullptr, tr.spirv));
+                                    }
+                                };
+                            if (res.translation.has_value()) {
                                 res.translation->spirv = std::move(res.spirv);
-                                const int rc = options.on_compute_module(
-                                    prog.hash, sh, res.subgroup_size, *res.compute_info,
-                                    *res.translation);
+                                emit_cs_result(*res.compute_info, *res.translation, true);
                                 res.spirv = std::move(res.translation->spirv);
-                                if (rc > 0) {
-                                    v2_modules_populated.fetch_add(1, std::memory_order_relaxed);
-                                }
                             }
-                            compute_compiled.fetch_add(1, std::memory_order_relaxed);
-                            if (options.use_spirv_cache && !res.spirv.empty()) {
-                                local_spirv.push_back(MakeSpirvCacheEntry(
-                                    SpirvCacheItem::StageCompute, prog.hash, sh,
-                                    res.subgroup_size, false, nullptr, res.spirv));
+                            // Precompile Dim3D / Cube / UInt image variants for generic CS copy/clear
+                            // shaders (1-2 image slots) where GCN instructions alone don't pin the
+                            // runtime T# dimension (da=1 -> 2DArray/3D/Cube) or texel class (Float/UInt).
+                            if (!bb_env_off("BB_V2_COMPUTE_FORMATTED")) {
+                                std::vector<u32> img_slots;
+                                bool any_arrayed_img = false;
+                                for (const auto& r : cached->front->plan.resources) {
+                                    if (r.kind == GcnV2::Plan::ResourceKind::Image) {
+                                        img_slots.push_back(r.slot);
+                                        if ((r.usage & GcnV2::Plan::UsageArray) != 0) {
+                                            any_arrayed_img = true;
+                                        }
+                                    }
+                                }
+                                if (!img_slots.empty() && img_slots.size() <= 2u) {
+                                    const auto try_cs_img_variant =
+                                        [&](const std::vector<GcnV2::Spirv::ImageSpecialization>&
+                                                specs) {
+                                            GcnV2::Spirv::ComputeInfo vci = *res.compute_info;
+                                            vci.images = specs;
+                                            GcnV2::TranslateOptions vopts{};
+                                            vopts.subgroup_size = res.subgroup_size;
+                                            vopts.user_data_binding = kUserDataBindingFragment;
+                                            vopts.user_data_vertex = false;
+                                            vopts.buffer_offsets = true;
+                                            vopts.program_hash = prog.hash;
+                                            vopts.sparse_page_shift = profile.sparse_page_shift;
+                                            vopts.compute = &vci;
+                                            vopts.float_modes = &vci.float_modes;
+                                            GcnV2::Translation vtr = GcnV2::Translate(
+                                                *cached->front, GcnV2::Spirv::Stage::Compute,
+                                                vopts);
+                                            emit_cs_result(vci, vtr, false);
+                                        };
+                                    // UInt texel variant for all image slots (Float -> UInt).
+                                    if (res.compute_info->images.empty()) {
+                                        std::vector<GcnV2::Spirv::ImageSpecialization> uint_specs;
+                                        for (u32 s : img_slots) {
+                                            GcnV2::Spirv::ImageSpecialization sp{};
+                                            sp.slot = s;
+                                            sp.dim = GcnV2::Spirv::ImageDim::Dim2D;
+                                            sp.sample = GcnV2::Spirv::ImageSampleClass::UInt;
+                                            uint_specs.push_back(sp);
+                                        }
+                                        try_cs_img_variant(uint_specs);
+                                    }
+                                    // Dim3D and Cube variants for single-image da=1 CS (2DArray/3D/Cube).
+                                    if (img_slots.size() == 1u && any_arrayed_img &&
+                                        res.compute_info->images.empty()) {
+                                        GcnV2::Spirv::ImageSpecialization sp3d{};
+                                        sp3d.slot = img_slots[0];
+                                        sp3d.dim = GcnV2::Spirv::ImageDim::Dim3D;
+                                        try_cs_img_variant({sp3d});
+                                        GcnV2::Spirv::ImageSpecialization spcube{};
+                                        spcube.slot = img_slots[0];
+                                        spcube.dim = GcnV2::Spirv::ImageDim::Dim2D;
+                                        spcube.arrayed = true;
+                                        spcube.cube = true;
+                                        try_cs_img_variant({spcube});
+                                    }
+                                }
                             }
                         }
                     }
