@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (688)
+## Tuning (689)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -550,6 +550,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_SCALED_GRAPHICS_HEAPS` | =0/1 (default 0): use legacy proportional (pixels/1080p-1)/3 graphics heap scaling instead of full 3952/2560 MiB heaps above 1920x1080 |
 | `BB_SCENE_COPY_PROXY` | =0: disable proxy-to-proxy image copies in SceneTargets |
 | `BB_SCENE_DEPTH_PROXIES` | =0: depth images read at the native size, not as reduced proxies |
+| `BB_SCENE_ENV_RESET_FIX` | =0/1 (default 1): reset cached last scene_size and target_scale in GameVkDirect::InvalidateScenePassEnv() when SceneTargets resizes back to native resolution (prevents stale scaled configured_scene_scale from rejecting all scene D1 spans with scale_or_scene mismatch); =0 keeps legacy sticky last scene scale |
 | `BB_SCENE_MIP_BIAS_OFFSET` | =offset (default -1): FSR scene mip bias offset, 0: the ratio alone |
 | `BB_SCENE_PROXIES` | =0: the scene at the game's own size whatever the output (no reduced proxies) |
 | `BB_SCENE_PROXY_EPOCH_FIX` | =0/1 (default 1): bump VideoCore::ImageStateEpoch only on first scene_proxy false->true transition in SceneTargets::Get/CopyProxy (prevents ~60/frame D1 execute epoch rejects under Reduced()), and treat <=8px patch-aligned hybrid scene sizes as native_scene; =0 restores unconditional per-Get epoch bumps |

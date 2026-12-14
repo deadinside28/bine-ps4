@@ -548,6 +548,7 @@ void InvalidateScenePassEnv() noexcept {
     g_scene_env_seq.store(prev + 1ull, std::memory_order_release);
     g_scene_env_data = ScenePassEnvSnapshot{};
     g_scene_env_seq.store(prev + 2ull, std::memory_order_release);
+    Detail::ResetLastSceneScale();
     Detail::BumpScaleSceneEpoch();
 }
 

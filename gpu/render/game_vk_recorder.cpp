@@ -4293,6 +4293,26 @@ SubmitCoverage OnSubmitGfx(u64 guest_dcb_addr, u32 dwords, const u32* words, u64
 /// The static half of the fetch-shader witness: the attribute layout and typed formats. The draw
 /// may name another V# table (per-draw words) but not another fetch shader at the same address.
 
+namespace {
+std::atomic<u32> g_last_scene_size{0};
+std::atomic<u32> g_last_scene_scale_x{std::bit_cast<u32>(1.0f)};
+std::atomic<u32> g_last_scene_scale_y{std::bit_cast<u32>(1.0f)};
+std::atomic<u64> g_last_scale_env_sig{0};
+} // namespace
+
+namespace Detail {
+void ResetLastSceneScale() noexcept {
+    static const bool env_reset_fix = !bb_env_off("BB_SCENE_ENV_RESET_FIX");
+    if (!env_reset_fix) {
+        return;
+    }
+    g_last_scene_size.store(0u, std::memory_order_relaxed);
+    g_last_scene_scale_x.store(std::bit_cast<u32>(1.0f), std::memory_order_relaxed);
+    g_last_scene_scale_y.store(std::bit_cast<u32>(1.0f), std::memory_order_relaxed);
+    g_last_scale_env_sig.store(0ull, std::memory_order_release);
+}
+} // namespace Detail
+
 void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shift,
                     u32 scene_size, u32 motion_param, const float target_scale[2],
                     bool jitter_zero, bool jitter_scene, const float jitter_ndc[2],
@@ -4304,10 +4324,6 @@ void PublishDrawEnv(const Instance& instance, Scheduler& scheduler, u32 page_shi
     if (!g_initialized.load(std::memory_order_acquire)) {
         return;
     }
-    static std::atomic<u32> g_last_scene_size{0};
-    static std::atomic<u32> g_last_scene_scale_x{std::bit_cast<u32>(1.0f)};
-    static std::atomic<u32> g_last_scene_scale_y{std::bit_cast<u32>(1.0f)};
-    static std::atomic<u64> g_last_scale_env_sig{0};
     if (scene_size != 0) {
         g_last_scene_size.store(scene_size, std::memory_order_relaxed);
         g_last_scene_scale_x.store(std::bit_cast<u32>(target_scale[0]), std::memory_order_relaxed);
