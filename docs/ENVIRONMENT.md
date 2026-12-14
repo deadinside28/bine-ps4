@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (710)
+## Tuning (713)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -428,6 +428,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_LAYER_DEMOTE_COPY_WAIT` | =1: a block sent back in place is in place only once the copy-back recorded for it has run; a demotion that cannot wait (the recording thread inside the copy's submission) is finished by the next maintenance pass after the copy was submitted (a block with GPU bytes no buffer can copy back stays in VRAM, valid and trapped, until a later copy-back takes them) |
 | `BB_LAYER_DOMAINS` | =0: mirrors not per game allocation |
 | `BB_LAYER_GPU_WRITES` | =0 / 1 / 2: where GPU writes may land in VRAM copies (0 nowhere, 1 default) |
+| `BB_LAYER_IDLE_DIRECT_USE` | =1/0 (default 1): track idle guest VRAM mirrors in LayerProcessIdle using direct bindings (layer_group_use) instead of broad paged bindings (group_use); =0 restores legacy group_use check |
 | `BB_LAYER_MAPFIXED_REPLACE` | =1: a guest MAP_FIXED mapping over memory it had is announced to the GPU side as an unmap and then a map (the layer demotes the blocks there, the page table entries are zeroed, mapped_ranges loses the range) |
 | `BB_LAYER_MIRROR_FLOOR_PERCENT` | =N (max 90): VRAM budget share kept for mirrors |
 | `BB_LAYER_MIRROR_GROWTH_MB` | =N (default 64, 0 none): room a growing mirror gets |
@@ -517,6 +518,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PM4_WAIT_US` | =N (default 20000): command processor wait timeout in microseconds |
 | `BB_POOL_PASS_TASKS` | =0 (default on with BB_PASS_POOL=worker): EOP/EOS labels, WRITE_DATA in place and DMA_DATA go into the open pass and its worker records them in stream order (signals queued at the stitch, in pass order) instead of the sequencer waiting for every worker; off: as before (render/pass_tasks.h) |
 | `BB_POST_THREAD` | =1 (default off): stage A hands the packing of a direct draw (constants into the ring, pending reads, the draw pipe packet) to its own thread bb:PostDraw; every other command processor packet waits for that queue to run dry |
+| `BB_PRECOMPILE_HEAP_TRIM` | =1/0 (default 1): release transient ShaderScanner precompile buffers and call malloc_trim(0) after precompilation finishes so freed heap pages return to the OS |
 | `BB_PRECOMPILE_MOTION_VARIANTS` | =0/1 (default 0, opt-in): precompile a second canonical motion_vectors=true Ready SPIR-V and GPL stage library variant in ShaderScanner for motion-eligible VS and FS programs; =0 precompiles only motion_vectors=false |
 | `BB_PRELOAD_BACKGROUND` | =0: cached pipelines loaded before the game starts instead of in the background |
 | `BB_PREP_WORKERS` | =N (0-16): draw preparation threads (default 0: the draws are prepared on the game's own GX threads or on the GPU thread; a positive N starts the port's scanner and workers) |
@@ -817,6 +819,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VRAM_LIMIT_MB` | =N: the driver's VRAM budget taken as at most N MiB |
 | `BB_VRAM_PRESSURE_IDLE_SECONDS` | =N (default 10): under pressure, VRAM groups unused this long go |
 | `BB_VRAM_PROMOTE_PERCENT` | =N (default 90): no new VRAM copies past this share of the budget |
+| `BB_VRAM_TRIM` | =1/0 (default 1): trim oversized static VRAM allocations (StagingBufferPool keep/initial segments 128/32 MiB, ObjectMotion 1 Mi vertices / 32 MiB, MirrorPoolCap 64 MiB); =0 restores legacy defaults |
 | `BB_VSHARP_SNAPSHOT` | =1: (default off) the draw's V#s resolved by the pipeline selection are reused by the constant ring's copies and the vertex-stream notes, not read again |
 | `BB_VULKANINFO` | path of vulkaninfo for the launcher |
 | `BB_WORKER_DMA_HOIST` | =0/1 (default 1): hoist hazard-free guest-memory 0x50 DMA_DATA copies and fills into prologue_cb ahead of open render passes with an 8-slot WAW/RAW copy tracker; =0 keeps inline DMA in stream order via suspend/resume |
@@ -1375,7 +1378,7 @@ Switches for behaviour still being measured; the defaults are the shipped path.
 | `BB_GAME_VK_DIRECT_WITNESS_KEY` | =0 (default 1 with BB_GAME_VK_DIRECT since 2026-11-24; =0 restores the old key): include the draw's V#/T#/S# specialization witness in the directory key (KeyHash/EntrySlot) so multiple specializations of the same (vs, ps, static_hash, fetch, motion) coexist without overwriting each other (default: off) |
 | `BB_GAME_VK_IDLE_FLUSH` | =1: a long BB_GAME_VK_DIRECT decode hands the spans it has accumulated to the GPU as soon as the GPU is idle instead of waiting for the guest submission's end (mid-DCB, off by default) |
 | `BB_GAME_VK_PREP_BARRIER_NARROW` | =1: narrow the before-barrier of prep-dispatch (DispatchChunks/DispatchSlotListVk) to Host/Compute -> Compute and include Transfer only when prep_transfer_dirty is set (default: off) |
-| `BB_GPL_LTO` | =1 / =0 (default 1 when BB_SHADER_PRECOMPILE_GPL=1): retain link-time optimization info in GPL libraries and allow LINK_TIME_OPTIMIZATION_BIT_EXT linking |
+| `BB_GPL_LTO` | =0 / =1 (default 0, opt-in): retain link-time optimization info in GPL libraries and allow LINK_TIME_OPTIMIZATION_BIT_EXT linking |
 | `BB_READY_UNKNOWN_SCOPED` | =1: a CPU fallback command write waits for a queued Ready draw with unresolved reads (unknown_tick) only when the write range has at least one 64 KiB page backed in the Ready page table; outside that window no Ready module - resolved or not - can read the bytes, so the write does not wait (default off: the old global wait) |
 | `BB_SHADER_PRECOMPILE_COMPUTE` | =1 / =0 (default 1): precompile Compute shaders into DriverPcache, ShaderV2Compute, PipelineStore, and GplStateCache during startup ShaderScanner precompilation; =0 is the rollback |
 | `BB_SHADER_PRECOMPILE_GPL` | =1 / =0 (default 1 with BB_GAME_VK_DIRECT=1/on/true, 0 otherwise): VK_EXT_graphics_pipeline_library precompilation and fast-linking; =0 is the rollback |

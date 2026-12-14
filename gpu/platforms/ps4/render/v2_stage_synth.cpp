@@ -1694,14 +1694,10 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
 bool CanSynthesizeMotionVariant(const GcnV2::FrontEnd& front, GcnV2::Spirv::Stage stage,
                                 const GcnV2::Spirv::VertexStageInfo* canonical_vs,
                                 const GcnV2::Spirv::FragmentStageInfo* canonical_fs) noexcept {
-    const char* mv_env = std::getenv("BB_PRECOMPILE_MOTION_VARIANTS");
-    const bool explicit_on = bb_env_on("BB_PRECOMPILE_MOTION_VARIANTS") != 0;
-    const bool explicit_off = mv_env != nullptr && !explicit_on;
-    const bool targeted_auto =
-        mv_env == nullptr && UnifySynthEnabled() && !bb_env_off("BB_V2_READY_MOTION");
-    if (explicit_off || (!explicit_on && !targeted_auto) || !front.ok) {
+    if (bb_env_on("BB_PRECOMPILE_MOTION_VARIANTS") == 0 || !front.ok) {
         return false;
     }
+    constexpr bool targeted_auto = false;
     if (stage == GcnV2::Spirv::Stage::Vertex) {
         if (canonical_vs == nullptr || canonical_vs->clip_disabled ||
             Shader::MotionVectors::params_address == 0 ||

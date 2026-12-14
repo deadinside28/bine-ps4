@@ -276,7 +276,7 @@ std::size_t GplFullPipelineKeyHash::operator()(const GplFullPipelineKey& key) co
 }
 
 GplManager::GplManager(const Instance& instance_arg)
-    : instance_{instance_arg}, retain_lto_{bb_env_off("BB_GPL_LTO") == 0} {
+    : instance_{instance_arg}, retain_lto_{bb_env_on("BB_GPL_LTO") != 0} {
     g_eds3_device_supported.store(instance_arg.IsGplEds3Supported(), std::memory_order_relaxed);
     BineGpuGplConfig cfg{};
     bine_gpu_gpl_config_init(&cfg);

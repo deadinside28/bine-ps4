@@ -783,7 +783,11 @@ u64 MirrorPoolCap(u64 budget) {
         const char* v = bb_env("BB_MIRROR_POOL_MB");
         return v && *v ? s64(std::strtoull(v, nullptr, 10)) : s64(-1);
     }();
-    return forced >= 0 ? u64(forced) << 20 : std::min<u64>(256_MB, budget / 8);
+    if (forced >= 0) {
+        return u64(forced) << 20;
+    }
+    return bb_env_off("BB_VRAM_TRIM") == 0 ? std::min<u64>(64_MB, budget / 16)
+                                           : std::min<u64>(256_MB, budget / 8);
 }
 } // namespace
 
@@ -1243,12 +1247,14 @@ void BufferCache::LayerProcessIdle() {
         return;
     }
     LayerYieldToImages(now);
+    static const bool use_direct_group = bb_env_off("BB_LAYER_IDLE_DIRECT_USE") == 0;
+    const auto& use_table = use_direct_group ? layer_group_use : group_use;
     std::vector<std::pair<u64, u64>> idle;
     Layer().ForEachValid(0, ~0ULL, [&](u64 a, u64 b) {
         for (u64 block = a; block < b;) {
             const u64 group = (block << block_shift) >> USE_GROUP_BITS;
             const u64 group_end = std::min(b, ((group + 1) << USE_GROUP_BITS) >> block_shift);
-            if (now - group_use[group] >= VramIdleSeconds()) {
+            if (now - use_table[group] >= VramIdleSeconds()) {
                 idle.emplace_back(block, group_end);
             }
             block = group_end;
