@@ -138,7 +138,7 @@ constexpr u32 PipelineKeyVersion = 17u;  // 17: ComputePipeline::SerializationSu
 // 55: Unified Ready formats/pulled VS/image specs/compute/jitter + non-Ready GPL.
 // 56: Multistage LS/ES precompile + compute read-write storage image synth.
 // 57: Compute runtime V#[3] formatted buffer load/store (BB_V2_COMPUTE_FORMATTED).
-constexpr u32 ShaderV2ModuleVersion = 57u;
+constexpr u32 ShaderV2ModuleVersion = 58u;
 
 /// The hash of the translator sources this build was made from (render/v2_translator_hash.cmake).
 [[nodiscard]] u64 ShaderV2TranslatorHash();

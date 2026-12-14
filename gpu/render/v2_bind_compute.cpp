@@ -704,8 +704,11 @@ bool FillComputeSpecializations(const Shader::Info& info, const GcnV2::Plan::Pla
                           (resource.usage & GcnV2::Plan::UsageGatherLevelZero) != 0 &&
                           sharp.NumViewLevels(arrayed) == 1u;
         if (GcnV2::Spirv::IsStorageImageUsage(resource)) {
-            // The view carries no swizzle for storage use: the module applies the T#'s selects.
-            spec.storage_swizzle = GcnV2::Spirv::PackStorageSwizzle(sharp.DstSelect());
+            // The view carries no swizzle for storage use: under BB_V2_COMPUTE_FORMATTED=1
+            // the compute module reads T#[1]/T#[3] DST_SEL at runtime (storage_swizzle=0 in key).
+            spec.storage_swizzle = bb_env_off("BB_V2_COMPUTE_FORMATTED")
+                                       ? GcnV2::Spirv::PackStorageSwizzle(sharp.DstSelect())
+                                       : 0u;
             const bool atomic = (resource.usage & GcnV2::Plan::UsageAtomic) != 0;
             const bool read = (resource.usage & GcnV2::Plan::UsageLoad) != 0;
             const bool write = (resource.usage & GcnV2::Plan::UsageStore) != 0;
@@ -1138,7 +1141,7 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
     }
     if (bb_env_on("BB_COMPILE_TRACE") != 0) {
         std::printf("CS miss: pgm=%016llx state=%016llx sg=%u ud=%u nt=%ux%ux%u lds=%u fp=%llx "
-                    "imgs=%zu paged=%llx fmt=%d:%llx tbl=%llx\n",
+                    "imgs=%zu paged=%llx fmt=%d:%llx tbl=%llx",
                     static_cast<unsigned long long>(info->pgm_hash),
                     static_cast<unsigned long long>(state), subgroup_size,
                     compute.user_data_dwords, compute.num_thread[0], compute.num_thread[1],
@@ -1147,6 +1150,12 @@ void TryStage(PipelineSelection& selection, const Gcn::ComputeProgram& cs,
                     compute.images.size(), static_cast<unsigned long long>(compute.paged_buffer_mask),
                     formats ? 1 : 0, static_cast<unsigned long long>(formats.value_or(0ull)),
                     static_cast<unsigned long long>(ShaderV2::TableFormatsState(*info, code)));
+        for (const auto& img : compute.images) {
+            std::printf(" [s=%u d=%u a=%u c=%u t=%u f=%u sw=%03x]", img.slot, u32(img.dim),
+                        img.arrayed ? 1u : 0u, img.cube ? 1u : 0u, u32(img.sample), u32(img.format),
+                        u32(img.storage_swizzle));
+        }
+        std::printf("\n");
     }
 
     ModuleEntry entry;

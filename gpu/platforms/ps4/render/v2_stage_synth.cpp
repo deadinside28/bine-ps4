@@ -1594,10 +1594,8 @@ CanonicalStageCompileResult TryCompileCanonicalStageSpirv(
         options.bindless = false;
     } else if (GcnV2::Spirv::IsVertexClass(stage)) {
         res.vertex_info = SynthesizeCanonicalVertexStageInfo(front, profile, false, vs_meta);
-        if (force_clip_disabled || stage != GcnV2::Spirv::Stage::Vertex) {
-            if (force_clip_disabled) {
-                res.vertex_info->clip_disabled = true;
-            }
+        if (force_clip_disabled) {
+            res.vertex_info->clip_disabled = true;
             res.vertex_info->scene_jitter = false;
             res.vertex_info->scene_jitter_address = 0;
         } else {
@@ -1720,7 +1718,7 @@ bool CanSynthesizeMotionVariant(const GcnV2::FrontEnd& front, GcnV2::Spirv::Stag
             }
         }
         if (targeted_auto) {
-            return std::popcount(mrt_mask | (1u << Shader::MotionVectors::Output)) >= 5 ||
+            return std::popcount(mrt_mask | (1u << Shader::MotionVectors::Output)) >= 3 ||
                    (mrt_mask == 1u && canonical_fs->num_inputs >= 2u);
         }
         return mrt_mask != 0u;

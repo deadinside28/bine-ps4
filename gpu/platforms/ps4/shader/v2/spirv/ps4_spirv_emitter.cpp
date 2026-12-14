@@ -1198,6 +1198,10 @@ std::vector<BineShaderResourceBinding> ConvertResources(
                 desc.sample_class = u8(Ps4Abi::CoreSampleClass::Float);
                 desc.storage_format = u8(Ps4Abi::CoreImageFormatClass::Unknown);
             }
+            if (stage == Stage::Compute && !bb_env_off("BB_V2_COMPUTE_FORMATTED") &&
+                IsStorageImageUsage(res)) {
+                desc.storage_swizzle = 0xFFFFu;
+            }
             desc.bindless_class = u32(BindlessImageKindOf(res, spec));
             desc.bindless_eligible =
                 ((bindless != nullptr && ImageBindlessEligible(res, spec, bindless_all)) ||

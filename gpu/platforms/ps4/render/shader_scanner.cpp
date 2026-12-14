@@ -1033,8 +1033,12 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 break;
             }
             const ScannedProgram& prog = scanned_programs[idx];
+            const bool scan_multistage = !bb_env_off("BB_GPL_SCAN_MULTISTAGE");
+            const bool is_multistage_vs =
+                scan_multistage && (prog.stage == GcnV2::Spirv::Stage::Local ||
+                                    prog.stage == GcnV2::Spirv::Stage::Export);
             const bool diag_graphics_stage =
-                miss_diag && (prog.stage == GcnV2::Spirv::Stage::Vertex ||
+                miss_diag && (prog.stage == GcnV2::Spirv::Stage::Vertex || is_multistage_vs ||
                               prog.stage == GcnV2::Spirv::Stage::Fragment);
             DiagProgramRecord diag_rec{};
             if (diag_graphics_stage) {
@@ -1148,8 +1152,9 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 bool lib_ok = true;
                 if (options.compile_stage_libraries) {
                     const auto t_lib = std::chrono::steady_clock::now();
-                    lib_ok = CompileGplStageLibrary(options, prog.hash, prog.stage, sh,
-                                                    vres.subgroup_size, false, nullptr, vres.spirv, &cold_pr_dedup);
+                    lib_ok = CompileGplStageLibrary(
+                        options, prog.hash, GcnV2::Spirv::Stage::Vertex, sh, vres.subgroup_size,
+                        false, nullptr, vres.spirv, &cold_pr_dedup);
                     lib_compile_ns.fetch_add(
                         static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                              std::chrono::steady_clock::now() - t_lib)
@@ -1292,10 +1297,6 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
             u32 motion_canonical_sg = 0;
             const bool unified_mip_bias = !bb_env_off("BB_V2_READY_MIP_BIAS") &&
                                           !bb_env_off("BB_V2_READY_UNIFIED_MIP_BIAS");
-            const bool scan_multistage = !bb_env_off("BB_GPL_SCAN_MULTISTAGE");
-            const bool is_multistage_vs =
-                scan_multistage && (prog.stage == GcnV2::Spirv::Stage::Local ||
-                                    prog.stage == GcnV2::Spirv::Stage::Export);
             GcnV2::Spirv::ReadyInfo stage_ready_info = ready_info;
             if (is_multistage_vs) {
                 stage_ready_info.multistage = true;
