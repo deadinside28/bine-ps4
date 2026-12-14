@@ -18,6 +18,7 @@
 
 #include "common/hash.h"
 #include "gnm_lib/bbport_gnm_ready.h"
+#include "platforms/ps4/render/shader_scanner.h"
 #include "render/pass_record.h"
 #include "render/pipeline_cache.h"
 #include "render/pipeline_compile_v2_common.h"
@@ -384,6 +385,16 @@ bool BuildGeometryConfig(const PipelineSelection& selection,
                               geometry_outputs, refuse_reason, ring_offset_fix)) {
         return false;
     }
+    if (!bb_env_off("BB_V2_SEMANTIC_LOCATIONS")) {
+        if (const auto sem =
+                ShaderV2::ShaderScanner::LookupVsSemanticMap(gs_runtime.hw.gs.vs_copy_hash)) {
+            for (auto& output : geometry_outputs) {
+                if (!output.position && output.location < sem->out_to_semantic.size()) {
+                    output.location = sem->out_to_semantic[output.location];
+                }
+            }
+        }
+    }
     geometry.outputs = geometry_outputs;
     return true;
 }
@@ -448,8 +459,21 @@ bool PipelineCache::TryV2MultiStageReady(
                    &gs_carrier, nullptr);
     }
     if (fs != nullptr) {
-        plan_ready(Shader::SwStage::Fragment, Gcn::GetParams(regs.ps_program).code, fs_state_hash,
-                   nullptr, &fs_state);
+        const bool fs_multistage = bb_env_off("BB_V2_READY_UNIFIED_FS_MULTISTAGE") ||
+                                   GcnV2::Spirv::MultiDrawDefaultActive();
+        const Shader::Info& fs_info = *selection.infos[u32(Shader::SwStage::Fragment)];
+        u64 hash = MultiStageStateHash(selection, profile, fs_info, Gcn::GetParams(regs.ps_program).code,
+                                       fs_state_hash, pipeline_state,
+                                       ShaderV2::ReadyUnifiedFormatsActive());
+        hash = HashCombine(hash, u64(ShaderV2::EffectiveSubgroupSize(
+                                     fs_info, Gcn::GetParams(regs.ps_program).code, profile)));
+        u64 ready_key = 0;
+        ShaderV2::ReadyRefusal refusal = ShaderV2::ReadyRefusal::Unknown;
+        const V2ProgramModule* mod = ReadyModule(
+            fs_info, Gcn::GetParams(regs.ps_program).code, hash, nullptr, &fs_state,
+            MultiStageFloatModes(selection, profile, Shader::SwStage::Fragment), worker, ready_key,
+            &refusal, /*pulled=*/false, tess_ptr, geometry_ptr, fs_multistage);
+        ready_planned[ready_count++] = {Shader::SwStage::Fragment, mod, ready_key, refusal};
     }
     for (u32 i = 0; i < ready_count; ++i) {
         if (ready_planned[i].module == nullptr) {

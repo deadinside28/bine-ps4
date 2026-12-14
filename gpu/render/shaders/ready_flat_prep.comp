@@ -139,33 +139,33 @@ const uint RowPsRoot = 32u;
 const uint RowVsVSharp = 64u;
 const uint RowPsVSharp = 96u;
 const uint RowMainWords = 128u;
-const uint RowAux = 128u;
+const uint RowAux = 288u;
 const uint RowAuxStride = 96u;
 const uint RowAuxRoot = 16u;
 const uint RowAuxVSharp = 48u;
 const uint RowAuxImage = 80u;
 const uint RowAuxSampler = 84u;
-const uint RowMultiVsUd = 416u;
-const uint RowMultiPsUd = 432u;
-const uint RowMultiImage = 448u;
-const uint RowMultiSampler = 456u;
+const uint RowMultiVsUd = 128u;
+const uint RowMultiPsUd = 144u;
+const uint RowMultiImage = 160u;
+const uint RowMultiSampler = 168u;
 const uint RowSingleVsUd = 128u;
 const uint RowSinglePsUd = 144u;
 const uint RowSingleImage = 160u;
 const uint RowSingleSampler = 168u;
 // BB_V2_READY_TYPED_HW: the pulled attribute array follows ReadyGpuDrawRow (704 B) and
-// ReadyGpuMultiDrawRow (1856 B); one entry is eight words.
+// ReadyGpuMultiDrawRow (704 B); one entry is eight words.
 const uint RowSinglePull = 176u;
-const uint RowMultiPull = 464u;
+const uint RowMultiPull = 176u;
 const uint PullAttrWords = 8u;
 const uint RowSingleMotionParam = 240u;
-const uint RowMultiMotionParam = 528u;
+const uint RowMultiMotionParam = 240u;
 const uint RowSinglePsImageExt = 244u;
 const uint RowSinglePsSamplerExt = 248u;
-const uint RowMultiPsImageExt = 532u;
-const uint RowMultiPsSamplerExt = 536u;
+const uint RowMultiPsImageExt = 244u;
+const uint RowMultiPsSamplerExt = 248u;
 const uint RowSingleClipPlanes = 252u;
-const uint RowMultiClipPlanes = 540u;
+const uint RowMultiClipPlanes = 252u;
 // ReadyFlatExtArgs follows the aligned base draw row.
 const uint RowSingleExt = 288u;
 const uint RowMultiExt = 576u;

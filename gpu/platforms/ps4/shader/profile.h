@@ -52,6 +52,8 @@ struct Profile {
 
     /// Indexed by SwStage; saved with the device profile to invalidate incompatible modules.
     std::array<u32, 6> stage_subgroup_sizes{};
+    u32 max_vertex_output_components{128};
+    u32 max_fragment_input_components{128};
     u32 SubgroupSize(u32 stage) const {
         return stage < stage_subgroup_sizes.size() && stage_subgroup_sizes[stage] != 0
                    ? stage_subgroup_sizes[stage] : subgroup_size;

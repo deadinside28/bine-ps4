@@ -711,7 +711,7 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         return refuse("unsupported");
     }
     const bool gpl_non_ready =
-        !UsesReady() && key.v2_stages != 0 && bb_env_on("BB_GPL_NON_READY") != 0;
+        !UsesReady() && key.v2_stages != 0 && !bb_env_off("BB_GPL_NON_READY");
     if (!UsesReady() && !gpl_non_ready) {
         return refuse("not_ready");
     }

@@ -2822,8 +2822,10 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
 
     const auto* const pre_draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
     const bool dynamic_clip_planes = HasDynamicClipPlanes(*effective);
+    const bool unified_fs_ms = !bb_env_off("BB_V2_READY_UNIFIED_FS_MULTISTAGE");
     const bool dyn_color_spec_active =
-        BbToggle::GplFsDynamicSpec() && !pub->multistage && pre_draw_pipeline != nullptr;
+        BbToggle::GplFsDynamicSpec() && (!pub->multistage || unified_fs_ms) &&
+        pre_draw_pipeline != nullptr;
     Shader::AbiV2::PackedDynamicColorSpec packed_dyn_color_spec{};
     if (dyn_color_spec_active) {
         const auto& gfx_key = pre_draw_pipeline->GetGraphicsKey();
@@ -3597,7 +3599,14 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     }
                     (void)V2Ready::BuildMultiStageFlatRow(
                         *g_buffer_cache, *draw_pipeline, vs_ud, ps_ud, hs_ud, ds_ud, gs_ud,
-                        aux_index, dst_multi->flat, pull, false, ext);
+                        aux_index, dst_multi->flat, dst_multi->aux, pull, false, ext);
+                    if (needs_row_fallback) {
+                        std::memcpy(reinterpret_cast<u8*>(&dst_multi->clip_planes) +
+                                        Shader::AbiV2::DynamicColorSpecRowClipDwordBase *
+                                            sizeof(u32),
+                                    packed_dyn_color_spec.words.data(),
+                                    sizeof(packed_dyn_color_spec.words));
+                    }
                     finish_host_row(*dst_multi, MultiVerifyRowsBaseBda(), row, multi_row_bytes);
                     filled = true;
                 }

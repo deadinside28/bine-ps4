@@ -599,7 +599,7 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
             staging{};
         auto* row = reinterpret_cast<Shader::AbiV2::ReadyGpuMultiDrawRow*>(staging.data());
         V2Ready::BuildMultiStageFlatArgs(buffer_cache, pipeline, push.vs_ud, push.ps_ud,
-                                         ctx.ready_aux_index, row->flat);
+                                         ctx.ready_aux_index, row->flat, row->aux);
         row->vs_ud = push.vs_ud;
         row->ps_ud = push.ps_ud;
         row->image_index = push.image_index;

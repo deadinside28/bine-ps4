@@ -321,8 +321,10 @@ void Ps4SpirvContext::DeclareReadyIndexPick() {
         const u32 shift = ((aux_slot >= 0 ? ordinal : entry) % 2u) * 16u;
         const u32 aux_byte_offset =
             aux_slot >= 0
-                ? (sampler ? Shader::AbiV2::ReadyAuxSamplerIndexOffset(u32(aux_slot), ordinal / 2u)
-                           : Shader::AbiV2::ReadyAuxImageIndexOffset(u32(aux_slot), ordinal / 2u))
+                ? (sampler ? Shader::AbiV2::ReadyAuxSamplerIndexOffset(u32(aux_slot), ordinal / 2u,
+                                                                       ready_->gpu_flat_prep)
+                           : Shader::AbiV2::ReadyAuxImageIndexOffset(u32(aux_slot), ordinal / 2u,
+                                                                     ready_->gpu_flat_prep))
                 : 0u;
         const u32 spec_key =
             sampler ? ReadySamplerSpecKey(resource, SamplerSpec(resource.slot),

@@ -1199,9 +1199,26 @@ GcnV2::Spirv::FragmentStageInfo SynthesizeCanonicalFragmentStageInfo(
         }
     }
 
+    const bool sem_locs_ok = unify && ps_meta != nullptr && ps_meta->num_input_semantics > 0u &&
+                             !bb_env_off("BB_V2_SEMANTIC_LOCATIONS") &&
+                             profile.max_vertex_output_components >= 128u &&
+                             profile.max_fragment_input_components >= 128u;
+    bool ps_sem_valid = sem_locs_ok;
+    if (ps_sem_valid) {
+        for (u32 i = 0; i < ps_meta->num_input_semantics && i < 32u; ++i) {
+            if (ps_meta->input_semantics[i].semantic >= 32u) {
+                ps_sem_valid = false;
+                break;
+            }
+        }
+    }
     out.num_inputs = interp_attrs == 0u ? 0u : std::min<u32>(32u, u32(std::bit_width(interp_attrs)));
     for (u32 i = 0; i < out.num_inputs; ++i) {
-        out.inputs[i].location = i;
+        const bool active = ((interp_attrs >> i) & 1u) != 0u;
+        out.inputs[i].location =
+            (ps_sem_valid && active && i < ps_meta->num_input_semantics)
+                ? ps_meta->input_semantics[i].semantic
+                : i;
         out.inputs[i].default_value = 0;
         out.inputs[i].is_default = false;
         out.inputs[i].is_flat = (((mov_attrs & ~p2_attrs) >> i) & 1u) != 0u;
@@ -1424,6 +1441,29 @@ GcnV2::Spirv::VertexStageInfo SynthesizeCanonicalVertexStageInfo(
                 attr.swizzle = Gcn::IdentityMapping;
                 out.attributes.push_back(attr);
             }
+        }
+    }
+
+    if (unify && vs_meta != nullptr && vs_meta->num_export_semantics > 0u &&
+        !bb_env_off("BB_V2_SEMANTIC_LOCATIONS") &&
+        profile.max_vertex_output_components >= 128u &&
+        profile.max_fragment_input_components >= 128u) {
+        std::array<u8, 32> locs{};
+        for (u32 i = 0; i < locs.size(); ++i) {
+            locs[i] = u8(i);
+        }
+        bool ok = true;
+        for (u32 i = 0; i < vs_meta->num_export_semantics; ++i) {
+            const auto& e = vs_meta->export_semantics[i];
+            if (e.out_index >= 32u || e.semantic >= 32u) {
+                ok = false;
+                break;
+            }
+            locs[e.out_index] = e.semantic;
+        }
+        if (ok) {
+            out.has_param_locations = true;
+            out.param_locations = locs;
         }
     }
 

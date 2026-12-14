@@ -1521,29 +1521,30 @@ bool ReserveMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, u64 current_
     return true;
 }
 
-bool BuildMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
-                             std::span<const u32> vs_ud, std::span<const u32> ps_ud,
-                             const AuxIndexBlock& aux_index,
-                             Shader::AbiV2::ReadyMultiStageFlatArgs& out) noexcept {
+bool BuildMultiStageFlatArgs(
+    VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline, std::span<const u32> vs_ud,
+    std::span<const u32> ps_ud, const AuxIndexBlock& aux_index, Shader::AbiV2::ReadyFlatArgs& out_base,
+    std::span<Shader::AbiV2::ReadyAuxStageArgs, Shader::AbiV2::ReadyAuxStageCount> out_aux) noexcept {
     if (!FlatRootsUsable()) {
         return false;
     }
     if (!thread_state) {
         thread_state = std::make_unique<ThreadState>();
     }
-    out = {};
-    for (u32 s = 0; s < out.aux.size(); ++s) {
-        out.aux[s].image_index = aux_index.aux[s].image;
-        out.aux[s].sampler_index = aux_index.aux[s].sampler;
+    out_base = {};
+    for (u32 s = 0; s < out_aux.size(); ++s) {
+        out_aux[s] = {};
+        out_aux[s].image_index = aux_index.aux[s].image;
+        out_aux[s].sampler_index = aux_index.aux[s].sampler;
     }
     RowContext ctx{.key = CurrentKey(buffer_cache), .buffer_cache = &buffer_cache};
     const u32 vertex = u32(Shader::SwStage::Vertex);
     const u32 fragment = u32(Shader::SwStage::Fragment);
     u32 ce_redirects = 0;
-    FillRoots(ctx, pipeline, vertex, vs_ud, out.base.vs_root_bda, ce_redirects);
-    FillRoots(ctx, pipeline, fragment, ps_ud, out.base.ps_root_bda, ce_redirects);
-    FillVSharp(ctx, pipeline, vertex, vs_ud, out.base.vs_vsharp);
-    FillVSharp(ctx, pipeline, fragment, ps_ud, out.base.ps_vsharp);
+    FillRoots(ctx, pipeline, vertex, vs_ud, out_base.vs_root_bda, ce_redirects);
+    FillRoots(ctx, pipeline, fragment, ps_ud, out_base.ps_root_bda, ce_redirects);
+    FillVSharp(ctx, pipeline, vertex, vs_ud, out_base.vs_vsharp);
+    FillVSharp(ctx, pipeline, fragment, ps_ud, out_base.ps_vsharp);
 
     constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
         {Shader::SwStage::TessellationControl, Shader::AbiV2::ReadyAuxSlotHull},
@@ -1555,7 +1556,7 @@ bool BuildMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipelin
         if (stage == nullptr) {
             continue;
         }
-        auto& dst = out.aux[aux_slot];
+        auto& dst = out_aux[aux_slot];
         const auto src_ud = stage->UserData();
         std::copy_n(src_ud.begin(), std::min(dst.ud.size(), src_ud.size()), dst.ud.begin());
         FillRoots(ctx, pipeline, u32(sw), dst.ud, dst.root_bda, ce_redirects);
@@ -1565,30 +1566,32 @@ bool BuildMultiStageFlatArgs(VideoCore::BufferCache& buffer_cache, const Pipelin
     return true;
 }
 
-bool BuildMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline,
-                            std::span<const u32> vs_ud, std::span<const u32> ps_ud,
-                            std::span<const u32> hs_ud, std::span<const u32> ds_ud,
-                            std::span<const u32> gs_ud, const AuxIndexBlock& aux_index,
-                            Shader::AbiV2::ReadyMultiStageFlatArgs& out,
-                            std::span<Shader::AbiV2::ReadyFlatPullAttr> pull, bool allow_ce_ring,
-                            Shader::AbiV2::ReadyFlatExtArgs* ext) noexcept {
+bool BuildMultiStageFlatRow(
+    VideoCore::BufferCache& buffer_cache, const Pipeline& pipeline, std::span<const u32> vs_ud,
+    std::span<const u32> ps_ud, std::span<const u32> hs_ud, std::span<const u32> ds_ud,
+    std::span<const u32> gs_ud, const AuxIndexBlock& aux_index,
+    Shader::AbiV2::ReadyFlatArgs& out_base,
+    std::span<Shader::AbiV2::ReadyAuxStageArgs, Shader::AbiV2::ReadyAuxStageCount> out_aux,
+    std::span<Shader::AbiV2::ReadyFlatPullAttr> pull, bool allow_ce_ring,
+    Shader::AbiV2::ReadyFlatExtArgs* ext) noexcept {
     if (!FlatRootsUsable()) {
         return false;
     }
     if (!thread_state) {
         thread_state = std::make_unique<ThreadState>();
     }
-    out = {};
-    for (u32 s = 0; s < out.aux.size(); ++s) {
-        out.aux[s].image_index = aux_index.aux[s].image;
-        out.aux[s].sampler_index = aux_index.aux[s].sampler;
+    out_base = {};
+    for (u32 s = 0; s < out_aux.size(); ++s) {
+        out_aux[s] = {};
+        out_aux[s].image_index = aux_index.aux[s].image;
+        out_aux[s].sampler_index = aux_index.aux[s].sampler;
     }
     RowContext ctx{.key = CurrentKey(buffer_cache), .buffer_cache = &buffer_cache};
     const u32 vertex = u32(Shader::SwStage::Vertex);
     const u32 fragment = u32(Shader::SwStage::Fragment);
     u32 ce_redirects = 0;
-    FillRoots(ctx, pipeline, vertex, vs_ud, out.base.vs_root_bda, ce_redirects, allow_ce_ring);
-    FillRoots(ctx, pipeline, fragment, ps_ud, out.base.ps_root_bda, ce_redirects, allow_ce_ring);
+    FillRoots(ctx, pipeline, vertex, vs_ud, out_base.vs_root_bda, ce_redirects, allow_ce_ring);
+    FillRoots(ctx, pipeline, fragment, ps_ud, out_base.ps_root_bda, ce_redirects, allow_ce_ring);
     std::span<ReadyFlatBufferSlot> vs_ext;
     std::span<ReadyFlatBufferSlot> ps_ext;
     if (ext != nullptr) {
@@ -1597,8 +1600,8 @@ bool BuildMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline
         FillNestedSrts(ctx, pipeline, vertex, vs_ud, ext->vs_nested_bda);
         FillNestedSrts(ctx, pipeline, fragment, ps_ud, ext->ps_nested_bda);
     }
-    FillVSharp(ctx, pipeline, vertex, vs_ud, out.base.vs_vsharp, vs_ext);
-    FillVSharp(ctx, pipeline, fragment, ps_ud, out.base.ps_vsharp, ps_ext);
+    FillVSharp(ctx, pipeline, vertex, vs_ud, out_base.vs_vsharp, vs_ext);
+    FillVSharp(ctx, pipeline, fragment, ps_ud, out_base.ps_vsharp, ps_ext);
 
     constexpr std::array<std::pair<Shader::SwStage, u32>, 3> kAuxMap{{
         {Shader::SwStage::TessellationControl, Shader::AbiV2::ReadyAuxSlotHull},
@@ -1611,7 +1614,7 @@ bool BuildMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline
         if (stage == nullptr) {
             continue;
         }
-        auto& dst = out.aux[aux_slot];
+        auto& dst = out_aux[aux_slot];
         const std::span<const u32> src_ud = aux_uds[aux_slot];
         std::copy_n(src_ud.begin(), std::min(dst.ud.size(), src_ud.size()), dst.ud.begin());
         FillRoots(ctx, pipeline, u32(sw), dst.ud, dst.root_bda, ce_redirects, allow_ce_ring);
@@ -1631,7 +1634,8 @@ u64 CommitMultiStageFlatRow(VideoCore::BufferCache& buffer_cache, const Pipeline
     }
     using Shader::AbiV2::ReadyMultiStageFlatArgs;
     ReadyMultiStageFlatArgs local{};
-    if (!BuildMultiStageFlatArgs(buffer_cache, pipeline, vs_ud, ps_ud, aux_index, local)) {
+    if (!BuildMultiStageFlatArgs(buffer_cache, pipeline, vs_ud, ps_ud, aux_index, local.base,
+                                 local.aux)) {
         return 0;
     }
     std::memcpy(reserved.data, &local, sizeof(local));

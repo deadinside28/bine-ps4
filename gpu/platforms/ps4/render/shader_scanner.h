@@ -196,6 +196,17 @@ public:
     [[nodiscard]] static bool LookupDiagProgram(u64 pgm_hash, u32 sw_stage,
                                                 DiagProgramRecord& out);
     static void ResetDiagRecords();
+
+    struct VsSemanticLookup {
+        std::array<u8, 32> out_to_semantic{};
+    };
+    struct PsSemanticLookup {
+        u8 num_inputs = 0;
+        std::array<u8, 32> input_semantics{};
+    };
+    [[nodiscard]] static bool SemanticLocationsActive(const Shader::Profile& profile) noexcept;
+    [[nodiscard]] static std::optional<VsSemanticLookup> LookupVsSemanticMap(u64 pgm_hash);
+    [[nodiscard]] static std::optional<PsSemanticLookup> LookupPsSemanticMap(u64 pgm_hash);
 };
 
 } // namespace Vulkan::ShaderV2

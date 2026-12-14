@@ -1068,6 +1068,10 @@ struct VertexStageInfo {
     /// module with an EXP to 13..15 needs it to know whether a component is the point size, a
     /// layer, a viewport index or a clip/cull distance.
     VertexExportMap exports;
+    /// BB_V2_SEMANTIC_LOCATIONS: when true, EXP PARAM{i} (i=0..31) is emitted at Vulkan
+    /// Location = param_locations[i] (the Gnmx export semantic ID) instead of raw i.
+    bool has_param_locations = false;
+    std::array<u8, 32> param_locations{};
     /// Object motion vectors (Shader::MotionVectors): the module writes its final clip position
     /// to the positions buffer and reads the previous frame's, both through buffer device
     /// addresses. The addresses are baked into the module (the old backend does the same), so

@@ -22,6 +22,7 @@
 #include "gcn/regs_raster.h"
 #include "gcn/sharps.h"
 #include "render/gcn_to_vk.h"
+#include "platforms/ps4/render/shader_scanner.h"
 #include "render/shader_v2.h"
 #include "platforms/ps4/render/stage_state_hash.h"
 #include "render/v2_bind_tables.h"
@@ -144,6 +145,12 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
         }
         if (!FillImageSpecs(info, code, force_degamma, out.images, reason)) {
             return false;
+        }
+        if (Vulkan::ShaderV2::ShaderScanner::SemanticLocationsActive(profile)) {
+            if (const auto sem = Vulkan::ShaderV2::ShaderScanner::LookupVsSemanticMap(info.pgm_hash)) {
+                out.has_param_locations = true;
+                out.param_locations = sem->out_to_semantic;
+            }
         }
         reason.clear();
         return true;
@@ -368,6 +375,13 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
         }
         CanonicalizeVertexStageInfoForIr(info, profile, code, attr_dfmts, out);
     }
+    if (info.hw_stage == Shader::HwStage::Vertex &&
+        Vulkan::ShaderV2::ShaderScanner::SemanticLocationsActive(profile)) {
+        if (const auto sem = Vulkan::ShaderV2::ShaderScanner::LookupVsSemanticMap(info.pgm_hash)) {
+            out.has_param_locations = true;
+            out.param_locations = sem->out_to_semantic;
+        }
+    }
     reason.clear();
     return true;
 }
@@ -442,11 +456,16 @@ bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo&
     out.front_face_all_bits = fs.front_face_all_bits;
     out.num_samples = fs.num_samples;
     out.num_inputs = fs.num_inputs;
+    const auto ps_sem = Vulkan::ShaderV2::ShaderScanner::SemanticLocationsActive(profile)
+                            ? Vulkan::ShaderV2::ShaderScanner::LookupPsSemanticMap(info.pgm_hash)
+                            : std::nullopt;
     for (u32 i = 0; i < out.inputs.size(); ++i) {
         const auto& input = fs.inputs[i];
         // The location the old module declares the interpolant at is SPI_PS_INPUT_CNTL's
         // OFFSET, not the slot number (backend/spirv/spirv_emit_context.cpp).
-        out.inputs[i].location = input.param_index;
+        out.inputs[i].location =
+            (ps_sem.has_value() && i < ps_sem->num_inputs) ? ps_sem->input_semantics[i]
+                                                           : input.param_index;
         out.inputs[i].default_value = input.default_value;
         out.inputs[i].is_default = input.IsDefault();
         out.inputs[i].is_flat = input.is_flat;
@@ -1493,6 +1512,9 @@ bool FragmentStageCompatible(const Shader::Info& fs, const Shader::RuntimeInfo& 
     // (the old backend's OFFSET); a module built for another slot layout does not name the same
     // vertex output. A preloaded program's Info stores only its persistent prefix, so its
     // `loads` mask is empty: the module's own input list is what has to be checked here.
+    const auto ps_sem = !bb_env_off("BB_V2_SEMANTIC_LOCATIONS")
+                            ? Vulkan::ShaderV2::ShaderScanner::LookupPsSemanticMap(fs.pgm_hash)
+                            : std::nullopt;
     for (u32 i = 0; i < 32; ++i) {
         if ((v2_fs_iface.inputs & (1u << i)) == 0) {
             continue;
@@ -1502,7 +1524,10 @@ bool FragmentStageCompatible(const Shader::Info& fs, const Shader::RuntimeInfo& 
             return false;
         }
         const auto& input = f.inputs[i];
-        if (v2_fs_iface.locations[i] != input.param_index) {
+        const u32 expected_loc =
+            (ps_sem.has_value() && i < ps_sem->num_inputs) ? u32(ps_sem->input_semantics[i])
+                                                           : u32(input.param_index);
+        if (v2_fs_iface.locations[i] != expected_loc) {
             reason = "fs_input_location";
             return false;
         }

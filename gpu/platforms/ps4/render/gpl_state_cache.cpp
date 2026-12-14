@@ -274,6 +274,12 @@ u64 ComputeGplStateReadyFlags(const GcnV2::Spirv::ReadyInfo& ready,
     flags |= u64(ready.gpu_flat_prep.MultiDrawActive()) << 42;
     flags |= u64(!bb_env_off("BB_GPL_SCAN_PS_SEMANTICS")) << 44;
     flags |= u64(!bb_env_off("BB_V2_CUBE_DUMMY")) << 45;
+    const bool sem_locs =
+        !bb_env_off("BB_V2_SEMANTIC_LOCATIONS") &&
+        (profile == nullptr || (profile->max_vertex_output_components >= 128u &&
+                                profile->max_fragment_input_components >= 128u));
+    flags |= u64(sem_locs) << 46;
+    flags |= u64(!bb_env_off("BB_V2_READY_UNIFIED_FS_MULTISTAGE")) << 47;
     return flags;
 }
 

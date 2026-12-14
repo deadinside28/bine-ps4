@@ -242,11 +242,11 @@ void Ps4SpirvContext::EmitReadyFlatPrologue() {
     const bool vertex = IsVertexClass(stage_);
     const u32 roots_offset =
         aux_slot >= 0
-            ? Shader::AbiV2::ReadyAuxRootsOffset(u32(aux_slot))
+            ? Shader::AbiV2::ReadyAuxRootsOffset(u32(aux_slot), ready_->gpu_flat_prep)
             : (vertex ? 0u : Shader::AbiV2::ReadyFlatRootsPerStage * u32(sizeof(u64)));
     const u32 vsharp_offset =
         aux_slot >= 0
-            ? Shader::AbiV2::ReadyAuxVsharpOffset(u32(aux_slot))
+            ? Shader::AbiV2::ReadyAuxVsharpOffset(u32(aux_slot), ready_->gpu_flat_prep)
             : ((vertex ? 0u : Shader::AbiV2::ReadyFlatRootsPerStage * u32(sizeof(u64))) +
                2u * Shader::AbiV2::ReadyFlatRootsPerStage * u32(sizeof(u64)));
     // Only the roots and V# slots this module can read are fetched: the prologue runs per
@@ -417,7 +417,8 @@ void Ps4SpirvContext::EmitReadyFlatPrologue() {
                          : uniform_value(module_.OpLoad(u64_type, ready_flat_bda_var_), u64_type);
     if (aux_slot >= 0) {
         for (u32 chunk = 0; chunk < 4u; ++chunk) {
-            const u32 byte_off = Shader::AbiV2::ReadyAuxUdOffset(u32(aux_slot), chunk * 4u);
+            const u32 byte_off =
+                Shader::AbiV2::ReadyAuxUdOffset(u32(aux_slot), chunk * 4u, ready_->gpu_flat_prep);
             const auto vec = ReadyBdaLoad(
                 Vec(u32_type, 4), module_.OpIAdd(u64_type, row, ConstU64(byte_off)), 16u);
             for (u32 c = 0; c < 4u; ++c) {
@@ -474,7 +475,8 @@ void Ps4SpirvContext::EmitReadyFlatPrologue() {
     }
     if (need_img_idx && ready_index_image_vec_var_.value != 0) {
         const u32 img_off = aux_slot >= 0
-                                ? Shader::AbiV2::ReadyAuxImageIndexOffset(u32(aux_slot), 0)
+                                ? Shader::AbiV2::ReadyAuxImageIndexOffset(u32(aux_slot), 0,
+                                                                           ready_->gpu_flat_prep)
                                 : (Shader::AbiV2::ReadyGpuRowImageIndexOffset(ready_->multistage) +
                                    (vertex ? 16u : 0u));
         const auto img_ptr = module_.OpIAdd(u64_type, row, ConstU64(img_off));
@@ -485,7 +487,8 @@ void Ps4SpirvContext::EmitReadyFlatPrologue() {
     if (need_smp_idx && ready_index_sampler_vec_var_.value != 0) {
         const u32 smp_off =
             aux_slot >= 0
-                ? Shader::AbiV2::ReadyAuxSamplerIndexOffset(u32(aux_slot), 0)
+                ? Shader::AbiV2::ReadyAuxSamplerIndexOffset(u32(aux_slot), 0,
+                                                             ready_->gpu_flat_prep)
                 : (Shader::AbiV2::ReadyGpuRowSamplerIndexOffset(ready_->multistage) +
                    (vertex ? 16u : 0u));
         const auto smp_ptr = module_.OpIAdd(u64_type, row, ConstU64(smp_off));

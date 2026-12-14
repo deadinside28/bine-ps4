@@ -106,6 +106,10 @@ Shader::Profile MakeProfile(const Instance& bine_instance, u32 bine_sparsePageSh
     bine_profile.max_viewport_width = bine_instance.GetMaxViewportWidth();
     bine_profile.max_viewport_height = bine_instance.GetMaxViewportHeight();
     bine_profile.max_shared_memory_size = bine_instance.MaxComputeSharedMemorySize();
+    bine_profile.max_vertex_output_components =
+        bine_instance.GetProperties().limits.maxVertexOutputComponents;
+    bine_profile.max_fragment_input_components =
+        bine_instance.GetProperties().limits.maxFragmentInputComponents;
     bine_profile.supported_spirv = SpirvVersion1_6;
     bine_profile.subgroup_size = bine_instance.SubgroupSize();
     bine_profile.sparse_page_shift = bine_sparsePageShift;

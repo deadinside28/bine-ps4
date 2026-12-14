@@ -109,6 +109,12 @@ namespace BinePs4::StageHashUtil {
             hash = HashCombine(hash, u64(u32(slot.output)) | (u64(slot.index) << 8));
         }
     }
+    if (info.has_param_locations) {
+        hash = HashCombine(hash, 0x5041524D4C4F4301ull);
+        for (u32 i = 0; i < info.param_locations.size(); ++i) {
+            hash = HashCombine(hash, u64(info.param_locations[i]) | (u64(i) << 8));
+        }
+    }
     if (!info.images.empty()) {
         hash = HashCombine(hash, u64(info.images.size()));
         for (const auto& image : info.images) {
