@@ -27,6 +27,7 @@
 #include "platform/ps4_core_api.h"
 #include "platform/ps4_host_bridge.h"
 #include <unordered_set>
+#include "render/gpl_spirv_cache.h"
 #include "render/gpl_state_cache.h"
 #include "shim/bbport_toggles.h"
 #include "render/shader_scan.h"
@@ -698,6 +699,175 @@ void PrecompileKnownPipelines(const PrecompileOptions& options, const GplStateCa
     stats.gpl_pipelines_skipped = skipped;
 }
 
+void PrecompileKnownPipelinesIndexed(const PrecompileOptions& options,
+                                     const GplStateCacheKey& cache_key,
+                                     const GplSpirvIndexedCache& index_cache, u32 num_threads,
+                                     PrecompileStats& stats) {
+    const auto* ready_ops = BinePs4::Ready();
+    if (ready_ops == nullptr || ready_ops->gpl_precompile_pipelines == nullptr ||
+        options.gpl_manager == nullptr || options.device_handle == 0 ||
+        options.ready_layout_handle == 0 || !index_cache.IsOpen() ||
+        index_cache.EntryCount() == 0 || StopRequested(options)) {
+        return;
+    }
+
+    auto lookup_fn = [](void* ctx, uint8_t stage, uint64_t pgm_hash, uint64_t stage_state_hash,
+                        uint32_t subgroup_size, uint64_t* out_word_count) -> const uint32_t* {
+        const auto* cache = static_cast<const GplSpirvIndexedCache*>(ctx);
+        thread_local std::vector<u32> tls_scratch;
+        GplSpirvEntryRef ref{};
+        if (!cache->Lookup(stage, pgm_hash, stage_state_hash, subgroup_size, ref, tls_scratch) ||
+            ref.spirv.empty()) {
+            if (out_word_count) *out_word_count = 0;
+            return nullptr;
+        }
+        if (out_word_count) *out_word_count = static_cast<u64>(ref.spirv.size());
+        return ref.spirv.data();
+    };
+
+    g_bb_precompile_phase.store(3u, std::memory_order_relaxed);
+    g_bb_precompile_done.store(0u, std::memory_order_relaxed);
+    g_bb_precompile_total.store(0u, std::memory_order_relaxed);
+
+    const auto t_link = std::chrono::steady_clock::now();
+    volatile int32_t stop_val = StopRequested(options) ? 1 : 0;
+    uint64_t loaded = 0;
+    uint64_t skipped = 0;
+    const uint64_t compiled = ready_ops->gpl_precompile_pipelines(
+        options.gpl_manager, options.device_handle, options.ready_layout_handle,
+        options.pipeline_cache_handle, cache_key.v2_module_version, cache_key.translator_hash,
+        cache_key.ready_flags, cache_key.game_scan_fingerprint, num_threads, &stop_val, lookup_fn,
+        const_cast<void*>(static_cast<const void*>(&index_cache)), &loaded, &skipped);
+    g_bb_precompile_total.store(static_cast<u32>(loaded), std::memory_order_relaxed);
+    g_bb_precompile_done.store(static_cast<u32>(compiled + skipped), std::memory_order_relaxed);
+    stats.link_opt_ms = BbTime::MillisecondsSince(t_link);
+    stats.gpl_pipelines_loaded = loaded;
+    stats.gpl_pipelines_compiled = compiled;
+    stats.gpl_pipelines_skipped = skipped;
+}
+
+constexpr u32 kDriverWarmedMagic = 0x57445047u; // "GPDW"
+constexpr u32 kDriverWarmedVersion = 1u;
+
+#pragma pack(push, 1)
+struct DriverWarmedStamp {
+    u32 magic = kDriverWarmedMagic;
+    u32 version = kDriverWarmedVersion;
+    u32 v2_module_version = 0;
+    u32 driver_vendor_id = 0;
+    u32 driver_device_id = 0;
+    u32 driver_version = 0;
+    u64 translator_hash = 0;
+    u64 ready_flags = 0;
+    u64 game_dir_stamp = 0;
+    u64 entry_count = 0;
+    std::array<u8, 16> pipeline_cache_uuid{};
+};
+#pragma pack(pop)
+static_assert(sizeof(DriverWarmedStamp) == 72);
+
+std::filesystem::path DriverWarmedPathBeside(const std::filesystem::path& spirv_cache_path) {
+    if (spirv_cache_path.empty()) {
+        return {};
+    }
+    std::filesystem::path p = spirv_cache_path;
+    p.replace_filename("gpl_driver_warmed.bin");
+    return p;
+}
+
+bool IsDriverWarmedStampValid(const std::filesystem::path& stamp_path,
+                              const GplStateCacheKey& cache_key,
+                              const PrecompileOptions& options) {
+    if (!options.has_driver_identity || stamp_path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(stamp_path, ec)) {
+        return false;
+    }
+    std::ifstream in{stamp_path, std::ios::binary};
+    if (!in) {
+        return false;
+    }
+    DriverWarmedStamp stamp{};
+    in.read(reinterpret_cast<char*>(&stamp), sizeof(stamp));
+    if (in.gcount() != static_cast<std::streamsize>(sizeof(stamp))) {
+        return false;
+    }
+    return stamp.magic == kDriverWarmedMagic && stamp.version == kDriverWarmedVersion &&
+           stamp.v2_module_version == cache_key.v2_module_version &&
+           stamp.translator_hash == cache_key.translator_hash &&
+           stamp.ready_flags == cache_key.ready_flags &&
+           (cache_key.game_scan_fingerprint == 0 ||
+            stamp.game_dir_stamp == cache_key.game_scan_fingerprint) &&
+           stamp.driver_vendor_id == options.driver_vendor_id &&
+           stamp.driver_device_id == options.driver_device_id &&
+           stamp.driver_version == options.driver_version &&
+           stamp.pipeline_cache_uuid == options.driver_pipeline_cache_uuid;
+}
+
+bool SaveDriverWarmedStamp(const std::filesystem::path& stamp_path,
+                           const GplStateCacheKey& cache_key, const PrecompileOptions& options,
+                           u64 entry_count) {
+    if (!options.has_driver_identity || stamp_path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    const auto parent = stamp_path.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+        if (ec) {
+            return false;
+        }
+    }
+    DriverWarmedStamp stamp{};
+    stamp.v2_module_version = cache_key.v2_module_version;
+    stamp.driver_vendor_id = options.driver_vendor_id;
+    stamp.driver_device_id = options.driver_device_id;
+    stamp.driver_version = options.driver_version;
+    stamp.translator_hash = cache_key.translator_hash;
+    stamp.ready_flags = cache_key.ready_flags;
+    stamp.game_dir_stamp = cache_key.game_scan_fingerprint;
+    stamp.entry_count = entry_count;
+    stamp.pipeline_cache_uuid = options.driver_pipeline_cache_uuid;
+
+    const std::filesystem::path tmp_path{stamp_path.string() + ".tmp"};
+    {
+        std::ofstream out{tmp_path, std::ios::binary | std::ios::trunc};
+        if (!out) {
+            return false;
+        }
+        out.write(reinterpret_cast<const char*>(&stamp), sizeof(stamp));
+        out.flush();
+        if (!out) {
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp_path, stamp_path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+    return true;
+}
+
+struct ScopedFossilizeWarmGuard {
+    const PrecompileOptions& opts;
+    bool active = false;
+    explicit ScopedFossilizeWarmGuard(const PrecompileOptions& o, bool enable) : opts{o} {
+        if (enable && opts.set_fossilize_warm_mode) {
+            opts.set_fossilize_warm_mode(true);
+            active = true;
+        }
+    }
+    ~ScopedFossilizeWarmGuard() {
+        if (active && opts.set_fossilize_warm_mode) {
+            opts.set_fossilize_warm_mode(false);
+        }
+    }
+};
+
 } // namespace
 
 std::filesystem::path ShaderScanner::ResolveGameDirectory() {
@@ -780,6 +950,30 @@ bool ShaderScanner::HasValidWarmCache(const PrecompileOptions& options) {
     return BinePs4::Ready()->spirv_cache_is_header_valid(
                path_str.c_str(), cache_key.v2_module_version, cache_key.translator_hash,
                cache_key.ready_flags, cache_key.game_scan_fingerprint) != 0;
+}
+
+bool ShaderScanner::HasValidDriverWarmedStamp(const PrecompileOptions& options) {
+    if (!options.use_spirv_cache || !options.has_driver_identity) {
+        return false;
+    }
+    const std::filesystem::path game_dir =
+        options.game_dir.empty() ? ResolveGameDirectory() : options.game_dir;
+    std::error_code ec;
+    if (game_dir.empty() || !std::filesystem::is_directory(game_dir, ec)) {
+        return false;
+    }
+    const u64 game_dir_stamp = ComputeGameDirStamp(game_dir);
+    const Shader::Profile fallback_profile{};
+    const Shader::Profile& profile =
+        options.profile != nullptr ? *options.profile : fallback_profile;
+    const GcnV2::Spirv::ReadyInfo ready_info =
+        options.has_ready_info ? options.ready_info : MakeCanonicalReadyInfo(profile);
+    const GplStateCacheKey cache_key =
+        MakeDefaultGplStateCacheKey(ready_info, &profile, game_dir_stamp);
+    const std::filesystem::path spirv_cache_path = options.gpl_spirv_cache_path.empty()
+                                                       ? DefaultSpirvCachePath()
+                                                       : options.gpl_spirv_cache_path;
+    return IsDriverWarmedStampValid(DriverWarmedPathBeside(spirv_cache_path), cache_key, options);
 }
 
 PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& options) {
@@ -865,10 +1059,188 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                                        : options.gpl_spirv_cache_path;
     const std::filesystem::path runtime_spirv_path =
         RuntimeSpirvPathBeside(spirv_cache_path);
+    const std::filesystem::path driver_warmed_path =
+        DriverWarmedPathBeside(spirv_cache_path);
 
-    // Warm start: load precompiled SPIR-V from gpl_spirv_cache.bin without ScanGame/V2FrontEnd.
+    // Fossilize-style warm start: mmap/offset-index gpl_spirv_cache.bin (~1-2 MiB RAM) and
+    // skip pre-creating all 11k+ VkPipeline stage libraries when DriverPcache is already warmed.
+    if (options.use_spirv_cache && max_programs == 0 && options.fossilize_cache &&
+        GplSpirvIndexedCache::Global().Open(spirv_cache_path, cache_key, options.spirv_mmap)) {
+        auto& index_cache = GplSpirvIndexedCache::Global();
+        const size_t canonical_count = index_cache.EntryCount();
+        (void)LoadSemanticsCache(SemanticsPathBeside(spirv_cache_path), game_dir_stamp);
+        stats.ran = true;
+        stats.cache_hit = true;
+        stats.spirv_cache_loaded = canonical_count;
+
+        if (index_cache.AppendFile(runtime_spirv_path, cache_key, options.spirv_mmap)) {
+            stats.spirv_runtime_loaded = index_cache.EntryCount() - canonical_count;
+        }
+
+        const size_t total_entries = index_cache.EntryCount();
+        const bool stamp_valid =
+            IsDriverWarmedStampValid(driver_warmed_path, cache_key, options);
+
+        if (total_entries > 0 && options.compile_spirv) {
+            const u32 num_threads = std::min<u32>(
+                options.num_threads != 0 ? options.num_threads : WorkerThreadCount(),
+                static_cast<u32>(total_entries));
+
+            PrecompileKnownPipelinesIndexed(options, cache_key, index_cache, num_threads, stats);
+
+            if (!stamp_valid && options.compile_stage_libraries) {
+                // SPIR-V cache is valid, but driver cache stamp is missing/mismatched:
+                // warm all stage libraries into DriverPcache and immediately destroy them.
+                g_bb_precompile_phase.store(2u, std::memory_order_relaxed);
+                g_bb_precompile_done.store(0u, std::memory_order_relaxed);
+                g_bb_precompile_total.store(static_cast<u32>(total_entries),
+                                            std::memory_order_relaxed);
+                std::printf("Precompile: Fossilize warming %zu stage libs into driver cache...\n",
+                            total_entries);
+                std::fflush(stdout);
+                const auto t_lib = std::chrono::steady_clock::now();
+                std::atomic<size_t> next_index{0};
+                std::atomic<size_t> done_index{0};
+                std::atomic<u64> pre_raster_compiled{0};
+                std::atomic<u64> fragment_shader_compiled{0};
+                std::atomic<u64> compute_compiled{0};
+                std::atomic<bool> stopped{false};
+                PreRasterDedupTracker warm_pr_dedup{};
+
+                ScopedFossilizeWarmGuard fossilize_guard{options, true};
+                auto warm_worker = [&] {
+                    LowerWorkerThreadPriority();
+                    std::vector<u32> scratch;
+                    GplSpirvEntryRef e{};
+                    for (;;) {
+                        if (StopRequested(options)) {
+                            stopped.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                        const size_t idx = next_index.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= total_entries) {
+                            break;
+                        }
+                        if (index_cache.ReadAt(idx, e, scratch)) {
+                            if (e.stage == SpirvCacheItem::StageCompute) {
+                                if (options.compile_compute && options.on_compute_warm &&
+                                    options.on_compute_warm(e.pgm_hash, e.stage_state_hash,
+                                                            e.subgroup_size, e.spirv)) {
+                                    compute_compiled.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            } else {
+                                const auto stage = (e.stage == SpirvCacheItem::StageVertex)
+                                                       ? GcnV2::Spirv::Stage::Vertex
+                                                       : GcnV2::Spirv::Stage::Fragment;
+                                const auto* spec_ptr =
+                                    (e.has_spec_constants &&
+                                     (stage != GcnV2::Spirv::Stage::Fragment ||
+                                      ShouldUseFragmentColorSpecConstants()))
+                                        ? &e.spec_values
+                                        : nullptr;
+                                if (CompileGplStageLibrary(options, e.pgm_hash, stage,
+                                                           e.stage_state_hash, e.subgroup_size,
+                                                           e.sample_shading_enable, spec_ptr,
+                                                           e.spirv, &warm_pr_dedup)) {
+                                    if (stage == GcnV2::Spirv::Stage::Vertex) {
+                                        pre_raster_compiled.fetch_add(1, std::memory_order_relaxed);
+                                    } else {
+                                        fragment_shader_compiled.fetch_add(
+                                            1, std::memory_order_relaxed);
+                                    }
+                                }
+                            }
+                        }
+                        const size_t done = done_index.fetch_add(1, std::memory_order_relaxed) + 1;
+                        g_bb_precompile_done.fetch_add(1u, std::memory_order_relaxed);
+                        if (done % 1000 == 0 || done == total_entries) {
+                            const unsigned pct =
+                                static_cast<unsigned>((done * 100) / total_entries);
+                            std::printf("Precompile: Fossilize stage libs %zu/%zu (%u%%)\n", done,
+                                        total_entries, pct);
+                            std::fflush(stdout);
+                        }
+                    }
+                };
+
+                std::vector<std::thread> workers;
+                if (num_threads > 1) {
+                    workers.reserve(num_threads - 1);
+                    for (u32 worker_id = 1; worker_id < num_threads; ++worker_id) {
+                        workers.emplace_back(warm_worker);
+                    }
+                }
+                warm_worker();
+                for (auto& w : workers) {
+                    w.join();
+                }
+
+                stats.lib_compile_ms = BbTime::MillisecondsSince(t_lib);
+                stats.pre_raster_compiled = pre_raster_compiled.load(std::memory_order_relaxed);
+                stats.fragment_shader_compiled =
+                    fragment_shader_compiled.load(std::memory_order_relaxed);
+                stats.compute_compiled = compute_compiled.load(std::memory_order_relaxed);
+                stats.stopped = stopped.load(std::memory_order_relaxed);
+                if (!stats.stopped) {
+                    if (options.save_driver_pcache) {
+                        options.save_driver_pcache();
+                    }
+                    stats.driver_warmed =
+                        SaveDriverWarmedStamp(driver_warmed_path, cache_key, options, total_entries);
+                }
+            } else {
+                stats.driver_warmed = stamp_valid;
+                if (options.compile_compute && options.on_compute_warm) {
+                    std::vector<u32> scratch;
+                    GplSpirvEntryRef e{};
+                    for (size_t i = 0; i < total_entries; ++i) {
+                        if (StopRequested(options)) {
+                            break;
+                        }
+                        if (index_cache.ReadAt(i, e, scratch) &&
+                            e.stage == SpirvCacheItem::StageCompute) {
+                            if (options.on_compute_warm(e.pgm_hash, e.stage_state_hash,
+                                                        e.subgroup_size, e.spirv)) {
+                                ++stats.compute_compiled;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        stats.wall_ms = BbTime::MillisecondsSince(t_start);
+        LOG_INFO(Render,
+                 "ShaderScanner: cache_hit=1 (fossilize=1, mmap={}, driver_warmed={}), indexed {} "
+                 "entries from gpl_spirv_cache.bin (VS PreRaster warmed: {}, PS Fragment warmed: "
+                 "{}, runtime delta: {}, {:.1f} ms), gpl_pipelines: {}/{} LTO-linked ({} skipped, "
+                 "{:.1f} ms), gpl_states.bin loaded {} in {:.1f} ms",
+                 index_cache.IsMapped() ? 1 : 0, stats.driver_warmed ? 1 : 0,
+                 stats.spirv_cache_loaded, stats.pre_raster_compiled,
+                 stats.fragment_shader_compiled, stats.spirv_runtime_loaded, stats.lib_compile_ms,
+                 stats.gpl_pipelines_compiled, stats.gpl_pipelines_loaded,
+                 stats.gpl_pipelines_skipped, stats.link_opt_ms, stats.gpl_states_loaded,
+                 stats.wall_ms);
+        std::printf(
+            "ShaderScanner: cache_hit=1 (fossilize=1, mmap=%d, driver_warmed=%d), indexed %llu "
+            "entries from gpl_spirv_cache.bin (VS PreRaster warmed: %llu, PS Fragment warmed: %llu, "
+            "runtime delta: %llu, %.1f ms), gpl_pipelines: %llu/%llu LTO-linked (%llu skipped, %.1f ms), "
+            "gpl_states.bin loaded %llu in %.1f ms\n",
+            index_cache.IsMapped() ? 1 : 0, stats.driver_warmed ? 1 : 0,
+            static_cast<unsigned long long>(stats.spirv_cache_loaded),
+            static_cast<unsigned long long>(stats.pre_raster_compiled),
+            static_cast<unsigned long long>(stats.fragment_shader_compiled),
+            static_cast<unsigned long long>(stats.spirv_runtime_loaded), stats.lib_compile_ms,
+            static_cast<unsigned long long>(stats.gpl_pipelines_compiled),
+            static_cast<unsigned long long>(stats.gpl_pipelines_loaded),
+            static_cast<unsigned long long>(stats.gpl_pipelines_skipped), stats.link_opt_ms,
+            static_cast<unsigned long long>(stats.gpl_states_loaded), stats.wall_ms);
+        return stats;
+    }
+
+    // Legacy warm start (BB_GPL_FOSSILIZE_CACHE=0): load all SPIR-V into heap RAM.
     std::vector<SpirvCacheItem> cached_spirv;
-    if (options.use_spirv_cache && max_programs == 0 &&
+    if (options.use_spirv_cache && max_programs == 0 && !options.fossilize_cache &&
         SpirvCacheLoad(spirv_cache_path, cache_key, cached_spirv)) {
         (void)LoadSemanticsCache(SemanticsPathBeside(spirv_cache_path), game_dir_stamp);
         stats.ran = true;
@@ -2244,16 +2616,20 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
         }
     };
 
-    std::vector<std::thread> workers;
-    if (num_threads > 1) {
-        workers.reserve(num_threads - 1);
-        for (u32 worker_id = 1; worker_id < num_threads; ++worker_id) {
-            workers.emplace_back(worker);
+    {
+        ScopedFossilizeWarmGuard fossilize_guard{
+            options, options.fossilize_cache && options.compile_stage_libraries};
+        std::vector<std::thread> workers;
+        if (num_threads > 1) {
+            workers.reserve(num_threads - 1);
+            for (u32 worker_id = 1; worker_id < num_threads; ++worker_id) {
+                workers.emplace_back(worker);
+            }
         }
-    }
-    worker();
-    for (auto& w : workers) {
-        w.join();
+        worker();
+        for (auto& w : workers) {
+            w.join();
+        }
     }
 
     stats.frontend_warmed = frontend_warmed.load(std::memory_order_relaxed);
@@ -2278,6 +2654,21 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
 
     if (!stats.stopped && options.compile_spirv && !collected_spirv.empty()) {
         PrecompileKnownPipelines(options, cache_key, collected_spirv, num_threads, stats);
+    }
+
+    std::vector<SpirvCacheItem>().swap(collected_spirv);
+    if (!stats.stopped && options.fossilize_cache) {
+        if (options.use_spirv_cache && max_programs == 0 && spirv_saved > 0) {
+            (void)GplSpirvIndexedCache::Global().Open(spirv_cache_path, cache_key,
+                                                      options.spirv_mmap);
+        }
+        if (options.save_driver_pcache) {
+            options.save_driver_pcache();
+        }
+        if (options.compile_stage_libraries && spirv_saved > 0) {
+            stats.driver_warmed =
+                SaveDriverWarmedStamp(driver_warmed_path, cache_key, options, spirv_saved);
+        }
     }
 
     stats.wall_ms = BbTime::MillisecondsSince(t_start);

@@ -594,6 +594,101 @@ void TestGplSpirvCacheAndStamp(const std::filesystem::path& tmp_dir) {
     bad_hash.translator_hash ^= 1ULL;
     Expect(!GplSpirvCache::IsHeaderValid(spirv_path, bad_hash),
            "IsHeaderValid false on translator_hash mismatch");
+
+    // Verify GplSpirvIndexedCache (mmap and pread fallback) matches GplSpirvCache::Load bit-for-bit.
+    for (const bool use_mmap : {true, false}) {
+        GplSpirvIndexedCache idx_cache;
+        Expect(idx_cache.Open(spirv_path, key, use_mmap),
+               use_mmap ? "GplSpirvIndexedCache::Open (mmap) succeeds"
+                        : "GplSpirvIndexedCache::Open (pread) succeeds");
+        ExpectEq(idx_cache.EntryCount(), 3, "Indexed entry count == 3");
+        std::vector<u32> scratch;
+        GplSpirvEntryRef ref{};
+        Expect(idx_cache.Lookup(vs.stage, vs.pgm_hash, vs.stage_state_hash, vs.subgroup_size, ref,
+                                scratch),
+               "Indexed lookup VS succeeds");
+        Expect(ref.spirv.size() == loaded[0].spirv.size() &&
+                   std::equal(ref.spirv.begin(), ref.spirv.end(), loaded[0].spirv.begin()),
+               "Indexed VS SPIR-V matches full load bit-for-bit");
+        Expect(idx_cache.Lookup(ps.stage, ps.pgm_hash, ps.stage_state_hash, ps.subgroup_size, ref,
+                                scratch),
+               "Indexed lookup PS succeeds");
+        Expect(ref.spirv.size() == loaded[1].spirv.size() &&
+                   std::equal(ref.spirv.begin(), ref.spirv.end(), loaded[1].spirv.begin()),
+               "Indexed PS SPIR-V matches full load bit-for-bit");
+        Expect(idx_cache.Lookup(cs.stage, cs.pgm_hash, cs.stage_state_hash, cs.subgroup_size, ref,
+                                scratch),
+               "Indexed lookup CS succeeds");
+        Expect(ref.spirv.size() == loaded[2].spirv.size() &&
+                   std::equal(ref.spirv.begin(), ref.spirv.end(), loaded[2].spirv.begin()),
+               "Indexed CS SPIR-V matches full load bit-for-bit");
+        Expect(!idx_cache.Lookup(ps.stage, 0x9999ULL, ps.stage_state_hash, ps.subgroup_size, ref,
+                                 scratch),
+               "Indexed lookup misses unknown pgm_hash");
+    }
+}
+
+void TestFossilizeWarmAndStamp(const std::filesystem::path& tmp_dir) {
+    using namespace Vulkan::ShaderV2;
+    const std::filesystem::path game_dir = tmp_dir / "fossilize_game";
+    const std::filesystem::path cache_dir = tmp_dir / "fossilize_cache";
+    std::filesystem::create_directories(game_dir);
+    std::filesystem::create_directories(cache_dir);
+    WriteSyntheticOrbShdrFile(game_dir / "fz_vs.sb", 1u, 0xF0550001ULL, kFullscreenVsCode);
+    WriteSyntheticOrbShdrFile(game_dir / "fz_ps.sb", 0u, 0xF0550002ULL, kFragmentPsCode);
+
+    const Shader::Profile profile = MakeTestProfile();
+    std::vector<bool> warm_mode_history;
+    int save_pcache_calls = 0;
+
+    PrecompileOptions opts{};
+    opts.game_dir = game_dir;
+    opts.profile = &profile;
+    opts.gpl_states_path = cache_dir / "gpl_states.bin";
+    opts.gpl_spirv_cache_path = cache_dir / "gpl_spirv_cache.bin";
+    opts.load_gpl_states = false;
+    opts.use_spirv_cache = true;
+    opts.compile_spirv = true;
+    opts.compile_stage_libraries = true;
+    opts.fossilize_cache = true;
+    opts.spirv_mmap = true;
+    opts.has_driver_identity = true;
+    opts.driver_vendor_id = 0x1002u;
+    opts.driver_device_id = 0x744Cu;
+    opts.driver_version = 123u;
+    opts.driver_pipeline_cache_uuid.fill(0xABu);
+    opts.set_fossilize_warm_mode = [&](bool on) { warm_mode_history.push_back(on); };
+    opts.save_driver_pcache = [&]() { ++save_pcache_calls; };
+    opts.num_threads = 1;
+
+    // Cold start: compiles SPIR-V, toggles Fossilize warm mode, saves driver stamp.
+    const PrecompileStats cold = ShaderScanner::RunStartupPrecompile(opts);
+    Expect(cold.ran && !cold.cache_hit, "Fossilize cold start ran with cache_hit=0");
+    Expect(cold.driver_warmed, "Fossilize cold start marked driver_warmed=1");
+    Expect(save_pcache_calls == 1, "Fossilize cold start flushed driver_pcache");
+    Expect(warm_mode_history.size() == 2 && warm_mode_history[0] && !warm_mode_history[1],
+           "Fossilize cold start toggled warm_mode true then false");
+    Expect(std::filesystem::exists(cache_dir / "gpl_driver_warmed.bin"),
+           "Fossilize cold start wrote gpl_driver_warmed.bin");
+    Expect(ShaderScanner::HasValidDriverWarmedStamp(opts),
+           "HasValidDriverWarmedStamp true after cold start");
+
+    // Warm start: uses mmap-indexed cache and skips 11k+ stage-lib creation.
+    warm_mode_history.clear();
+    save_pcache_calls = 0;
+    const PrecompileStats warm = ShaderScanner::RunStartupPrecompile(opts);
+    Expect(warm.ran && warm.cache_hit, "Fossilize warm start hit gpl_spirv_cache.bin");
+    Expect(warm.driver_warmed, "Fossilize warm start saw driver_warmed=1");
+    ExpectEq(warm.pre_raster_compiled, 0, "Fossilize warm start skipped bulk PreRaster libs");
+    ExpectEq(warm.fragment_shader_compiled, 0, "Fossilize warm start skipped bulk FS libs");
+    Expect(warm_mode_history.empty(), "Fossilize warm start did not enter warm-and-destroy");
+    Expect(GplSpirvIndexedCache::Global().IsOpen(), "Global GplSpirvIndexedCache is open");
+
+    // Mismatched driver UUID invalidates stamp.
+    PrecompileOptions bad_uuid = opts;
+    bad_uuid.driver_pipeline_cache_uuid[0] ^= 0xFFu;
+    Expect(!ShaderScanner::HasValidDriverWarmedStamp(bad_uuid),
+           "HasValidDriverWarmedStamp false on driver UUID mismatch");
 }
 
 void TestGplMissDiagLedger(const std::filesystem::path& tmp_dir) {
@@ -799,6 +894,7 @@ int main() {
     TestShaderScanner(tmp_dir);
     TestGplMissDiagLedger(tmp_dir);
     TestPrecompileDefaultsAndStageHashParity();
+    TestFossilizeWarmAndStamp(tmp_dir);
 
     std::filesystem::remove_all(tmp_dir, ec);
 

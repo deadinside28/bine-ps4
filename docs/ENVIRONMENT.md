@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (713)
+## Tuning (715)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -340,6 +340,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GPL_CANONICAL_COLOR_SPEC` | =0/1 (default 1): fill canonical identity color specialization constants for MRT slots not exported by the fragment shader so inactive target state does not cause cold-run GPL Fragment Shader stage misses; =0 hashes all 8 raw MRT slots |
 | `BB_GPL_DEFER_STAGE_MISS` | =1 / =0 (default 1): offload cold GPL PreRaster/Fragment stage library misses to the deferred pipeline compiler thread instead of stalling the main GPU thread (=0 compiles missing GPL stage libraries synchronously) |
 | `BB_GPL_EDS3` | =0/1 (default 1): move GplPreRasterKey rasterizer fields (polygon_mode, provoking_vertex, negative_one_to_one, depth_clip_enable, depth_clamp_enable) to VK_EXT_extended_dynamic_state3 dynamic state when supported; =0 bakes them into GplPreRasterKey |
+| `BB_GPL_FOSSILIZE_CACHE` | =0/1 (default 1): Fossilize-style GPL cache: on cold/unwarmed start, warm all stage libraries into DriverPcache and immediately destroy their VkPipeline handles instead of retaining 11k+ pipelines in GplManager; on warm start (valid gpl_spirv_cache.bin + gpl_driver_warmed.bin), skip startup stage-library creation and build missing stage libraries on demand from DriverPcache; =0 restores retain-all-libs behavior |
 | `BB_GPL_FS_DYNAMIC_SPEC` | =0/1 (default 1): replace FragmentShader color-export specialization constants (SpecId 0..55) in Ready single-stage modules with dynamic push-constant / ReadyGpuDrawRow loads and zero color_spec_hash in GplFragmentShaderKey; =0 restores legacy OpSpecConstant + color_spec_hash |
 | `BB_GPL_MULTISTAGE` | =0/1 (default 1): build multistage Ready graphics pipelines (VS+TCS+TES / VS+GS) via GPL PreRaster libraries instead of monolithic fallback; =0 refuses multistage in BuildWithGpl |
 | `BB_GPL_NON_READY` | =0/1 (default 1): allow Graphics Pipeline Library (GPL) stage libraries and LinkFast for non-Ready all-V2 pipelines while preserving static color_spec constants on non-Ready FS libraries; =0 keeps monolithic compilation for non-Ready pipelines |
@@ -348,6 +349,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GPL_READY_HOST_HEADER` | =0/1 (default 1): read prepublished shader identities from mapped host program headers during draw admission |
 | `BB_GPL_SCAN_MULTISTAGE` | =0/1 (default 1): include multistage LS/ES vertex shaders in ShaderScanner startup precompilation with ready_info.multistage=true; =0 skips LS/ES during startup scan |
 | `BB_GPL_SCAN_PS_SEMANTICS` | =0/1 (default 1): extract Gnmx VS export semantics and PS input semantics from game files in ShaderScanner to precompile shifted FragmentShader interpolant location layouts before gameplay; =0 precompiles only sequential 0..N-1 locations |
+| `BB_GPL_SPIRV_MMAP` | =0/1 (default 1): open gpl_spirv_cache.bin via read-only mmap with a compact offset index instead of loading all SPIR-V payloads into heap RAM; =0 uses pread/stream fallback |
 | `BB_GPL_UNIFY_SYNTH` | =0/1 (default 1): unify ShaderScanner/v2_stage_synth and runtime Ready/GPL compilation (fix RdyStageStateHash buffer-offset/FloatModes/buffer-count and unbounded-root flat_only hashing, extract Gnmx VsShader/PsShader file metadata, unify F16/F64 FloatModes, Cube arrayed specialization, instanced step_rate_0/1, PS front_face_all_bits and Phi/Select FragCoord classification, precompile FP16/Gnmx color_spec_hash, 5+ MRT scene_mip_bias, and clip_disabled VS variants, use universal runtime V# format decoding on Ready modules, and enable EDS3 dynamic depth clip/clamp with GPL); =0 restores legacy behavior |
 | `BB_GPUCOMM_SPAN_FAST` | =0/1 (default 1): enable TryExecuteSpan reg_gen static and dynamic hash memoization on PC and dGPU with PreambleGuard reg_gen tracking, memoize ExecuteGameVkSpan pass-register comparisons by reg_gen, reuse SlotChunk scratch storage without per-span heap allocations, cache GPU command thread identity, and coalesce Zero-CP ApplyRegSegment reg_gen bumps in the translation layer; =0 restores legacy per-span checks |
 | `BB_GPU_COMMAND_WRITES` | =0: GPU command writes not done in place |

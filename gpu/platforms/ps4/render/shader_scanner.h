@@ -83,6 +83,24 @@ struct PrecompileOptions {
     bool load_gpl_states = true;
     /// When true, uses `gpl_spirv_cache.bin` for fast warm starts and saves it on cold starts.
     bool use_spirv_cache = true;
+    /// When true (BB_GPL_FOSSILIZE_CACHE=1), cold/unwarmed starts build stage libraries into
+    /// DriverPcache and immediately destroy them instead of retaining all VkPipelines in
+    /// GplManager; warm starts skip pre-creating all 11k+ stage libraries and rely on
+    /// DriverPcache + on-demand creation.
+    bool fossilize_cache = false;
+    /// When true (BB_GPL_SPIRV_MMAP=1), uses read-only mmap + compact offset index for
+    /// `gpl_spirv_cache.bin` instead of loading all SPIR-V payloads into heap RAM.
+    bool spirv_mmap = false;
+    /// Driver identity for keying `gpl_driver_warmed.bin`.
+    bool has_driver_identity = false;
+    u32 driver_vendor_id = 0;
+    u32 driver_device_id = 0;
+    u32 driver_version = 0;
+    std::array<u8, 16> driver_pipeline_cache_uuid{};
+    /// Callback to toggle Fossilize warm-and-destroy mode on GplManager during stage warming.
+    std::function<void(bool)> set_fossilize_warm_mode;
+    /// Callback to flush DriverPcache to disk immediately after Fossilize warming.
+    std::function<void()> save_driver_pcache;
     /// Optional output buffer for remaining uncompiled `SpirvCacheItem`s on a warm start when
     /// `compile_stage_libraries == false`, for background low-priority warming.
     std::vector<SpirvCacheItem>* out_async_spirv = nullptr;
@@ -117,6 +135,7 @@ struct PrecompileOptions {
 struct PrecompileStats {
     bool ran = false;
     bool cache_hit = false;
+    bool driver_warmed = false;
     bool stopped = false;
     u64 programs_scanned = 0;
     u64 unique_programs = 0;
@@ -154,6 +173,9 @@ public:
 
     /// Fast O(1) check whether a valid `gpl_spirv_cache.bin` exists for `options`.
     [[nodiscard]] static bool HasValidWarmCache(const PrecompileOptions& options);
+
+    /// Fast O(1) check whether a valid `gpl_driver_warmed.bin` stamp exists for `options`.
+    [[nodiscard]] static bool HasValidDriverWarmedStamp(const PrecompileOptions& options);
 
     /// Runs the full startup scan, V2FrontEndCache warmup, canonical + gpl_states.bin
     /// StageInfo compilation, and GPL library precompilation.

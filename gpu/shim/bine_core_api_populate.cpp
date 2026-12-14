@@ -874,7 +874,9 @@ int32_t RdyGplCreatePreRaster(void* gpl_manager, uint64_t device_handle, uint64_
     Vulkan::GplPreRasterDesc desc{};
     desc.vs_module = *mod;
     desc.vs_subgroup_size = vs_sg;
-    const bool ok = bool(gm->GetOrCreatePreRaster(key, desc, pc));
+    const bool fossilize_warm = gm->IsFossilizeWarmMode();
+    const bool ok = fossilize_warm ? gm->WarmPreRasterAndDestroy(key, desc, pc)
+                                   : bool(gm->GetOrCreatePreRaster(key, desc, pc));
 
     // Also prewarm RectList auxiliary tessellation PreRaster libraries for small screen-space VS
     // modules (<= 2 vertex input locations and <= 4 varying output locations) so fullscreen
@@ -944,7 +946,11 @@ int32_t RdyGplCreatePreRaster(void* gpl_manager, uint64_t device_handle, uint64_
                     Vulkan::GplPreRasterDesc rdesc = desc;
                     rdesc.tcs_module = *m1;
                     rdesc.tes_module = *m2;
-                    (void)gm->GetOrCreatePreRaster(rkey, rdesc, pc);
+                    if (fossilize_warm) {
+                        (void)gm->WarmPreRasterAndDestroy(rkey, rdesc, pc);
+                    } else {
+                        (void)gm->GetOrCreatePreRaster(rkey, rdesc, pc);
+                    }
                 }
             };
             warm_rect_locs({});
@@ -980,6 +986,9 @@ int32_t RdyGplCreateFragment(void* gpl_manager, uint64_t device_handle, uint64_t
     desc.fs_subgroup_size = subgroup_size != 0u ? std::optional<u32>{subgroup_size} : std::nullopt;
     if (spec56) std::memcpy(desc.spec_values.data(), spec56, sizeof(desc.spec_values));
     const vk::PipelineCache pc{reinterpret_cast<VkPipelineCache>(cache_handle)};
+    if (gm->IsFossilizeWarmMode()) {
+        return gm->WarmFragmentShaderAndDestroy(key, desc, pc) ? 1 : 0;
+    }
     return bool(gm->GetOrCreateFragmentShader(key, desc, pc)) ? 1 : 0;
 }
 int32_t RdySpirvCacheDefaultPath(char* out_buf, uint32_t cap) {

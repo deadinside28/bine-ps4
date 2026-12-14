@@ -382,6 +382,27 @@ void PipelineCache::RunStartupGplPrecompile(bool show_ui) {
     opts.has_ready_info = true;
     opts.compile_stage_libraries = !bb_env_off("BB_SHADER_PRECOMPILE_LIBS");
     opts.compile_compute = !bb_env_off("BB_SHADER_PRECOMPILE_COMPUTE");
+    opts.fossilize_cache = !bb_env_off("BB_GPL_FOSSILIZE_CACHE");
+    opts.spirv_mmap = !bb_env_off("BB_GPL_SPIRV_MMAP");
+    {
+        const auto dev_props = instance.GetPhysicalDevice().getProperties();
+        opts.has_driver_identity = true;
+        opts.driver_vendor_id = dev_props.vendorID;
+        opts.driver_device_id = dev_props.deviceID;
+        opts.driver_version = dev_props.driverVersion;
+        std::memcpy(opts.driver_pipeline_cache_uuid.data(), dev_props.pipelineCacheUUID.data(),
+                    opts.driver_pipeline_cache_uuid.size());
+    }
+    opts.set_fossilize_warm_mode = [this](bool on) {
+        if (gpl_manager) {
+            gpl_manager->SetFossilizeWarmMode(on);
+        }
+    };
+    opts.save_driver_pcache = [this]() {
+        if (driver_pcache) {
+            driver_pcache->SaveNow();
+        }
+    };
     opts.show_ui = show_ui;
     opts.gpl_manager = gpl_manager.get();
     opts.eds3_pre_raster = gpl_manager && gpl_manager->IsEds3PreRasterEnabled();
@@ -428,7 +449,7 @@ void PipelineCache::RunStartupGplPrecompile(bool show_ui) {
             };
         }
         std::vector<ShaderV2::SpirvCacheItem> async_items;
-        if (warm_hit && !opts.compile_stage_libraries && async_libs) {
+        if (warm_hit && !opts.compile_stage_libraries && async_libs && !opts.fossilize_cache) {
             opts.out_async_spirv = &async_items;
         }
         const ShaderV2::PrecompileStats stats =
