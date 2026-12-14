@@ -865,7 +865,9 @@ void Attach(PipelineSelection& selection, ModuleEntry& entry, u64& compute_key) 
         selection.v2_compute_module_key = PipelineStore::ShaderV2ModuleKey(
             ShaderV2::StageHash(entry.pgm, stage, entry.state));
     }
-    compute_key = BinePs4::StageHashUtil::ComputePipelineHash(compute_key, entry.state);
+    const u64 backing =
+        ShaderV2::UnifiedComputeWanted() ? ::HashCombine(entry.pgm, u64(0)) : compute_key;
+    compute_key = BinePs4::StageHashUtil::ComputePipelineHash(backing, entry.state);
     State().bound.fetch_add(1, std::memory_order_relaxed);
 }
 
