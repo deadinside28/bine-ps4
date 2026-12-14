@@ -23,6 +23,7 @@
 #include "render/game_vk_idle_flush.h"
 #include "render/game_vk_recorder.h"
 #include "render/raster_internal.h"
+#include "render/v2_ready.h"
 #include "render/game_vk_prep_arena.h"
 #include "render/v2_ready_reads.h"
 #include "render/shader_replace.h"
@@ -1206,7 +1207,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         }
     };
     if (upscaler->Enabled() && InOrder()) { // in order (raster_targets.cpp)
+        const bool was_scaling = upscaler->RasterScaling();
         upscaler->OnDispatch(cs.pgm_hash);
+        if (was_scaling && !upscaler->RasterScaling() && V2Ready::Available()) {
+            scheduler.EndRendering();
+            (void)V2Ready::PreparePass(*this);
+        }
     }
     // Experiment bit 4096 (measurement only, wrong images): the game's copy shader not run at all,
     // to see what it costs the GPU with everything around it (breaks, waits on its writes).

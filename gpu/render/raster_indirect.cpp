@@ -226,7 +226,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         const bool ready_images_supported = PrepareNativeReadyImages(*pipeline);
         if (ready_images_supported && V2Ready::Available() &&
             (V2Ready::NeedsEpochSync() || V2Ready::HasPendingWork() ||
-             (V2Ready::BarrierFixEnabled() && !scheduler.IsRendering() &&
+             (V2Ready::BarrierFixEnabled() &&
+              (!scheduler.IsRendering() ||
+               (scene_targets != nullptr && scene_targets->Reduced())) &&
               V2Ready::HasWrittenTargets()))) {
             if (scheduler.IsRendering()) {
                 scheduler.EndRendering();

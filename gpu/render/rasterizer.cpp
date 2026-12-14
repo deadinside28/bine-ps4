@@ -2572,7 +2572,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             // targets, page-table copies made by bind/vertex) is published by the dynamic-state
             // PreparePass in BeginDraw, which runs before this draw is recorded.
             // GateReadyIndex copies indices before BeginDraw. Publish proxy writes first.
-            const bool proxy_write = !scheduler.IsRendering() && scene_targets &&
+            const bool proxy_write = scene_targets &&
                                      ReadyProxyViewsEnabled(instance.IsIntegrated()) &&
                                      scene_targets->Reduced() && pipeline->UsesReadyImages() &&
                                      V2Ready::HasWrittenTargets();

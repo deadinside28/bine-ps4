@@ -1686,7 +1686,7 @@ bool SceneTargets::SetSize(SceneResolution::Size next) {
         if (taa_resize_fix) {
             VideoCore::BumpImageStateEpoch();
             V2Ready::BumpImageRebindGeneration();
-            GameVkDirect::InvalidateScenePassEnv();
+            GameVkDirect::InvalidateScenePassEnv(/*reset_last_scale=*/true);
             GameVkDirect::ClearPrimaryPassSignatureDirectory();
         }
     }
@@ -2805,6 +2805,9 @@ void TemporalUpscaler::Run() {
                                 camera_motion.CameraCut() ? 1 : 0)) {
         dispatched_last_frame = true;
         hdr_upscaled_this_frame = true;
+        if (reduced) {
+            scene_targets.ResolveAll();
+        }
         V2Ready::NoteImageModified(scene_color);
     }
     SyncStatusFromBackend();
@@ -3117,7 +3120,8 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color, VideoCore::
         }
         [[fallthrough]];
     case UiComposition::Background::Copy:
-        if (!Active() && camera_motion.Ready() && ldr_target && ldr_target != color) {
+        if ((!Active() || hdr_upscaled_this_frame) && camera_motion.Ready() && ldr_target &&
+            ldr_target != color) {
             return;
         }
         RunUiOnly(color, depth);

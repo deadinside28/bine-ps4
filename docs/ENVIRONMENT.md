@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (707)
+## Tuning (708)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -528,6 +528,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_PRIMARY_STREAM_COMPUTE` | =0/1 (default 0, opt-in): record cached DISPATCH_DIRECT compute dispatches from ComputeDispatchCache directly into WorkerCommandStream prologue_cb or between suspend/resume passes when BB_PRIMARY_WORKER_STREAMS=1; =0 falls back to the command processor |
 | `BB_PRIMARY_WORKER_STREAMS` | =0/1 (default 0, opt-in): record parallel primary WorkerCommandStream command buffers per GameThreadCtx and stitch compatible render passes on submit via VK_RENDERING_SUSPENDING_BIT / VK_RENDERING_RESUMING_BIT with zero discarded command buffers; =0 keeps the secondary command buffer path |
 | `BB_PROMOTE_MB_PER_FRAME` | =N (0 none; default 32 on cards up to 4 GiB, else 256): VRAM copies per frame |
+| `BB_PROXY_RO_DEPTH_FIX` | =0/1 (default 1): bind read-only SceneTargets depth proxies via SampleProxy in eDepthStencilReadOnlyOptimal instead of forcing eDepthStencilAttachmentOptimal; =0 restores Attachment layout for read-only depth proxies |
 | `BB_RANGE_GENERATIONS` | =0: memoized texture lookups expire with any image registered anywhere instead of over their own memory |
 | `BB_RASTER_FRAME_FLAGS` | =0/1 (default 1): aggregate V2MotionWanted, upscaler, inf_taa_fsr, FrameCapture::Active, and DrawCensus::Enabled into Rasterizer::frame_fast_flags_ refreshed on frame/display boundaries and bb_env_cache_epoch changes, and extend ClosedPassMemo hits to single-target post-process and UI passes when TargetViewDirectory generation holds; =0 disables |
 | `BB_READBACKS` | =0 / 1 / 2: GPU readbacks off / relaxed (default) / precise |

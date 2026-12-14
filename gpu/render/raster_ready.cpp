@@ -1247,6 +1247,12 @@ u32 Rasterizer::PublishReadyResources(bool republish_active_targets) {
             written_target && image.info.props.is_depth &&
             (Regs().depth_control.depth_write_enable ||
              (image.info.props.has_stencil && GameVkDirect::EffectiveStencilWrites(Regs())));
+        if (written_target && sample_proxies_active && image.scene_proxy &&
+            !image.BindingState().force_general &&
+            (!image.info.props.is_depth || depth_or_stencil_write)) {
+            V2Ready::NoteWrittenTarget(image_id, image.image_uid);
+            return;
+        }
         bool requeue_written_target = false;
         bool used_proxy = false;
         const vk::ImageView resolved_vk_view = *view.image_view;
