@@ -288,6 +288,7 @@ int main() {
     VideoCore::BumpImageStateEpoch();
     Vulkan::V2Ready::BumpImageRebindGeneration();
     Vulkan::GameVkDirect::InvalidateScenePassEnv();
+    Vulkan::GameVkDirect::InvalidateScenePassEnv(/*reset_last_scale=*/true);
     Vulkan::GameVkDirect::ClearPrimaryPassSignatureDirectory();
     assert(VideoCore::ImageStateEpoch() > epoch0);
     assert(Vulkan::V2Ready::ImageRebindGeneration() > rebind_before);

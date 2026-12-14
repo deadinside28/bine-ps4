@@ -1235,7 +1235,7 @@ void PublishScenePassEnv(u32 scene_size, const float target_scale[2],
                          const Gcn::Regs& regs, u32 guest_scene_size = 0) noexcept;
 void PublishConfiguredScenePassEnv(u32 scene_size, const float target_scale[2],
                                    u32 guest_scene_size = 0) noexcept;
-void InvalidateScenePassEnv() noexcept;
+void InvalidateScenePassEnv(bool reset_last_scale = false) noexcept;
 void PatchSpanPassParams(RecordedSpan& span, u32 live_scene_size, u32 live_motion_param,
                          u32 live_table_epoch, u32 live_table_masks) noexcept;
 

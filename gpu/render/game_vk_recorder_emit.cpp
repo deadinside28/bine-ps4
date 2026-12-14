@@ -3,6 +3,7 @@
 #include "memory/chunk_epoch.h"
 #include "render/game_vk_scale_history.h"
 #include "render/game_vk_recorder_internal.h"
+#include "shim/bbport_settings.h"
 #include "render/clip_planes.h"
 #include "render/v2_direct_bindless_row.h"
 #include "shader/abi_v2/spec_constants.h"
@@ -2294,9 +2295,17 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                     }
                     // A self-contained stream's registers are authoritative for the motion bit;
                     // a slice's are not (its color/depth words may come from the seed), and the
-                    // post-seed check below decides between the two variants.
-                    if (self_contained &&
-                        (candidate->motion_vectors ? 1 : 0) != (motion_draw ? 1 : 0)) {
+                    // post-seed check below decides between the two variants. When motion vectors
+                    // are globally off (spatial upscaler without FG), never pick a stale motion
+                    // variant over a plain one (prevents live-switch pipe_miss_motion starvation).
+                    const bool motion_globally_off =
+                        BbSettings::IsSpatial(
+                            BbSettings::Get().upscaler.load(std::memory_order_relaxed)) &&
+                        BbSettings::Get().frame_generation.load(std::memory_order_relaxed) ==
+                            BbSettings::FrameGenOff;
+                    if ((self_contained &&
+                         (candidate->motion_vectors ? 1 : 0) != (motion_draw ? 1 : 0)) ||
+                        (motion_globally_off && candidate->motion_vectors)) {
                         continue;
                     }
                     if (candidate->is_indirect != is_indirect ||

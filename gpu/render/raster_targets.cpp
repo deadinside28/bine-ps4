@@ -1478,9 +1478,26 @@ void Rasterizer::BindDepthAttachment(RenderState& bine_state, bool bine_reduced,
         bine_attachment.stencil_clear = bine_isStencilClear;
     }
     if (bine_reduced) {
-        const auto bine_target = scene_targets->Attachment(bine_imageId, bine_desc.view_info);
-        bine_attachment.image_view = bine_target.view;
-        bine_attachment.image_layout = bine_target.layout;
+        static const bool ro_depth_proxy = !bb_env_off("BB_PROXY_RO_DEPTH_FIX");
+        const bool bine_depthReadOnly =
+            ro_depth_proxy && !bine_isDepthClear && !bine_isStencilClear &&
+            !bine_regs.depth_control.depth_write_enable &&
+            !GameVkDirect::EffectiveStencilWrites(bine_regs);
+        if (bine_depthReadOnly) {
+            if (const auto bine_ro =
+                    scene_targets->SampleProxy(bine_image, bine_desc.view_info, /*no_transit=*/false)) {
+                bine_attachment.image_view = bine_ro->view;
+                bine_attachment.image_layout = bine_ro->layout;
+            } else {
+                const auto bine_target = scene_targets->Attachment(bine_imageId, bine_desc.view_info);
+                bine_attachment.image_view = bine_target.view;
+                bine_attachment.image_layout = bine_target.layout;
+            }
+        } else {
+            const auto bine_target = scene_targets->Attachment(bine_imageId, bine_desc.view_info);
+            bine_attachment.image_view = bine_target.view;
+            bine_attachment.image_layout = bine_target.layout;
+        }
     }
     bine_image.Content().usage.depth_target = true;
     // A pass without a colour attachment (a Scaleform mask: colour writes off) writes the stencil

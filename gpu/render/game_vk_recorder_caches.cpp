@@ -543,12 +543,14 @@ void PublishConfiguredScenePassEnv(u32 scene_size, const float target_scale[2],
     g_scene_env_seq.store(prev + 2ull, std::memory_order_release);
 }
 
-void InvalidateScenePassEnv() noexcept {
+void InvalidateScenePassEnv(bool reset_last_scale) noexcept {
     const u64 prev = g_scene_env_seq.load(std::memory_order_relaxed);
     g_scene_env_seq.store(prev + 1ull, std::memory_order_release);
     g_scene_env_data = ScenePassEnvSnapshot{};
     g_scene_env_seq.store(prev + 2ull, std::memory_order_release);
-    Detail::ResetLastSceneScale();
+    if (reset_last_scale) {
+        Detail::ResetLastSceneScale();
+    }
     Detail::BumpScaleSceneEpoch();
 }
 
