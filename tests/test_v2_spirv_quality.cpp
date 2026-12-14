@@ -652,14 +652,28 @@ int main() {
         ispec.sample = Spirv::ImageSampleClass::Float;
         ispec.single_mip = true;
         f_single.images.push_back(ispec);
-        Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, w_native, &err, nullptr, 64u,
-                               nullptr, nullptr, nullptr, 65535u, nullptr, &f_single),
-               "Phase2 GatherLZ single_mip generates: " + err.reason);
-        ValidateSpirvModule(w_native, "Phase2_GatherLZ_SingleMipNative");
-        ExpectEq(CountOpcode(w_native, spv::Op::OpImageGather), 1u,
-                 "Single-mip view specializes IMAGE_GATHER4_LZ to 1 native OpImageGather");
-        ExpectEq(CountOpcode(w_native, spv::Op::OpImageSampleExplicitLod), 0u,
-                 "Single-mip native gather eliminates ExplicitLod loop");
+        {
+            std::vector<u32> w_unified;
+            Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, w_unified, &err, nullptr,
+                                   64u, nullptr, nullptr, nullptr, 65535u, nullptr, &f_single),
+                   "Phase2 GatherLZ unified_image_specs generates: " + err.reason);
+            ValidateSpirvModule(w_unified, "Phase2_GatherLZ_Unified");
+            ExpectEq(CountOpcode(w_unified, spv::Op::OpImageGather), 0u,
+                     "BB_V2_UNIFIED_IMAGE_SPECS=1 keeps unified gather instead of OpImageGather");
+            ExpectEq(CountOpcode(w_unified, spv::Op::OpImageSampleExplicitLod), 1u,
+                     "BB_V2_UNIFIED_IMAGE_SPECS=1 uses unified ExplicitLod gather");
+        }
+        {
+            ScopedEnv rb_unified{"BB_V2_UNIFIED_IMAGE_SPECS", "0"};
+            Expect(Spirv::Generate(ir, cfg, plan, Spirv::Stage::Fragment, w_native, &err, nullptr,
+                                   64u, nullptr, nullptr, nullptr, 65535u, nullptr, &f_single),
+                   "Phase2 GatherLZ single_mip generates: " + err.reason);
+            ValidateSpirvModule(w_native, "Phase2_GatherLZ_SingleMipNative");
+            ExpectEq(CountOpcode(w_native, spv::Op::OpImageGather), 1u,
+                     "Single-mip view specializes IMAGE_GATHER4_LZ to 1 native OpImageGather");
+            ExpectEq(CountOpcode(w_native, spv::Op::OpImageSampleExplicitLod), 0u,
+                     "Single-mip native gather eliminates ExplicitLod loop");
+        }
     }
     // Phase 2c: Fallback ReadyRead guards second-dword translation behind spill branch.
     {
@@ -1061,6 +1075,125 @@ int main() {
                "MultiDraw=1 PS generates: " + err.reason + " " + err.detail);
         ValidateSpirvModule(ps_w_on, "Ready_PS_MultiDraw_1");
         Expect(ps_w_on != ps_w_off, "MultiDraw=1 PS differs from MultiDraw=0 PS");
+    }
+
+    // Semantic-ID interpolant locations: VS PARAM0/PARAM1 mapped to semantics 5/2 match FS inputs.
+    {
+        auto vs_pos = Make("EXP", Encoding::EXP, InstCategory::Export);
+        vs_pos.control.exp.target = 12;
+        vs_pos.control.exp.en = 0xFu;
+        vs_pos.control.exp.vm = 0;
+        Src(vs_pos, 0, OperandField::VectorGPR, 0);
+        Src(vs_pos, 1, OperandField::VectorGPR, 0);
+        Src(vs_pos, 2, OperandField::VectorGPR, 0);
+        Src(vs_pos, 3, OperandField::VectorGPR, 0);
+
+        auto vs_p0 = Make("EXP", Encoding::EXP, InstCategory::Export);
+        vs_p0.control.exp.target = 32; // PARAM0 -> semantic 5
+        vs_p0.control.exp.en = 0x1u;
+        Src(vs_p0, 0, OperandField::VectorGPR, 1);
+
+        auto vs_p1 = Make("EXP", Encoding::EXP, InstCategory::Export);
+        vs_p1.control.exp.target = 33; // PARAM1 -> semantic 2
+        vs_p1.control.exp.en = 0x1u;
+        vs_p1.control.exp.done = 1;
+        Src(vs_p1, 0, OperandField::VectorGPR, 2);
+
+        const auto end = Make("S_ENDPGM", Encoding::SOPP, InstCategory::FlowControl);
+        Ps4Abi::CfgState vs_cfg;
+        Ps4Abi::IrProgram vs_ir;
+        Plan::Plan vs_plan;
+        Expect(BuildGcnPipeline(std::array<GcnInst, 4>{vs_pos, vs_p0, vs_p1, end}, vs_cfg, vs_ir,
+                                vs_plan),
+               "SemanticLoc VS pipeline");
+
+        Spirv::VertexStageInfo vs{};
+        vs.has_param_locations = true;
+        for (u32 i = 0; i < vs.param_locations.size(); ++i) {
+            vs.param_locations[i] = u8(i);
+        }
+        vs.param_locations[0] = 5;
+        vs.param_locations[1] = 2;
+
+        std::vector<u32> vs_words;
+        Spirv::Error err{};
+        Expect(Spirv::Generate(vs_ir, vs_cfg, vs_plan, Spirv::Stage::Vertex, vs_words, &err,
+                               nullptr, 64u, nullptr, nullptr, nullptr, 65535u, &vs),
+               "SemanticLoc VS generates: " + err.reason + " " + err.detail);
+        ValidateSpirvModule(vs_words, "SemanticLoc_VS");
+
+        auto has_loc_decorate = [](const std::vector<u32>& words, u32 loc) {
+            for (size_t i = 5; i < words.size();) {
+                const u32 wc = words[i] >> 16;
+                const u32 op = words[i] & 0xFFFFu;
+                if (wc == 0) break;
+                if (op == u32(spv::Op::OpDecorate) && wc >= 4 &&
+                    words[i + 2] == u32(spv::Decoration::Location) && words[i + 3] == loc) {
+                    return true;
+                }
+                i += wc;
+            }
+            return false;
+        };
+        Expect(has_loc_decorate(vs_words, 5u), "SemanticLoc VS exports PARAM0 at Location 5");
+        Expect(has_loc_decorate(vs_words, 2u), "SemanticLoc VS exports PARAM1 at Location 2");
+
+        auto fs_m0 = Make("V_INTERP_MOV_F32", Encoding::VINTRP, InstCategory::VectorALU);
+        fs_m0.control.vintrp.attr = 0;
+        fs_m0.control.vintrp.chan = 0;
+        Dst(fs_m0, 0, OperandField::VectorGPR, 2);
+        Src(fs_m0, 0, OperandField::ConstZero, 0);
+
+        auto fs_m1 = Make("V_INTERP_MOV_F32", Encoding::VINTRP, InstCategory::VectorALU);
+        fs_m1.control.vintrp.attr = 1;
+        fs_m1.control.vintrp.chan = 0;
+        Dst(fs_m1, 0, OperandField::VectorGPR, 3);
+        Src(fs_m1, 0, OperandField::ConstZero, 0);
+
+        auto fs_m2 = Make("V_INTERP_MOV_F32", Encoding::VINTRP, InstCategory::VectorALU);
+        fs_m2.control.vintrp.attr = 2;
+        fs_m2.control.vintrp.chan = 0;
+        Dst(fs_m2, 0, OperandField::VectorGPR, 4);
+        Src(fs_m2, 0, OperandField::ConstZero, 0);
+
+        auto fs_add = Make("V_ADD_F32", Encoding::VOP2, InstCategory::VectorALU);
+        Dst(fs_add, 0, OperandField::VectorGPR, 2);
+        Src(fs_add, 0, OperandField::VectorGPR, 2);
+        Src(fs_add, 1, OperandField::VectorGPR, 3);
+
+        auto fs_add2 = Make("V_ADD_F32", Encoding::VOP2, InstCategory::VectorALU);
+        Dst(fs_add2, 0, OperandField::VectorGPR, 2);
+        Src(fs_add2, 0, OperandField::VectorGPR, 2);
+        Src(fs_add2, 1, OperandField::VectorGPR, 4);
+
+        auto fs_ex = Make("EXP", Encoding::EXP, InstCategory::Export);
+        fs_ex.control.exp.target = 0;
+        fs_ex.control.exp.en = 0x1u;
+        fs_ex.control.exp.done = 1;
+        fs_ex.control.exp.vm = 1;
+        Src(fs_ex, 0, OperandField::VectorGPR, 2);
+
+        Ps4Abi::CfgState ps_cfg;
+        Ps4Abi::IrProgram ps_ir;
+        Plan::Plan ps_plan;
+        Expect(BuildGcnPipeline(std::array<GcnInst, 7>{fs_m0, fs_m1, fs_m2, fs_add, fs_add2, fs_ex, end},
+                                ps_cfg, ps_ir, ps_plan),
+               "SemanticLoc FS pipeline");
+
+        Spirv::FragmentStageInfo fs{};
+        fs.num_inputs = 3;
+        fs.inputs[0] = {.location = 2, .default_value = 0, .is_default = false, .is_flat = true};
+        fs.inputs[1] = {.location = 5, .default_value = 0, .is_default = false, .is_flat = true};
+        fs.inputs[2] = {.location = 9, .default_value = 3, .is_default = true, .is_flat = false};
+
+        std::vector<u32> ps_words;
+        Expect(Spirv::Generate(ps_ir, ps_cfg, ps_plan, Spirv::Stage::Fragment, ps_words, &err,
+                               nullptr, 64u, nullptr, nullptr, nullptr, 65535u, nullptr, &fs),
+               "SemanticLoc FS generates: " + err.reason + " " + err.detail);
+        ValidateSpirvModule(ps_words, "SemanticLoc_FS");
+        Expect(has_loc_decorate(ps_words, 2u), "SemanticLoc FS reads slot 0 at Location 2");
+        Expect(has_loc_decorate(ps_words, 5u), "SemanticLoc FS reads slot 1 at Location 5");
+        Expect(!has_loc_decorate(ps_words, 9u), "SemanticLoc FS default slot 2 emits no Location 9 input");
     }
 
     if (failures != 0) {

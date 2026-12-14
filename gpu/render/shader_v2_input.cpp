@@ -195,6 +195,12 @@ void WriteVertex(Serialization::Writer& writer, const GcnV2::Spirv::VertexStageI
         // same binary (a shader-import worker), so the record simply grows by one word.
         writer.Write(u32(a.dst_sel) | (u32(a.static_dst_sel) << 16));
     }
+    writer.Write(u32(in.has_param_locations));
+    if (in.has_param_locations) {
+        for (const u8 loc : in.param_locations) {
+            writer.Write(u32(loc));
+        }
+    }
 }
 
 void ReadVertex(Serialization::Reader& reader, GcnV2::Spirv::VertexStageInfo& out) {
@@ -282,6 +288,16 @@ void ReadVertex(Serialization::Reader& reader, GcnV2::Spirv::VertexStageInfo& ou
                               .num_format = u8(second >> 16),
                               .dst_sel = u16(third & 0xFFFFu),
                               .static_dst_sel = (third >> 16) != 0});
+    }
+    u32 has_param_locs = 0;
+    reader.Read(has_param_locs);
+    out.has_param_locations = has_param_locs != 0;
+    if (out.has_param_locations) {
+        for (u8& loc : out.param_locations) {
+            u32 v = 0;
+            reader.Read(v);
+            loc = u8(v);
+        }
     }
 }
 

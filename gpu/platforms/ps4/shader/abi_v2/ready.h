@@ -203,25 +203,35 @@ static_assert(offsetof(ReadyFlatExtArgs, vs_nested_bda) == 256);
 static_assert(offsetof(ReadyFlatExtArgs, ps_nested_bda) == 320);
 static_assert(sizeof(ReadyFlatExtArgs) == 384);
 
-[[nodiscard]] constexpr u32 ReadyAuxBaseOffset(u32 aux_slot) noexcept {
-    return u32(sizeof(ReadyFlatArgs)) + aux_slot * u32(sizeof(ReadyAuxStageArgs));
+inline constexpr u32 ReadyGpuDrawRowSize = 1152u;
+
+[[nodiscard]] constexpr u32 ReadyAuxBaseOffset(u32 aux_slot, bool gpu_flat_prep = false) noexcept {
+    return (gpu_flat_prep ? ReadyGpuDrawRowSize : u32(sizeof(ReadyFlatArgs))) +
+           aux_slot * u32(sizeof(ReadyAuxStageArgs));
 }
-[[nodiscard]] constexpr u32 ReadyAuxUdOffset(u32 aux_slot, u32 sgpr) noexcept {
-    return ReadyAuxBaseOffset(aux_slot) + u32(offsetof(ReadyAuxStageArgs, ud)) + sgpr * 4u;
+[[nodiscard]] constexpr u32 ReadyAuxUdOffset(u32 aux_slot, u32 sgpr,
+                                             bool gpu_flat_prep = false) noexcept {
+    return ReadyAuxBaseOffset(aux_slot, gpu_flat_prep) + u32(offsetof(ReadyAuxStageArgs, ud)) +
+           sgpr * 4u;
 }
-[[nodiscard]] constexpr u32 ReadyAuxRootsOffset(u32 aux_slot) noexcept {
-    return ReadyAuxBaseOffset(aux_slot) + u32(offsetof(ReadyAuxStageArgs, root_bda));
+[[nodiscard]] constexpr u32 ReadyAuxRootsOffset(u32 aux_slot,
+                                                bool gpu_flat_prep = false) noexcept {
+    return ReadyAuxBaseOffset(aux_slot, gpu_flat_prep) +
+           u32(offsetof(ReadyAuxStageArgs, root_bda));
 }
-[[nodiscard]] constexpr u32 ReadyAuxVsharpOffset(u32 aux_slot) noexcept {
-    return ReadyAuxBaseOffset(aux_slot) + u32(offsetof(ReadyAuxStageArgs, vsharp));
+[[nodiscard]] constexpr u32 ReadyAuxVsharpOffset(u32 aux_slot,
+                                                 bool gpu_flat_prep = false) noexcept {
+    return ReadyAuxBaseOffset(aux_slot, gpu_flat_prep) + u32(offsetof(ReadyAuxStageArgs, vsharp));
 }
-[[nodiscard]] constexpr u32 ReadyAuxImageIndexOffset(u32 aux_slot, u32 word) noexcept {
-    return ReadyAuxBaseOffset(aux_slot) + u32(offsetof(ReadyAuxStageArgs, image_index)) +
-           word * 4u;
+[[nodiscard]] constexpr u32 ReadyAuxImageIndexOffset(u32 aux_slot, u32 word,
+                                                     bool gpu_flat_prep = false) noexcept {
+    return ReadyAuxBaseOffset(aux_slot, gpu_flat_prep) +
+           u32(offsetof(ReadyAuxStageArgs, image_index)) + word * 4u;
 }
-[[nodiscard]] constexpr u32 ReadyAuxSamplerIndexOffset(u32 aux_slot, u32 word) noexcept {
-    return ReadyAuxBaseOffset(aux_slot) + u32(offsetof(ReadyAuxStageArgs, sampler_index)) +
-           word * 4u;
+[[nodiscard]] constexpr u32 ReadyAuxSamplerIndexOffset(u32 aux_slot, u32 word,
+                                                       bool gpu_flat_prep = false) noexcept {
+    return ReadyAuxBaseOffset(aux_slot, gpu_flat_prep) +
+           u32(offsetof(ReadyAuxStageArgs, sampler_index)) + word * 4u;
 }
 
 [[nodiscard]] constexpr u32 ReadyPackTableMasks(u32 image_set_mask,

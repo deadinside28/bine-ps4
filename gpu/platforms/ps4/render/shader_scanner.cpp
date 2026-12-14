@@ -64,6 +64,10 @@ std::atomic<u32> g_diag_precompile_in_progress{0};
 std::mutex g_diag_mutex;
 std::unordered_map<DiagKey, ShaderScanner::DiagProgramRecord, DiagKeyHash> g_diag_records;
 
+std::mutex g_sem_mutex;
+std::unordered_map<u64, ShaderScanner::VsSemanticLookup> g_vs_semantics;
+std::unordered_map<u64, ShaderScanner::PsSemanticLookup> g_ps_semantics;
+
 u32 CountPlanInfoBuffers(const GcnV2::Plan::Plan& plan) noexcept {
     u32 count = 0;
     for (const auto& res : plan.resources) {
@@ -413,6 +417,152 @@ SpirvCacheItem MakeSpirvCacheEntry(
     return path;
 }
 
+[[nodiscard]] std::filesystem::path SemanticsPathBeside(const std::filesystem::path& cache) {
+    std::filesystem::path path = cache;
+    if (!path.empty()) {
+        path.replace_filename("gpl_semantics.bin");
+    }
+    return path;
+}
+
+constexpr u64 kSemanticsMagic = 0x424253454D303031ull; // "BBSEM001"
+
+void SaveSemanticsCache(const std::filesystem::path& path, u64 fingerprint) {
+    if (path.empty()) {
+        return;
+    }
+    std::lock_guard lock{g_sem_mutex};
+    std::filesystem::path tmp = path;
+    tmp += ".tmp";
+    std::ofstream out{tmp, std::ios::binary | std::ios::trunc};
+    if (!out) {
+        return;
+    }
+    const u32 vs_count = static_cast<u32>(g_vs_semantics.size());
+    const u32 ps_count = static_cast<u32>(g_ps_semantics.size());
+    out.write(reinterpret_cast<const char*>(&kSemanticsMagic), sizeof(kSemanticsMagic));
+    out.write(reinterpret_cast<const char*>(&fingerprint), sizeof(fingerprint));
+    out.write(reinterpret_cast<const char*>(&vs_count), sizeof(vs_count));
+    out.write(reinterpret_cast<const char*>(&ps_count), sizeof(ps_count));
+    for (const auto& [hash, entry] : g_vs_semantics) {
+        out.write(reinterpret_cast<const char*>(&hash), sizeof(hash));
+        out.write(reinterpret_cast<const char*>(entry.out_to_semantic.data()),
+                  entry.out_to_semantic.size());
+    }
+    for (const auto& [hash, entry] : g_ps_semantics) {
+        out.write(reinterpret_cast<const char*>(&hash), sizeof(hash));
+        out.write(reinterpret_cast<const char*>(&entry.num_inputs), sizeof(entry.num_inputs));
+        out.write(reinterpret_cast<const char*>(entry.input_semantics.data()),
+                  entry.input_semantics.size());
+    }
+    out.flush();
+    if (!out) {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        return;
+    }
+    out.close();
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+}
+
+bool LoadSemanticsCache(const std::filesystem::path& path, u64 expected_fingerprint) {
+    if (path.empty()) {
+        return false;
+    }
+    std::ifstream in{path, std::ios::binary};
+    if (!in) {
+        return false;
+    }
+    u64 magic = 0;
+    u64 fp = 0;
+    u32 vs_count = 0;
+    u32 ps_count = 0;
+    in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    in.read(reinterpret_cast<char*>(&fp), sizeof(fp));
+    in.read(reinterpret_cast<char*>(&vs_count), sizeof(vs_count));
+    in.read(reinterpret_cast<char*>(&ps_count), sizeof(ps_count));
+    if (!in || magic != kSemanticsMagic || fp != expected_fingerprint || vs_count > 1000000u ||
+        ps_count > 1000000u) {
+        return false;
+    }
+    std::unordered_map<u64, ShaderScanner::VsSemanticLookup> vs_map;
+    std::unordered_map<u64, ShaderScanner::PsSemanticLookup> ps_map;
+    vs_map.reserve(vs_count);
+    ps_map.reserve(ps_count);
+    for (u32 i = 0; i < vs_count; ++i) {
+        u64 hash = 0;
+        ShaderScanner::VsSemanticLookup entry{};
+        in.read(reinterpret_cast<char*>(&hash), sizeof(hash));
+        in.read(reinterpret_cast<char*>(entry.out_to_semantic.data()),
+                entry.out_to_semantic.size());
+        if (!in) {
+            return false;
+        }
+        vs_map.emplace(hash, entry);
+    }
+    for (u32 i = 0; i < ps_count; ++i) {
+        u64 hash = 0;
+        ShaderScanner::PsSemanticLookup entry{};
+        in.read(reinterpret_cast<char*>(&hash), sizeof(hash));
+        in.read(reinterpret_cast<char*>(&entry.num_inputs), sizeof(entry.num_inputs));
+        in.read(reinterpret_cast<char*>(entry.input_semantics.data()),
+                entry.input_semantics.size());
+        if (!in || entry.num_inputs > 32u) {
+            return false;
+        }
+        ps_map.emplace(hash, entry);
+    }
+    std::lock_guard lock{g_sem_mutex};
+    g_vs_semantics = std::move(vs_map);
+    g_ps_semantics = std::move(ps_map);
+    return true;
+}
+
+void PopulateSemanticsFromScanned(const std::vector<ScannedProgram>& programs) {
+    std::unordered_map<u64, ShaderScanner::VsSemanticLookup> vs_map;
+    std::unordered_map<u64, ShaderScanner::PsSemanticLookup> ps_map;
+    for (const ScannedProgram& sp : programs) {
+        if (sp.has_vs_meta && sp.vs_meta.num_export_semantics > 0u) {
+            ShaderScanner::VsSemanticLookup entry{};
+            for (u32 i = 0; i < entry.out_to_semantic.size(); ++i) {
+                entry.out_to_semantic[i] = u8(i);
+            }
+            bool ok = true;
+            for (u32 i = 0; i < sp.vs_meta.num_export_semantics; ++i) {
+                const auto& e = sp.vs_meta.export_semantics[i];
+                if (e.out_index >= 32u || e.semantic >= 32u) {
+                    ok = false;
+                    break;
+                }
+                entry.out_to_semantic[e.out_index] = e.semantic;
+            }
+            if (ok) {
+                vs_map[sp.hash] = entry;
+            }
+        }
+        if (sp.has_ps_meta && sp.ps_meta.num_input_semantics > 0u) {
+            ShaderScanner::PsSemanticLookup entry{};
+            entry.num_inputs = sp.ps_meta.num_input_semantics;
+            bool ok = entry.num_inputs <= 32u;
+            for (u32 i = 0; i < entry.num_inputs && ok; ++i) {
+                const u8 sem = sp.ps_meta.input_semantics[i].semantic;
+                if (sem >= 32u) {
+                    ok = false;
+                    break;
+                }
+                entry.input_semantics[i] = sem;
+            }
+            if (ok) {
+                ps_map[sp.hash] = entry;
+            }
+        }
+    }
+    std::lock_guard lock{g_sem_mutex};
+    g_vs_semantics = std::move(vs_map);
+    g_ps_semantics = std::move(ps_map);
+}
+
 [[nodiscard]] bool SpirvCacheLoad(const std::filesystem::path& path, const GplStateCacheKey& key,
                                   std::vector<SpirvCacheItem>& out_entries) {
     out_entries.clear();
@@ -712,6 +862,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
     std::vector<SpirvCacheItem> cached_spirv;
     if (options.use_spirv_cache && max_programs == 0 &&
         SpirvCacheLoad(spirv_cache_path, cache_key, cached_spirv)) {
+        (void)LoadSemanticsCache(SemanticsPathBeside(spirv_cache_path), game_dir_stamp);
         stats.ran = true;
         stats.cache_hit = true;
         stats.spirv_cache_loaded = cached_spirv.size();
@@ -950,6 +1101,10 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
         }
         scanned_programs = std::move(collector.programs);
     }
+    PopulateSemanticsFromScanned(scanned_programs);
+    if (options.use_spirv_cache && max_programs == 0) {
+        SaveSemanticsCache(SemanticsPathBeside(spirv_cache_path), game_dir_stamp);
+    }
     stats.scan_ms = BbTime::MillisecondsSince(t_scan);
     stats.ran = true;
     stats.unique_programs = scanned_programs.size();
@@ -993,8 +1148,9 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                 std::memory_order_relaxed);
 
     const bool trace = bb_env_on("BB_COMPILE_TRACE");
-    const bool scan_ps_semantics =
-        !bb_env_off("BB_GPL_UNIFY_SYNTH") && !bb_env_off("BB_GPL_SCAN_PS_SEMANTICS");
+    const bool semantic_locations = SemanticLocationsActive(profile);
+    const bool scan_ps_semantics = !semantic_locations && !bb_env_off("BB_GPL_UNIFY_SYNTH") &&
+                                   !bb_env_off("BB_GPL_SCAN_PS_SEMANTICS");
     // Collect unique Gnmx VS export semantic -> PARAM out_index maps from game files so PS
     // shaders can precompile shifted interpolant location layouts without runtime discovery.
     std::vector<std::array<u8, 256>> unique_vs_exports;
@@ -2252,6 +2408,30 @@ void ShaderScanner::ResetDiagRecords() {
     std::lock_guard lock{g_diag_mutex};
     g_diag_records.clear();
     g_diag_precompile_completed.store(false, std::memory_order_release);
+}
+
+bool ShaderScanner::SemanticLocationsActive(const Shader::Profile& profile) noexcept {
+    return !bb_env_off("BB_V2_SEMANTIC_LOCATIONS") &&
+           profile.max_vertex_output_components >= 128u &&
+           profile.max_fragment_input_components >= 128u;
+}
+
+std::optional<ShaderScanner::VsSemanticLookup> ShaderScanner::LookupVsSemanticMap(u64 pgm_hash) {
+    std::lock_guard lock{g_sem_mutex};
+    const auto it = g_vs_semantics.find(pgm_hash);
+    if (it == g_vs_semantics.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+std::optional<ShaderScanner::PsSemanticLookup> ShaderScanner::LookupPsSemanticMap(u64 pgm_hash) {
+    std::lock_guard lock{g_sem_mutex};
+    const auto it = g_ps_semantics.find(pgm_hash);
+    if (it == g_ps_semantics.end()) {
+        return std::nullopt;
+    }
+    return it->second;
 }
 
 } // namespace Vulkan::ShaderV2

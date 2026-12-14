@@ -1512,6 +1512,14 @@ StageInterfaceStorage BuildStageInterface(
                 storage.inputs.push_back(sa);
             }
         }
+        if (vertex->has_param_locations) {
+            storage.outputs.resize(vertex->param_locations.size());
+            for (u32 i = 0; i < vertex->param_locations.size(); ++i) {
+                storage.outputs[i].location = vertex->param_locations[i];
+                storage.outputs[i].component_mask = 0xFu;
+                storage.outputs[i].numeric_class = u8(Ps4Abi::CoreNumericClass::Float);
+            }
+        }
     }
 
     if (fragment != nullptr) {
@@ -1928,7 +1936,12 @@ bool Ps4SpirvContext::CheckPreconditions() {
             for (u32 i = 0; i < mem_count; ++i) {
                 const Ir::MemInfo mem = program_.Mem(i);
                 if (mem.kind == Ir::MemKind::Export && mem.exp_target >= 32u && mem.exp_target < 64u) {
-                    const u32 declared = (u32(mem.exp_target) - 32u) + shift;
+                    const u32 param_idx = u32(mem.exp_target) - 32u;
+                    const u32 mapped = (vertex_ != nullptr && vertex_->has_param_locations &&
+                                        param_idx < vertex_->param_locations.size())
+                                           ? u32(vertex_->param_locations[param_idx])
+                                           : param_idx;
+                    const u32 declared = mapped + shift;
                     if (declared == ReadyMultiDrawRowLocation) {
                         return Fail("ready_row_location",
                                     std::to_string(ReadyMultiDrawRowLocation));
@@ -2981,7 +2994,7 @@ bool Ps4SpirvContext::TryEmitUserDataWord(u32 index, Sirit::Id& out_id) {
             return true;
         }
         out_id = ReadyRowWord(
-            ::Shader::AbiV2::ReadyAuxUdOffset(u32(ReadyAuxSlot()), index));
+            ::Shader::AbiV2::ReadyAuxUdOffset(u32(ReadyAuxSlot()), index, ready_->gpu_flat_prep));
         return true;
     }
     if (ready_->gpu_flat_prep) {
@@ -4003,8 +4016,9 @@ bool Generate(const Ir::Program& program, const Ps4Abi::CfgState& cfg, const Pla
         tess, vertex, fragment, injection, bindless, bindless_all, table, table_draw_id, ready,
         upscale, sparse_page_shift};
     DynamicFsSpecContextGuard dyn_fs_guard{};
+    const bool unified_fs_ms = !bb_env_off("BB_V2_READY_UNIFIED_FS_MULTISTAGE");
     if (stage == Stage::Fragment && ready != nullptr && ready->gpu_flat_prep &&
-        !ready->multistage && !bb_env_off("BB_GPL_FS_DYNAMIC_SPEC")) {
+        (!ready->multistage || unified_fs_ms) && !bb_env_off("BB_GPL_FS_DYNAMIC_SPEC")) {
         DynamicFsSpecContextState init_dyn{};
         init_dyn.enabled = true;
         init_dyn.active_mrt_mask = ComputeFragmentColorExportMask(program);

@@ -112,14 +112,15 @@ static_assert(offsetof(ReadyGpuDrawRow, ps_image_index_ext) == 976);
 static_assert(offsetof(ReadyGpuDrawRow, ps_sampler_index_ext) == 992);
 static_assert(offsetof(ReadyGpuDrawRow, clip_planes) == 1008);
 static_assert(sizeof(ReadyGpuDrawRow) == 1152);
+static_assert(sizeof(ReadyGpuDrawRow) == ReadyGpuDrawRowSize);
 static_assert((sizeof(ReadyGpuDrawRow) % 64) == 0);
 inline constexpr u32 ReadyFlatPullAttrRowOffsetSingle = offsetof(ReadyGpuDrawRow, pull);
 
-/// The same row for BB_V2_READY_GEOM_TESS: ReadyMultiStageFlatArgs (base 512 B + HS/DS/GS aux
-/// blocks at +512) stays the module's address space, and the main stages' user data and indices
-/// follow the 1664-byte flat block.
+/// The same row for BB_V2_READY_GEOM_TESS: base ReadyGpuDrawRow (0..1152) keeps identical
+/// offsets for VS/PS fields so single-stage and multistage FS share the exact same SPIR-V,
+/// followed by the 3 aux stage blocks (1152..2304).
 struct alignas(64) ReadyGpuMultiDrawRow {
-    ReadyMultiStageFlatArgs flat{};
+    ReadyFlatArgs flat{};
     std::array<u32, 16> vs_ud{};
     std::array<u32, 16> ps_ud{};
     std::array<u32, ReadyIndexWords> image_index{};
@@ -133,14 +134,20 @@ struct alignas(64) ReadyGpuMultiDrawRow {
     std::array<u32, ReadyPsExtIndexWords> ps_image_index_ext{};
     std::array<u32, ReadyPsExtIndexWords> ps_sampler_index_ext{};
     UserClipPlanes clip_planes{};
+    std::array<ReadyAuxStageArgs, 3> aux{};
 };
-static_assert(offsetof(ReadyGpuMultiDrawRow, vs_ud) == sizeof(ReadyMultiStageFlatArgs));
-static_assert(offsetof(ReadyGpuMultiDrawRow, image_index) == sizeof(ReadyMultiStageFlatArgs) + 128);
-static_assert(offsetof(ReadyGpuMultiDrawRow, pull) == 1856);
-static_assert(offsetof(ReadyGpuMultiDrawRow, motion_param) == 2112);
-static_assert(offsetof(ReadyGpuMultiDrawRow, ps_image_index_ext) == 2128);
-static_assert(offsetof(ReadyGpuMultiDrawRow, ps_sampler_index_ext) == 2144);
-static_assert(offsetof(ReadyGpuMultiDrawRow, clip_planes) == 2160);
+static_assert(offsetof(ReadyGpuMultiDrawRow, vs_ud) == offsetof(ReadyGpuDrawRow, vs_ud));
+static_assert(offsetof(ReadyGpuMultiDrawRow, ps_ud) == offsetof(ReadyGpuDrawRow, ps_ud));
+static_assert(offsetof(ReadyGpuMultiDrawRow, image_index) == offsetof(ReadyGpuDrawRow, image_index));
+static_assert(offsetof(ReadyGpuMultiDrawRow, sampler_index) == offsetof(ReadyGpuDrawRow, sampler_index));
+static_assert(offsetof(ReadyGpuMultiDrawRow, pull) == offsetof(ReadyGpuDrawRow, pull));
+static_assert(offsetof(ReadyGpuMultiDrawRow, motion_param) == offsetof(ReadyGpuDrawRow, motion_param));
+static_assert(offsetof(ReadyGpuMultiDrawRow, ps_image_index_ext) ==
+              offsetof(ReadyGpuDrawRow, ps_image_index_ext));
+static_assert(offsetof(ReadyGpuMultiDrawRow, ps_sampler_index_ext) ==
+              offsetof(ReadyGpuDrawRow, ps_sampler_index_ext));
+static_assert(offsetof(ReadyGpuMultiDrawRow, clip_planes) == offsetof(ReadyGpuDrawRow, clip_planes));
+static_assert(offsetof(ReadyGpuMultiDrawRow, aux) == sizeof(ReadyGpuDrawRow));
 static_assert(sizeof(ReadyGpuMultiDrawRow) == 2304);
 static_assert((sizeof(ReadyGpuMultiDrawRow) % 64) == 0);
 inline constexpr u32 ReadyFlatPullAttrRowOffsetMulti = offsetof(ReadyGpuMultiDrawRow, pull);
