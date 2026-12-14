@@ -151,15 +151,6 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
         link_row.set_activatable_widget(link_btn)
         info.add(link_row)
         page.add(info)
-
-        contrib_group = Adw.PreferencesGroup(title=tr("Контрибьюторы и upstream-проекты"))
-        for handle, name, scope, origin in load_contributors():
-            title = name if handle == name else f"{name} ({handle})"
-            subtitle = f"{scope} — {origin}" if origin else scope
-            row = Adw.ActionRow(title=GLib.markup_escape_text(title),
-                                subtitle=GLib.markup_escape_text(subtitle))
-            contrib_group.add(row)
-        page.add(contrib_group)
         return page
 
     def build_settings_page(self):
@@ -500,20 +491,6 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
         perf.add(self.low_latency_row)
         sec["performance"].add(perf)
 
-        shaders = Adw.PreferencesGroup(title=tr("Шейдеры"))
-        self.gpl_row = combo_row(
-            tr("Прекомпиляция шейдеров (GPL)"),
-            tr("Убирает фризы от компиляции шейдеров во время игры"),
-            [
-                ("sync", "Дождаться при запуске"),
-                ("auto", "Авто"),
-                ("async", "Фоновая"),
-                ("off", "Выключена"),
-            ],
-            self.settings.get("shader_precompile_gpl", "sync"))
-        shaders.add(self.gpl_row)
-        sec["performance"].add(shaders)
-
         monitoring = Adw.PreferencesGroup(title=tr("Мониторинг"))
         self.show_fps_row = Adw.SwitchRow(title=tr("Показывать FPS"),
                                           active=self.ini.get("show_fps") == "1")
@@ -568,7 +545,7 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
             "object_motion": self.motion_row, "vbao": self.vbao_row,
             "frame_generation": self.frame_gen_row, "show_fps": self.show_fps_row,
             "fps_mode": self.fps_row, "fps_limit": self.limit_row, "low_latency": self.low_latency_row,
-            "gpu": self.gpu_row, "shader_precompile_gpl": self.gpl_row, "gamepad": self.gamepad_row,
+            "gpu": self.gpu_row, "gamepad": self.gamepad_row,
             "mouse_look": self.mouse_look_row, "mouse_sensitivity": self.mouse_sensitivity_row,
             "mouse_invert_y": self.mouse_invert_row, "mouse_invert_x": self.mouse_invert_x_row, "button_prompts": self.prompts_row,
             "mods_enabled": self.mods_enabled_row, "mangohud": self.mangohud_row,
@@ -887,7 +864,6 @@ class LauncherWindow(ContentPages, TrophiesPage, LogPage, UpscalerFiles, PcGames
         s["hdr"] = self.hdr_row.get_active()
         s["fps_mode"] = combo_value(self.fps_row)
         s["fps_limit"] = int(self.limit_row.get_value())
-        s["shader_precompile_gpl"] = combo_value(self.gpl_row)
         s["mangohud"] = self.mangohud_row.get_active()
         s["frame_stats"] = self.stats_row.get_active()
         s["save_log"] = self.save_log_row.get_active()
