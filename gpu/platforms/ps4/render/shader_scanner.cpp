@@ -1758,19 +1758,29 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                                         }
                                         try_cs_img_variant(uint_specs);
                                     }
-                                    // Dim3D and Cube variants for single-image da=1 CS (2DArray/3D/Cube).
-                                    if (img_slots.size() == 1u && any_arrayed_img &&
+                                    // Dim1D, Dim1DArray, Dim3D and Cube variants for single-image CS
+                                    // where runtime T# dimension isn't pinned by GCN instructions alone.
+                                    if (img_slots.size() == 1u &&
                                         res.compute_info->images.empty()) {
+                                        GcnV2::Spirv::ImageSpecialization sp1d{};
+                                        sp1d.slot = img_slots[0];
+                                        sp1d.dim = GcnV2::Spirv::ImageDim::Dim1D;
+                                        try_cs_img_variant({sp1d});
+                                        GcnV2::Spirv::ImageSpecialization sp1da = sp1d;
+                                        sp1da.arrayed = true;
+                                        try_cs_img_variant({sp1da});
                                         GcnV2::Spirv::ImageSpecialization sp3d{};
                                         sp3d.slot = img_slots[0];
                                         sp3d.dim = GcnV2::Spirv::ImageDim::Dim3D;
                                         try_cs_img_variant({sp3d});
-                                        GcnV2::Spirv::ImageSpecialization spcube{};
-                                        spcube.slot = img_slots[0];
-                                        spcube.dim = GcnV2::Spirv::ImageDim::Dim2D;
-                                        spcube.arrayed = true;
-                                        spcube.cube = true;
-                                        try_cs_img_variant({spcube});
+                                        if (any_arrayed_img) {
+                                            GcnV2::Spirv::ImageSpecialization spcube{};
+                                            spcube.slot = img_slots[0];
+                                            spcube.dim = GcnV2::Spirv::ImageDim::Dim2D;
+                                            spcube.arrayed = true;
+                                            spcube.cube = true;
+                                            try_cs_img_variant({spcube});
+                                        }
                                     }
                                 }
                             }

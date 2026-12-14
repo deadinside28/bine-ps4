@@ -437,8 +437,9 @@ int PipelineCache::StorePrecompiledReadyV2Module(
     Shader::Info info{};
     info.pgm_hash = pgm_hash;
     info.sw_stage = static_cast<Shader::SwStage>(sw_stage);
-    info.hw_stage = (sw_stage == u32(Shader::SwStage::Vertex)) ? Shader::HwStage::Vertex
-                                                               : Shader::HwStage::Fragment;
+    info.hw_stage = (sw_stage == u32(Shader::SwStage::Vertex))
+                        ? (ready_info.multistage ? Shader::HwStage::Local : Shader::HwStage::Vertex)
+                        : Shader::HwStage::Fragment;
     info.ud_mask.mask = ud_mask;
     ShaderV2::Generated generated = ShaderV2::FinishGenerated(
         info, translation, ShaderV2::UserDataBinding(sw_stage), vertex, fragment,
