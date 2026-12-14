@@ -14,7 +14,7 @@ debugger can look at the faulting thread with its registers, stack and memory st
 
 The report has every thread's stack, and for the faulting thread its registers, the
 instructions around `pc` and the top of its stack; for a GPU-library assertion the locals of
-the asserting thread (`bt full`). bbport's own frames carry file and line (the build is
+the asserting thread (`bt full`). `bine-ps4`'s own frames carry file and line (the build is
 RelWithDebInfo); libc's come from debuginfod when it is reachable. Game code shows as a
 *guest offset* (pc minus the image base, as in the log's `Guest fault` line); the report gives
 an `objdump` command that disassembles `out/boot-linked.bin` around it.

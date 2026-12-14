@@ -25,7 +25,7 @@
 | **`HOOK_DIRECT` `stamp_bound_mode`** | Подтверждено (`gpu/render/game_vk_recorder.cpp`) | Режим `stamp_bound_mode` (`HookDirectOn() && build.committed_hash == 0`) для indirect/хэшированных спанов починил `HOOK_DIRECT` + `WITNESS_EXT=1` на неполном покрытии (в inFAMOUS `no_ab 36,3 % → 94,0 %`). |
 | **DCC для цветных RT (`BB_IMAGE_DCC_RT=1`)** | Подтверждено на inFAMOUS | Снимает лишние флаги storage/feedback-loop/mutable с цветных RT: даёт **100 % DCC (`48/48`)** на `960×540` и **`35/43`** на `1280×720` в inFAMOUS Second Son. |
 
-### Проверка релиза (26.11.2026)
+### Проверка релиза (базовый срез 26.11.2026; актуальные итоги декабря 2026 см. в [ARCHITECTURE.ru.md](ARCHITECTURE.ru.md))
 - **FPS на Deck:** цифры Bloodborne от 26.11.2026 и пары A/B с PGO записаны в
   [`STATUS_AND_CAPABILITIES.ru.md`](https://github.com/deadinside28/bine/blob/main/docs/STATUS_AND_CAPABILITIES.ru.md)
   репозитория `bine`.

@@ -71,4 +71,4 @@
    ```
    - Подтвердите `0` ошибок валидации SPIR-V (`subgroup_size=32` на fragment/compute) и `0` `DeviceLost` / `STUCK`.
 4. **Офлайн-скан корпуса шейдеров:**
-   - Прогоните захваченные/извлечённые шейдеры через `tools/spirv_check` при `BB_SPIRV_SUBGROUP_SIZE=64` и `32`, подтвердив `0` ошибок `spirv-val`.
+   - Прогоните захваченные/извлечённые шейдеры через `spirv_check` (`tools/spirv_check.cpp`) при `BB_SPIRV_SUBGROUP_SIZE=64` и `32`, подтвердив `0` ошибок `spirv-val`.

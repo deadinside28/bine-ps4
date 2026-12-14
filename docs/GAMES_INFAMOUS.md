@@ -5,6 +5,9 @@
 ## 1. What Works Today
 
 - **Shader Translator v2:** All **10,374** scanned inFAMOUS Second Son (`CUSA00004`) programs compile to **100% valid SPIR-V** at both `subgroup_size=64` (AMD) and `subgroup_size=32` (NVIDIA) with **`0` `spirv-val` errors**.
+- **Dynamic User Clip Planes (`BB_V2_DYNAMIC_USER_CLIP_PLANES=1`):** Eliminated the `PA_CL_UCP_0`..`PA_CL_UCP_5` pipeline compile storm on the bridge scene by loading clip-plane equations dynamically from draw data.
+- **D1 `PREDISPATCH` Visual & HUD Fixes:** Bloom/flare overexposure and HUD rendering are fixed under D1 `PREDISPATCH` (`BB_GAME_VK_DIRECT_PREDISPATCH=1`), with clean **8/8** burst frames on the bridge scene and **0** GPU faults/resets.
+- **Warm-Start Speedup:** GPL precompilation + `gpl_spirv_cache.bin` delivers a **~2.2–2.8× faster** warm start (`+73 s → +26 s`), further improved by `BB_GPL_FOSSILIZE_CACHE=1` and `BB_GPL_SPIRV_MMAP=1`.
 - **Vulkan Validation (PC):** Under `VK_LAYER_KHRONOS_validation`, **`0` VUIDs** are emitted.
 - **NVIDIA Turing Emulation:** Runs cleanly under `BB_EMULATE_NV_LIMITS=turing` with **`0` errors** (`0` SPIR-V errors, `0` `DeviceLost` / `STUCK`). *(Note: an earlier Turing comparison observed darker global exposure on the bridge scene vs. AMD, `0.107` vs. `0.287` mean luma, left for a separate shader/tone-map bisection.)*
 - **DCC on Color Render Targets (`BB_IMAGE_DCC_RT=1`):** Achieves **100% DCC (`48/48`)** at `960×540` and **`35/43`** at `1280×720`.
@@ -20,8 +23,8 @@
 - **540p Estimate:** `~13–15 ms/frame` GPU work (GPU ceiling **62–77 FPS**), leaving headroom for FSR.
 - **Current Bottleneck:** **CPU-bound at 29–30 FPS** (`33 ms` frame time; Stage A `29–31 ms`, Stage B `23–24 ms` on the legacy path).
 
-### 2.2. Bridge Scene (Steam Deck, ~13,113 draws + ~920 compute dispatches + 78 submissions/frame)
-Measured on Steam Deck (latest 2026-11-26 bridge baseline: **`6.3 FPS`** at 13k draws/frame; earlier `inf_g05` `BB_V2_READY=full BB_V2_READY_NESTED_SRT=1` breakdown: `8.8–9.9 FPS` at GPU `1040 MHz` / `12.21 W`, heavily CPU-bound):
+### 2.2. Bridge Scene (Steam Deck, ~12.3k–13.1k draws + ~920 compute dispatches + 78 submissions/frame)
+While the `PA_CL_UCP_0` compile storm, bloom/flare overexposure, and HUD issues are resolved, the bridge scene remains heavily CPU-bound on Steam Deck (pre-UCP-fix baseline **`5.2–6.3 FPS`**; earlier `inf_g05` `BB_V2_READY=full BB_V2_READY_NESTED_SRT=1` breakdown: `8.8–9.9 FPS` at GPU `1040 MHz` / `12.21 W`):
 - **CPU Thread Load:**
   - `JobWorker#`: **`102.2%`**
   - `bb:GpuComm`: **`71.2%`** (**`55–73 ms/frame`** CPU time on the GPU command thread)
