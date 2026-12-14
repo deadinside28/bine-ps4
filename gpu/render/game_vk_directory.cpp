@@ -268,8 +268,10 @@ bool WitnessKeyEnabled() noexcept {
     if (override_val >= 0) {
         return override_val != 0;
     }
-    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_WITNESS_KEY");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_WITNESS_KEY");
+    });
 }
 
 void SetWitnessKeyForTest(int state) noexcept {
@@ -285,8 +287,10 @@ bool ClipSpaceDualEnabled() noexcept {
     if (ov >= 0) {
         return ov != 0;
     }
-    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_CLIP_SPACE_DUAL");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return bb_env_on("BB_GAME_VK_DIRECT_CLIP_SPACE_DUAL") != 0;
+    });
 }
 
 void SetClipSpaceDualForTest(int state) noexcept {

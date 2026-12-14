@@ -989,6 +989,16 @@ if (_bine_ps4_full_engine)
     target_include_directories(upscale-adapter-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
     target_link_libraries(upscale-adapter-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME upscale-adapter-test COMMAND upscale-adapter-test)
+
+    add_executable(game-profile-env-init-order-test
+        tests/test_game_profile_env_init_order.cpp
+        tests/test_gpu_runtime_stubs.cpp)
+    target_compile_options(game-profile-env-init-order-test PRIVATE
+        -UNDEBUG -Wall -Wextra -Werror
+        -Wno-class-memaccess -Wno-reorder -Wno-unused-parameter)
+    target_include_directories(game-profile-env-init-order-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
+    target_link_libraries(game-profile-env-init-order-test PRIVATE bbgpu Threads::Threads)
+    add_test(NAME game-profile-env-init-order-test COMMAND game-profile-env-init-order-test)
 endif()
 
 add_executable(task1-sys-sync-zerocp-test

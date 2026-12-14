@@ -1372,8 +1372,10 @@ AssemblerMode GetAssemblerMode() noexcept {
     if (ov >= 0) {
         return static_cast<AssemblerMode>(ov);
     }
-    static const AssemblerMode mode = ParseAssemblerEnvMode();
-    return mode;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<AssemblerMode>(cache, []() noexcept {
+        return ParseAssemblerEnvMode();
+    });
 }
 
 AssemblerMode ParseAssemblerEnvModeForTest() noexcept {
@@ -1395,8 +1397,10 @@ bool AllowUnmetWaitEnabled() noexcept {
     if (ov >= 0) {
         return ov != 0;
     }
-    static const bool enabled = !bb_env_off("BB_ZERO_CP_ALLOW_UNMET_WAIT");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_ZERO_CP_ALLOW_UNMET_WAIT");
+    });
 }
 
 void SetAllowUnmetWaitForTest(bool enabled) noexcept {

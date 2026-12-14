@@ -48,28 +48,30 @@ VAddr TablePointer(std::span<const u32> ud, u32 sgpr_base) {
 /// BB_GAME_VK_DIRECT=1/on/true/verify: the recorder's secondaries bind pulled pipelines only
 /// (a fixed-function vertex input would make the draw ineligible), so the switch follows it.
 bool GameVkDirectRequested() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         const char* value = bb_env("BB_GAME_VK_DIRECT");
         return value != nullptr &&
                (std::strcmp(value, "1") == 0 || std::strcmp(value, "on") == 0 ||
                 std::strcmp(value, "true") == 0 || std::strcmp(value, "verify") == 0);
-    }();
-    return on;
+    });
 }
 
 /// BB_GAME_VK_DIRECT=verify: the ordinary walk draws in place of the recorded spans, and the
 /// comparison needs those spans to exist, so the walk has to select the catalog's form.
 bool GameVkDirectVerify() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         const char* value = bb_env("BB_GAME_VK_DIRECT");
         return value != nullptr && std::strcmp(value, "verify") == 0;
-    }();
-    return on;
+    });
 }
 
 bool GameVkDirectHwVfetch() {
-    static const bool on = !bb_env_off("BB_GAME_VK_DIRECT_HW_VFETCH");
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_HW_VFETCH");
+    });
 }
 
 /// Each guest range the pulled module of `pipeline` reads for this user data; stops at the
@@ -83,8 +85,10 @@ namespace {
 thread_local u32 catalog_scope_depth = 0;
 
 bool ExplicitPull() {
-    static const bool on = bb_env_on("BB_V2_READY_VERTEX_PULL") || PassLight::VertexPull();
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return bb_env_on("BB_V2_READY_VERTEX_PULL") || PassLight::VertexPull();
+    });
 }
 } // namespace
 
@@ -94,14 +98,14 @@ bool CatalogWanted() {
     // asks for the pulled form everywhere; =0 keeps the catalog on the old path (nothing is
     // published). A pulled pipeline keeps the kStageVertexPulled flag in the Ready key, not a
     // StageState bit, so the gate sees it as the module it is.
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         if (!ShaderV2::ReadyWanted()) {
             return false;
         }
         return ExplicitPull() ||
                (GameVkDirectRequested() && !bb_env_off("BB_V2_READY_VERTEX_PULL"));
-    }();
-    return on;
+    });
 }
 
 bool Wanted() {

@@ -7,6 +7,7 @@
 namespace BineHost {
 
 void PopulateCoreApiTables(BineCoreApi& api);
+void RefreshGameVkEnvFlags() noexcept;
 const BineGpuHostApi* GetMonolithicGpuHostApi();
 
 } // namespace BineHost

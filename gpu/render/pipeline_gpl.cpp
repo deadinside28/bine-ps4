@@ -302,8 +302,10 @@ GplManager::~GplManager() {
 }
 
 bool GplManager::IsEnabledByEnv() noexcept {
-    static const bool enabled = bb_gpl_precompile_enabled() != 0;
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return bb_gpl_precompile_enabled() != 0;
+    });
 }
 
 bool GplManager::IsEds3PreRasterEnabled() const noexcept {

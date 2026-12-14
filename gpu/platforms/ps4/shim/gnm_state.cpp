@@ -985,11 +985,6 @@ bool CaptureFoldsWords() {
            Detail::capture_version.load(std::memory_order_relaxed) == 2;
 }
 
-static const bool key_wanted = [] {
-    const char* value = bb_env("BB_GNM_READY_CAPTURE_KEY");
-    return value != nullptr && std::strcmp(value, "shadow") == 0;
-}();
-
 bool NeedsAdmission() {
     return Detail::ready_probe.load(std::memory_order_relaxed) ||
            Detail::capture_enabled.load(std::memory_order_relaxed);
@@ -1001,6 +996,8 @@ void Init(unsigned char* image, std::uint64_t size) {
     const bool probe_on = bb_env_on("BB_GNM_READY_PROBE");
     const char* capture_value = bb_env("BB_GNM_READY_CAPTURE");
     const bool capture_v1 = capture_value != nullptr && std::strcmp(capture_value, "shadow1") == 0;
+    const char* key_value = bb_env("BB_GNM_READY_CAPTURE_KEY");
+    const bool key_wanted = key_value != nullptr && std::strcmp(key_value, "shadow") == 0;
     const bool pass_on = PassWanted();
     const bool capture_on = (capture_value != nullptr &&
                              (capture_v1 || std::strcmp(capture_value, "shadow") == 0 ||

@@ -20,6 +20,7 @@ extern const Profile InfamousProfile;
 namespace {
 constexpr std::array<const Profile*, 2> Profiles = {&BloodborneProfile, &InfamousProfile};
 std::atomic<const Profile*> active{nullptr};
+std::atomic<void (*)() noexcept> g_env_refresh_callback{nullptr};
 std::string active_title_id;
 
 std::vector<BineGuestCodeRange> g_hint_dynamic_writers;
@@ -51,6 +52,9 @@ void Select(const char* serial) {
     if (env && std::strcmp(env, "none") == 0) {
         std::printf("Game profile: none (BB_GAME_PROFILE=none): the game runs as an unknown one\n");
         BinePs4::LoadKnowledge(serial, nullptr);
+        if (auto* const cb = g_env_refresh_callback.load(std::memory_order_acquire); cb != nullptr) {
+            cb();
+        }
         return;
     }
     const Profile* chosen = nullptr;
@@ -84,6 +88,13 @@ void Select(const char* serial) {
         std::printf("Game profile: none for %s: the generic paths only\n", serial ? serial : "?");
     }
     BinePs4::LoadKnowledge(serial, chosen ? chosen->name : nullptr);
+    if (auto* const cb = g_env_refresh_callback.load(std::memory_order_acquire); cb != nullptr) {
+        cb();
+    }
+}
+
+void RegisterEnvRefreshCallback(void (*callback)() noexcept) noexcept {
+    g_env_refresh_callback.store(callback, std::memory_order_release);
 }
 
 const Profile* Active() {

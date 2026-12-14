@@ -1067,8 +1067,10 @@ HookDirectMode GetHookDirectMode() noexcept {
     if (ov >= 0) {
         return ov == 1 ? HookDirectMode::On : (ov == 2 ? HookDirectMode::Verify : HookDirectMode::Off);
     }
-    static const HookDirectMode mode = ParseHookDirectMode();
-    return mode;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<HookDirectMode>(cache, []() noexcept {
+        return ParseHookDirectMode();
+    });
 }
 
 bool HookDirectEnabled() noexcept {
@@ -1078,16 +1080,14 @@ bool HookDirectEnabled() noexcept {
     if (g_hd_mode_override.load(std::memory_order_relaxed) >= 0) {
         return GetHookDirectMode() != HookDirectMode::Off;
     }
-    static const bool on = Enabled() && GetHookDirectMode() != HookDirectMode::Off;
-    return on;
+    return Enabled() && GetHookDirectMode() != HookDirectMode::Off;
 }
 
 bool HookDirectVerify() noexcept {
     if (g_hd_mode_override.load(std::memory_order_relaxed) >= 0) {
         return GetHookDirectMode() == HookDirectMode::Verify;
     }
-    static const bool verify = Enabled() && GetHookDirectMode() == HookDirectMode::Verify;
-    return verify;
+    return Enabled() && GetHookDirectMode() == HookDirectMode::Verify;
 }
 
 bool HookDirectOn() noexcept {
@@ -1097,8 +1097,7 @@ bool HookDirectOn() noexcept {
     if (g_hd_mode_override.load(std::memory_order_relaxed) >= 0) {
         return GetHookDirectMode() == HookDirectMode::On;
     }
-    static const bool direct_on = Enabled() && GetHookDirectMode() == HookDirectMode::On;
-    return direct_on;
+    return Enabled() && GetHookDirectMode() == HookDirectMode::On;
 }
 
 bool HookDirectAutoFallbackEnabled() noexcept {

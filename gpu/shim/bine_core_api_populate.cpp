@@ -30,6 +30,7 @@
 #include "common/thread.h"
 #include "core/emulator_settings.h"
 #include "cp/command_processor.h"
+#include "games/game_profile.h"
 #include "gcn/regs.h"
 #include "layer/bblayer_gpu_memory.h"
 #include "memory/chunk_epoch.h"
@@ -1829,6 +1830,13 @@ int CoreExperimentBit(uint64_t bit) {
 
 } // namespace
 
+void RefreshGameVkEnvFlags() noexcept {
+    std::atomic_ref<int32_t>{g_gvd_enabled_flag}.store(
+        Vulkan::GameVkDirect::Enabled() ? 1 : 0, std::memory_order_release);
+    std::atomic_ref<int32_t>{g_gvd_hook_direct_flag}.store(
+        Vulkan::GameVkDirect::HookDirectEnabled() ? 1 : 0, std::memory_order_release);
+}
+
 void PopulateCoreApiTables(BineCoreApi& api) {
     bb_env_populate_bine_ops(&g_env_ops);
     g_env_ops.experiment_bit = EnvOpsExperimentBit;
@@ -1971,8 +1979,8 @@ void PopulateCoreApiTables(BineCoreApi& api) {
     g_ready_ops.gpl_precompile_pipelines = RdyGplPrecompilePipelines;
 
     bine_game_vk_direct_ops_init(&g_game_vk_ops);
-    g_gvd_enabled_flag = Vulkan::GameVkDirect::Enabled() ? 1 : 0;
-    g_gvd_hook_direct_flag = Vulkan::GameVkDirect::HookDirectEnabled() ? 1 : 0;
+    RefreshGameVkEnvFlags();
+    Game::RegisterEnvRefreshCallback(RefreshGameVkEnvFlags);
     Vulkan::GameVkDirect::RegisterHookDirectEnabledFlagPtr(&g_gvd_hook_direct_flag);
     g_game_vk_ops.enabled_ptr = &g_gvd_enabled_flag;
     g_game_vk_ops.hook_direct_enabled_ptr = &g_gvd_hook_direct_flag;

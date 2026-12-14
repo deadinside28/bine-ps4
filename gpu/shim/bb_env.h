@@ -89,8 +89,24 @@ BB_ENV_INLINE uint32_t bb_env_cache_epoch_direct(void) {
     return __atomic_load_n(&st->manual_epoch, __ATOMIC_ACQUIRE);
 }
 #else
-BB_ENV_INLINE void bb_env_invalidate_cache(void) {}
-BB_ENV_INLINE uint32_t bb_env_cache_epoch_direct(void) { return 0u; }
+BB_ENV_INLINE uint32_t* bb_env_win32_epoch_ptr(void) {
+    static uint32_t epoch = 0u;
+    return &epoch;
+}
+BB_ENV_INLINE void bb_env_invalidate_cache(void) {
+#ifdef __cplusplus
+    std::atomic_ref<uint32_t>{*bb_env_win32_epoch_ptr()}.fetch_add(1u, std::memory_order_acq_rel);
+#else
+    ++(*bb_env_win32_epoch_ptr());
+#endif
+}
+BB_ENV_INLINE uint32_t bb_env_cache_epoch_direct(void) {
+#ifdef __cplusplus
+    return std::atomic_ref<uint32_t>{*bb_env_win32_epoch_ptr()}.load(std::memory_order_acquire);
+#else
+    return *bb_env_win32_epoch_ptr();
+#endif
+}
 #endif
 
 #ifndef BINE_BB_ENV_EPOCH_DEFINED
@@ -505,6 +521,29 @@ inline bool cached_bool_fast(std::atomic<uint64_t>& slot, const char* name,
     }
     return cached_bool_slow(slot, name, default_val);
 #endif
+}
+
+/// Lock-free epoch-tagged cache for derived env values (bools, small enums, uint32_t):
+/// `[63:32] = manual_epoch + 1`, `[31:0] = static_cast<uint32_t>(val)`.
+/// Automatically recomputes whenever `bb_env_invalidate_cache()` advances the epoch
+/// (e.g. when `Game::Select()` applies profile env defaults or `BB_V2_READY=full`).
+template <typename T, typename ComputeFn>
+inline T cached_epoch_value(std::atomic<uint64_t>& slot, ComputeFn&& compute) noexcept {
+    const uint32_t cur_ep = bb_env_cache_epoch();
+    const uint32_t want_tag = cur_ep + 1u;
+    const uint64_t word = slot.load(std::memory_order_relaxed);
+    if (__builtin_expect(want_tag != 0u && static_cast<uint32_t>(word >> 32) == want_tag, 1)) {
+        return static_cast<T>(static_cast<uint32_t>(word));
+    }
+    const T val = compute();
+    const uint32_t ep_after = bb_env_cache_epoch();
+    const uint32_t tag = ep_after + 1u;
+    if (__builtin_expect(ep_after == cur_ep && tag != 0u, 1)) {
+        const uint64_t packed =
+            (static_cast<uint64_t>(tag) << 32) | static_cast<uint32_t>(val);
+        slot.store(packed, std::memory_order_relaxed);
+    }
+    return val;
 }
 
 } // namespace bb_env_detail

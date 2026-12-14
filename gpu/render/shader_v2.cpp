@@ -916,49 +916,58 @@ u64 TableStageState(u64 stage_state, bool table, bool draw_id) {
 }
 
 bool ReadyWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         const BbEnvReadyMode mode = bb_env_ready_mode();
         if (mode == BB_ENV_READY_FULL) {
-            std::printf("V2 ready: BB_V2_READY=full preset\n");
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed)) {
+                std::printf("V2 ready: BB_V2_READY=full preset\n");
+            }
         }
         return mode != BB_ENV_READY_OFF;
-    }();
-    return on;
+    });
 }
 
 bool ReadyImagesWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         if (!ReadyWanted()) {
             return false;
         }
         const char* value = bb_env("BB_V2_READY_IMAGES");
         return !bb_env_off("BB_V2_READY_IMAGES") &&
-            (!value || (std::strcmp(value, "off") != 0 && std::strcmp(value, "false") != 0));
-    }();
-    return on;
+               (!value || (std::strcmp(value, "off") != 0 && std::strcmp(value, "false") != 0));
+    });
 }
 
 bool ReadyVerifyWanted() {
-    static const bool on = [] { return bb_env_ready_mode() == BB_ENV_READY_VERIFY; }();
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return bb_env_ready_mode() == BB_ENV_READY_VERIFY;
+    });
 }
 
 bool ReadyPageCacheWanted() {
-    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_PAGE_CACHE"); }();
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_PAGE_CACHE");
+    });
 }
 
 bool ReadyOneWalkWanted() {
     // The one-walk read reuses the cached page base, so without the cache it has nothing to reuse.
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         return ReadyWanted() && ReadyPageCacheWanted() && bb_env_on("BB_V2_READY_ONE_WALK");
-    }();
-    return on;
+    });
 }
 
 bool ReadySrtDirectWanted() {
-    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_SRT_DIRECT"); }();
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_SRT_DIRECT");
+    });
 }
 
 bool ReadyFormattedWanted() {
@@ -966,111 +975,108 @@ bool ReadyFormattedWanted() {
     // the emitted decoder and belongs to the stage state. ModuleStageState still hashes
     // BufferFormatsState as well: the Ready selection keeps the non-Ready path's per-format
     // key, so the descriptor format and the module admission stay in step.
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         return ReadyWanted() && bb_env_on("BB_V2_READY_FORMATTED");
-    }();
-    return on;
+    });
 }
 
 bool ReadyTypedFastWanted() {
-    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_TYPED_FAST"); }();
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_TYPED_FAST");
+    });
 }
 
 bool ReadyTypedSpecWanted() {
-    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_TYPED_SPEC"); }();
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_TYPED_SPEC");
+    });
 }
 
 bool ReadyTypedPullWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         return ReadyTypedSpecWanted() && bb_env_on("BB_V2_READY_TYPED_PULL");
-    }();
-    return on;
+    });
 }
 
 bool ReadyTypedHwWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         return ReadyWanted() && bb_env_on("BB_V2_READY_TYPED_HW") && ReadyFlatRootsWanted();
-    }();
-    return on;
+    });
 }
 
 bool ReadyUniformReadsWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         return ReadyWanted() && bb_env_on("BB_V2_READY_UNIFORM_READS");
-    }();
-    return on;
+    });
 }
 
 bool DirectRequested() noexcept;
 
 bool ReadyUniformFlatWanted() {
-    struct Flags {
-        bool explicit_on = false;
-        bool auto_eligible = false;
-    };
-    static const Flags flags = [] {
-        Flags f{};
+    static std::atomic<uint64_t> cache{0};
+    const uint32_t bits = bb_env_detail::cached_epoch_value<uint32_t>(cache, []() noexcept {
         if (!ReadyWanted() || !ReadyFlatRootsWanted()) {
-            return f;
+            return uint32_t{0};
         }
         if (bb_env_on("BB_V2_READY_UNIFORM_FLAT")) {
-            f.explicit_on = true;
-            return f;
+            return uint32_t{1};
         }
-        f.auto_eligible = DirectRequested() && !ReadyVerifyWanted() &&
-                          !bb_env_off("BB_V2_READY_UNIFORM_FLAT");
-        return f;
-    }();
-    if (flags.explicit_on) {
+        const bool auto_eligible = DirectRequested() && !ReadyVerifyWanted() &&
+                                   !bb_env_off("BB_V2_READY_UNIFORM_FLAT");
+        return auto_eligible ? uint32_t{2} : uint32_t{0};
+    });
+    if (bits == 1u) {
         return true;
     }
     // Enable by default on discrete GPUs (where !DefaultFlatOnlyAllowed()); keep off on UMA/Deck.
-    return flags.auto_eligible && !V2Ready::DefaultFlatOnlyAllowed();
+    return bits == 2u && !V2Ready::DefaultFlatOnlyAllowed();
 }
 
 bool ReadyFlatOnlyWanted() {
-    struct Flags {
-        bool explicit_on = false;
-        bool auto_eligible = false;
-    };
-    static const Flags flags = [] {
-        Flags f{};
+    static std::atomic<uint64_t> cache{0};
+    const uint32_t bits = bb_env_detail::cached_epoch_value<uint32_t>(cache, []() noexcept {
         if (!ReadyWanted() || !ReadyFlatRootsWanted()) {
-            return f;
+            return uint32_t{0};
         }
         if (bb_env_on("BB_V2_READY_FLAT_ONLY")) {
-            f.explicit_on = true;
-            return f;
+            return uint32_t{1};
         }
         // Even on integrated UMA GPUs, mixed/split or unresolved flat entries can yield
         // ResolveBda == 0; keeping the page-table fallback arm by default avoids reading the
         // pushed zero page. BB_V2_READY_SAFE_FLAT_FALLBACK=0 restores legacy auto-promotion to
         // flat-only under BB_GAME_VK_DIRECT.
         const bool safe_flat_fallback = !bb_env_off("BB_V2_READY_SAFE_FLAT_FALLBACK");
-        f.auto_eligible = !safe_flat_fallback && DirectRequested() && !ReadyVerifyWanted() &&
-                          !bb_env_off("BB_V2_READY_FLAT_ONLY");
-        return f;
-    }();
-    if (flags.explicit_on) {
+        const bool auto_eligible = !safe_flat_fallback && DirectRequested() &&
+                                   !ReadyVerifyWanted() && !bb_env_off("BB_V2_READY_FLAT_ONLY");
+        return auto_eligible ? uint32_t{2} : uint32_t{0};
+    });
+    if (bits == 1u) {
         return true;
     }
-    if (!flags.auto_eligible) {
+    if (bits != 2u) {
         return false;
     }
     if (V2Ready::DefaultFlatOnlyAllowed()) {
         return true;
     }
-    static const bool dgpu_flat_only = !bb_env_off("BB_V2_READY_DGPU_FLAT_ONLY");
+    static std::atomic<uint64_t> dgpu_cache{0};
+    const bool dgpu_flat_only = bb_env_detail::cached_epoch_value<bool>(dgpu_cache, []() noexcept {
+        return !bb_env_off("BB_V2_READY_DGPU_FLAT_ONLY");
+    });
     return dgpu_flat_only && !V2Ready::DgpuSplitFlatSeen();
 }
 
 bool ReadyPullFlatOnlyWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         return ReadyWanted() && bb_env_on("BB_V2_READY_PULL_FLAT_ONLY") && ReadyFlatRootsWanted();
-    }();
-    return on;
+    });
 }
 
 bool ReadyPullDstSelWanted() {
@@ -1131,7 +1137,8 @@ bool ReadyLazySharpWanted() {
 }
 
 bool ReadyIndexPrologueWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         if (!ReadyWanted()) {
             return false;
         }
@@ -1140,12 +1147,12 @@ bool ReadyIndexPrologueWanted() {
         }
         return DirectRequested() && !ReadyVerifyWanted() &&
                !bb_env_off("BB_V2_READY_INDEX_PROLOGUE");
-    }();
-    return on;
+    });
 }
 
 bool ReadyIndexOnlyWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         if (!ReadyWanted() || ReadyVerifyWanted()) {
             return false;
         }
@@ -1153,12 +1160,12 @@ bool ReadyIndexOnlyWanted() {
             return true;
         }
         return DirectRequested() && !bb_env_off("BB_V2_READY_INDEX_ONLY");
-    }();
-    return on;
+    });
 }
 
 bool ReadyFlatCacheWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         if (!ReadyWanted()) {
             return false;
         }
@@ -1166,12 +1173,12 @@ bool ReadyFlatCacheWanted() {
             return true;
         }
         return DirectRequested() && !ReadyVerifyWanted() && !bb_env_off("BB_V2_READY_FLAT_CACHE");
-    }();
-    return on;
+    });
 }
 
 bool ReadySlim6MrtWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         if (!ReadyWanted() || ReadyVerifyWanted()) {
             return false;
         }
@@ -1179,12 +1186,12 @@ bool ReadySlim6MrtWanted() {
             return true;
         }
         return DirectRequested() && !bb_env_off("BB_V2_READY_SLIM_6MRT");
-    }();
-    return on;
+    });
 }
 
 bool ReadyFlatRootsWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         if (!ReadyWanted()) {
             return false;
         }
@@ -1194,99 +1201,115 @@ bool ReadyFlatRootsWanted() {
         // The GPU flat prep (and so BB_GAME_VK_DIRECT) needs the flat-root module; an explicit
         // BB_V2_READY_FLAT_ROOTS=0 still wins.
         return ReadyGpuFlatPrepWanted() && !bb_env_off("BB_V2_READY_FLAT_ROOTS");
-    }();
-    return on;
+    });
 }
 
 bool ReadyLaneOpsWanted() {
-    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_LANE_OPS"); }();
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_LANE_OPS");
+    });
 }
 
 bool ReadyMipBiasWanted() {
-    static const bool on = [] { return ReadyWanted() && !bb_env_off("BB_V2_READY_MIP_BIAS"); }();
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return ReadyWanted() && !bb_env_off("BB_V2_READY_MIP_BIAS");
+    });
 }
 
 bool ReadyUnifiedMipBiasWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         return ReadyMipBiasWanted() && !bb_env_off("BB_V2_READY_UNIFIED_MIP_BIAS");
-    }();
-    return on;
+    });
 }
 
 bool ReadyUnifiedFormatsWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         return ReadyWanted() && !bb_env_off("BB_V2_READY_UNIFIED_FORMATS");
-    }();
-    return on;
+    });
 }
 
 bool ReadyUnifiedFormatsActive() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         return ReadyFormattedWanted() && !ReadyTypedSpecWanted() && ReadyUnifiedFormatsWanted();
-    }();
-    return on;
+    });
 }
 
 bool UnifiedImageSpecsWanted() {
-    static const bool on = [] { return !bb_env_off("BB_V2_UNIFIED_IMAGE_SPECS"); }();
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_V2_UNIFIED_IMAGE_SPECS");
+    });
 }
 
 bool UnifiedComputeWanted() {
-    static const bool on = [] { return !bb_env_off("BB_V2_UNIFIED_COMPUTE"); }();
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_V2_UNIFIED_COMPUTE");
+    });
 }
 
 bool UnifiedMotionJitterWanted() {
-    static const bool on = [] { return !bb_env_off("BB_V2_UNIFIED_MOTION_JITTER"); }();
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_V2_UNIFIED_MOTION_JITTER");
+    });
 }
 
 bool ReadyMotionWanted() {
-    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_MOTION"); }();
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_MOTION");
+    });
 }
 
 bool ReadyIndirectWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         return ReadyWanted() && !bb_env_off("BB_V2_READY_INDIRECT");
-    }();
-    return on;
+    });
 }
 
 bool DirectRequested() noexcept {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         const char* direct = bb_env("BB_GAME_VK_DIRECT");
         return direct != nullptr &&
                (std::strcmp(direct, "1") == 0 || std::strcmp(direct, "on") == 0 ||
                 std::strcmp(direct, "true") == 0 || std::strcmp(direct, "verify") == 0);
-    }();
-    return on;
+    });
 }
 
 bool ReadyMotionParamFromRowWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         return ReadyWanted() &&
                (bb_env_on("BB_GAME_VK_DIRECT_MOTION_DYNAMIC") ||
                 (DirectRequested() && !bb_env_off("BB_GAME_VK_DIRECT_MOTION_DYNAMIC")));
-    }();
-    return on;
+    });
 }
 
 bool ReadyRectQuadWanted() {
-    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_RECT_QUAD"); }();
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_RECT_QUAD");
+    });
 }
 
 bool ReadyGeomTessWanted() {
-    static const bool on = [] { return ReadyWanted() && bb_env_on("BB_V2_READY_GEOM_TESS"); }();
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return ReadyWanted() && bb_env_on("BB_V2_READY_GEOM_TESS");
+    });
 }
 
 bool ReadyGpuFlatPrepWanted() {
-    static const bool on = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
         if (!ReadyWanted()) {
             return false;
         }
@@ -1304,8 +1327,7 @@ bool ReadyGpuFlatPrepWanted() {
                                 std::strcmp(direct, "true") == 0 ||
                                 std::strcmp(direct, "verify") == 0);
         return direct_on && !bb_env_off("BB_V2_GPU_FLAT_PREP");
-    }();
-    return on;
+    });
 }
 
 bool ReadyGpuFlatPrepVerify() {

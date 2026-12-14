@@ -275,7 +275,7 @@ GameThreadCtx* CtxForThreadSlow() noexcept {
 bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const u32* packet,
                   u32 body_words, u32 max_rem_dwords = 0xFFFFu) noexcept {
     const BbCp::Op op = BbCp::Header{packet[0]}.Opcode();
-    static const bool shadow_1pass = Shadow1PassEnabled();
+    const bool shadow_1pass = Shadow1PassEnabled();
     // BB_HANDLE_SH_FAST=1 (default 1): graphics SetShReg (sh_off + reg_cnt <= 0x200) inside an
     // already-open contiguous span never breaks the span, never carries occlusion/target/extent
     // hints, and never touches preamble/indirect state. Bypass the full HandlePacket dispatch.
@@ -300,21 +300,14 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
     // through the dynamic colour write mask; without it (or with BB_GAME_VK_DIRECT_TMASK_SPAN=0)
     // every target-mask write still splits the span.
     const bool tmask_dynamic = g_caps.color_write_mask && TmaskSpanEnabled();
-    static const bool s_tmask_in_pass = TmaskInPassEnabled();
-    const bool tmask_in_pass = g_caps.color_write_mask && s_tmask_in_pass;
-    static const bool s_smask_in_pass = SmaskInPassEnabled();
-    const bool smask_in_pass = s_smask_in_pass;
-    static const bool s_db_ctl_has_exp = [] {
-        const char* v = bb_env("BB_PASS_DB_CTL_FILTER");
-        return v != nullptr && std::strncmp(v, "exp:", 4) == 0;
-    }();
-    static const bool s_db_ctl_static = s_db_ctl_has_exp ? false : DbCtlFilterEnabled();
-    const bool db_ctl_filter = s_db_ctl_has_exp ? DbCtlFilterEnabled() : s_db_ctl_static;
+    const bool tmask_in_pass = g_caps.color_write_mask && TmaskInPassEnabled();
+    const bool smask_in_pass = SmaskInPassEnabled();
+    const bool db_ctl_filter = DbCtlFilterEnabled();
     u64 occ_event_addr = 0;
     const bool is_occ_event =
         op == BbCp::Op::EventWrite && SpanOcclusionActive() &&
         IsOcclusionEventWrite(packet + 1, body_words, &occ_event_addr);
-    static const bool occ_edge_fix = SpanOccEdgeFixEnabled();
+    const bool occ_edge_fix = SpanOccEdgeFixEnabled();
     // Never pull ZPASS_DONE into an already-open span whose earlier draws were not covered by a
     // leading ZPASS_DONE: closing the uncovered prefix span before ZPASS_DONE lets the prefix run
     // under any open primary query via inherited_queries and starts a fresh covered span at this
@@ -327,7 +320,7 @@ bool HandlePacket(GameThreadCtx& ctx, DcbStream& stream, u64 packet_addr, const 
         (!ctx.build.open ||
          (ctx.build.occ.CanAcceptEvent() &&
           ctx.build.occ_recorded_events.size() < SpanOcclusionCoalescer::kMaxEventsPerSpan));
-    static const bool indirect_span_ok = IndirectSpanEnabled() && !VerifyMode();
+    const bool indirect_span_ok = IndirectSpanEnabled() && !VerifyMode();
     if (op == BbCp::Op::DispatchDirect && PrimaryWorkerStreamsEnabled() &&
         PrimaryStreamComputeEnabled() && (packet[0] & 1u) == 0u && body_words >= 4u &&
         (packet[4] & 1u) != 0u && !stream.predicated && ctx.build.open &&
@@ -1040,7 +1033,8 @@ Mode GetMode() noexcept {
     if (g_headless_test_mode.load(std::memory_order_relaxed)) {
         return Mode::On;
     }
-    static const Mode mode = [] {
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<Mode>(cache, []() noexcept {
         const char* value = bb_env("BB_GAME_VK_DIRECT");
         if (value == nullptr) {
             return Mode::Off;
@@ -1053,8 +1047,7 @@ Mode GetMode() noexcept {
             return Mode::Verify;
         }
         return Mode::Off;
-    }();
-    return mode;
+    });
 }
 
 bool Enabled() noexcept {
@@ -1066,23 +1059,31 @@ bool VerifyMode() noexcept {
 }
 
 bool ShadowSkipEnabled() noexcept {
-    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_SHADOW_SKIP");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_SHADOW_SKIP");
+    });
 }
 
 bool SpanOccEdgeFixEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_SPAN_OCC_EDGE_FIX");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return bb_env_on("BB_GAME_VK_DIRECT_SPAN_OCC_EDGE_FIX") != 0;
+    });
 }
 
 bool RangeSkipEnabled() noexcept {
-    static const bool enabled = Enabled() && bb_env_on("BB_GAME_VK_DIRECT_RANGE_SKIP");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return bb_env_on("BB_GAME_VK_DIRECT_RANGE_SKIP") != 0;
+    });
 }
 
 bool OnDemandAdmitEnabled() noexcept {
-    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_ON_DEMAND_ADMIT");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_ON_DEMAND_ADMIT");
+    });
 }
 
 
@@ -1091,27 +1092,38 @@ bool ConsumeRecordedDrawForShadow(u64 packet_addr) noexcept {
 }
 
 bool ReportEnabled() noexcept {
-    static const bool on = bb_env_on("BB_GAME_VK_DIRECT_REPORT");
-    return Enabled() && on;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return bb_env_on("BB_GAME_VK_DIRECT_REPORT") != 0;
+    });
 }
 
 bool ZeroIndexEnabled() noexcept {
-    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_ZERO_INDEX");
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_ZERO_INDEX");
+    });
 }
 
 bool HwVfetchEnabled() noexcept {
-    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_HW_VFETCH");
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_HW_VFETCH");
+    });
 }
 
 bool HwVfetchTwinEnabled() noexcept {
-    static const bool on = HwVfetchEnabled() && bb_env_on("BB_GAME_VK_DIRECT_HW_VFETCH_TWIN");
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return HwVfetchEnabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return bb_env_on("BB_GAME_VK_DIRECT_HW_VFETCH_TWIN") != 0;
+    });
 }
 
 bool IndirectSpanEnabled() noexcept {
-    static const bool env_ok = bb_env_on("BB_GAME_VK_DIRECT_INDIRECT");
+    static std::atomic<uint64_t> cache{0};
+    const bool env_ok = bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return bb_env_on("BB_GAME_VK_DIRECT_INDIRECT") != 0;
+    });
     return Enabled() && env_ok && ShaderV2::ReadyIndirectWanted() &&
            !IndirectGuard::DrawGuardEnabled(BineHost::IndirectDrawGuard());
 }

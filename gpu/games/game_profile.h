@@ -75,6 +75,10 @@ struct Profile {
 
 void Select(const char* serial);
 
+/// Registers a callback invoked by `Select()` after applying profile environment defaults so
+/// bridge/host cached flags (such as `BineGameVkDirectOps::enabled_ptr`) stay in sync.
+void RegisterEnvRefreshCallback(void (*callback)() noexcept) noexcept;
+
 /// The active profile, or nullptr (an unknown game, or BB_GAME_PROFILE=none).
 const Profile* Active();
 
