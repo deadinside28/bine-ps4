@@ -210,6 +210,7 @@ endif()
 
 file(GLOB_RECURSE PS4_SHADER_FRONTEND_SOURCES CONFIGURE_DEPENDS gpu/platforms/ps4/shader/*.cpp)
 set(PS4_SHADER_RENDER_SOURCES
+    gpu/platforms/ps4/render/gpl_spirv_indexed_cache.cpp
     gpu/platforms/ps4/render/gpl_state_cache.cpp
     gpu/platforms/ps4/render/shader_scan.cpp
     gpu/platforms/ps4/render/shader_scanner.cpp
@@ -500,7 +501,8 @@ if (_bine_ps4_full_engine)
     add_custom_target(host_shaders DEPENDS ${BBGPU_SHADER_HEADERS})
 
     set(PS4_CORE_SHADER_RENDER_SOURCES
-        gpu/platforms/ps4/render/gpl_state_cache.cpp
+        gpu/platforms/ps4/render/gpl_spirv_indexed_cache.cpp
+    gpu/platforms/ps4/render/gpl_state_cache.cpp
         gpu/platforms/ps4/render/shader_scan.cpp
         gpu/platforms/ps4/render/shader_scanner.cpp
         gpu/platforms/ps4/render/shader_psarc.cpp

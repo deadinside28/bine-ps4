@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -201,6 +202,23 @@ public:
                                                          vk::PipelineCache cache = {},
                                                          bool* out_miss = nullptr);
 
+    /// Fossilize-style warm-and-destroy: builds the stage library `VkPipeline` through `cache`
+    /// so the driver compiles and caches it in `DriverPcache` / `MESA_SHADER_CACHE`, then
+    /// immediately destroys the `VkPipeline` without retaining it in `GplManager`.
+    [[nodiscard]] bool WarmPreRasterAndDestroy(const GplPreRasterKey& key,
+                                               const GplPreRasterDesc& desc,
+                                               vk::PipelineCache cache = {});
+    [[nodiscard]] bool WarmFragmentShaderAndDestroy(const GplFragmentShaderKey& key,
+                                                    const GplFragmentShaderDesc& desc,
+                                                    vk::PipelineCache cache = {});
+
+    void SetFossilizeWarmMode(bool enabled) noexcept {
+        fossilize_warm_mode_.store(enabled, std::memory_order_release);
+    }
+    [[nodiscard]] bool IsFossilizeWarmMode() const noexcept {
+        return fossilize_warm_mode_.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] vk::Pipeline GetOrCreateFragmentOutput(const GplFragmentOutputKey& key,
                                                          const GplFragmentOutputDesc& desc,
                                                          vk::PipelineCache cache = {},
@@ -243,6 +261,7 @@ private:
 
     const Instance& instance_;
     bool retain_lto_ = false;
+    std::atomic<bool> fossilize_warm_mode_{false};
     BineGpuGplManagerHandle handle_{nullptr};
     std::array<ValueShard<GplFullPipelineKey, GplFullPipelineKeyHash,
                           std::shared_ptr<vk::UniquePipeline>>,

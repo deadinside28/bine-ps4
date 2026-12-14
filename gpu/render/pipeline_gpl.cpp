@@ -421,6 +421,235 @@ vk::Pipeline GplManager::GetOrCreateFragmentShader(const GplFragmentShaderKey& k
     return vk::Pipeline{reinterpret_cast<VkPipeline>(raw)};
 }
 
+bool GplManager::WarmPreRasterAndDestroy(const GplPreRasterKey& key_in,
+                                         const GplPreRasterDesc& desc, vk::PipelineCache cache) {
+    const vk::Device device = instance_.GetDevice();
+    if (!device || !IsSupported() || !key_in.layout) {
+        return false;
+    }
+    const bool eds3 = IsEds3PreRasterEnabled();
+    const bool statics_ext = GameVkDirect::DynamicDepthClipClampEnabled();
+    GplPreRasterKey key = key_in;
+    if (eds3) {
+        NormalizePreRasterKeyEds3(key);
+    }
+
+    const vk::GraphicsPipelineLibraryCreateInfoEXT gpl_info{
+        .flags = vk::GraphicsPipelineLibraryFlagBitsEXT::ePreRasterizationShaders,
+    };
+
+    std::array<vk::PipelineShaderStageCreateInfo, 4> stages{};
+    std::array<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo, 4> sg_infos{};
+    u32 stage_count = 0;
+    const auto add_stage = [&](vk::ShaderStageFlagBits stage_bit, vk::ShaderModule mod,
+                               const std::optional<u32>& sg_size) {
+        if (!mod) {
+            return;
+        }
+        const void* pnext = nullptr;
+        if (sg_size.has_value() && *sg_size != 0u) {
+            sg_infos[stage_count].requiredSubgroupSize = *sg_size;
+            pnext = &sg_infos[stage_count];
+        }
+        stages[stage_count++] = vk::PipelineShaderStageCreateInfo{
+            .pNext = pnext,
+            .stage = stage_bit,
+            .module = mod,
+            .pName = "main",
+        };
+    };
+    add_stage(vk::ShaderStageFlagBits::eVertex, desc.vs_module, desc.vs_subgroup_size);
+    add_stage(vk::ShaderStageFlagBits::eTessellationControl, desc.tcs_module,
+              desc.tcs_subgroup_size);
+    add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, desc.tes_module,
+              desc.tes_subgroup_size);
+    add_stage(vk::ShaderStageFlagBits::eGeometry, desc.gs_module, desc.gs_subgroup_size);
+
+    vk::PipelineViewportDepthClipControlCreateInfoEXT clip_ctrl{};
+    clip_ctrl.negativeOneToOne = !eds3 && key.negative_one_to_one;
+    vk::PipelineViewportStateCreateInfo vp_state{};
+    if (!eds3 && instance_.IsDepthClipControlSupported() &&
+        !(statics_ext && instance_.IsDynamicDepthClipNegativeOneToOneSupported())) {
+        vp_state.pNext = &clip_ctrl;
+    }
+
+    vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT provoking_info{};
+    provoking_info.provokingVertexMode = key.provoking_vertex;
+    vk::PipelineRasterizationDepthClipStateCreateInfoEXT depth_clip_info{};
+    depth_clip_info.depthClipEnable = key.depth_clip_enable;
+    void* raster_pnext = nullptr;
+    if (!eds3 && instance_.IsProvokingVertexSupported()) {
+        provoking_info.pNext = raster_pnext;
+        raster_pnext = &provoking_info;
+    }
+    if (!eds3 && instance_.IsDepthClipEnableSupported() &&
+        (!statics_ext || !instance_.IsDynamicDepthClipEnableSupported())) {
+        depth_clip_info.pNext = raster_pnext;
+        raster_pnext = &depth_clip_info;
+    }
+
+    vk::PipelineRasterizationStateCreateInfo rs_state{};
+    rs_state.pNext = raster_pnext;
+    rs_state.depthClampEnable = !eds3 && key.depth_clamp_enable;
+    rs_state.polygonMode = eds3 ? vk::PolygonMode::eFill : key.polygon_mode;
+    rs_state.lineWidth = 1.0f;
+
+    const bool has_tess = static_cast<bool>(desc.tcs_module) || static_cast<bool>(desc.tes_module);
+    vk::PipelineTessellationStateCreateInfo tess_state{};
+    tess_state.patchControlPoints = key.patch_control_points > 0 ? key.patch_control_points : 3u;
+
+    std::array<vk::DynamicState, 16> dyn_states{};
+    u32 dyn_count = 0;
+    const auto push_dyn = [&](vk::DynamicState ds) { dyn_states[dyn_count++] = ds; };
+    push_dyn(vk::DynamicState::eViewportWithCount);
+    push_dyn(vk::DynamicState::eScissorWithCount);
+    push_dyn(vk::DynamicState::eCullMode);
+    push_dyn(vk::DynamicState::eFrontFace);
+    push_dyn(vk::DynamicState::eDepthBiasEnable);
+    push_dyn(vk::DynamicState::eDepthBias);
+    push_dyn(vk::DynamicState::eRasterizerDiscardEnable);
+    push_dyn(vk::DynamicState::eLineWidth);
+    if (eds3) {
+        push_dyn(vk::DynamicState::ePolygonModeEXT);
+        push_dyn(vk::DynamicState::eDepthClampEnableEXT);
+        push_dyn(vk::DynamicState::eDepthClipEnableEXT);
+        push_dyn(vk::DynamicState::eDepthClipNegativeOneToOneEXT);
+        push_dyn(vk::DynamicState::eProvokingVertexModeEXT);
+    } else if (statics_ext) {
+        if (instance_.IsDynamicDepthClipEnableSupported()) {
+            push_dyn(vk::DynamicState::eDepthClipEnableEXT);
+        }
+        if (instance_.IsDynamicDepthClipNegativeOneToOneSupported()) {
+            push_dyn(vk::DynamicState::eDepthClipNegativeOneToOneEXT);
+        }
+        if (instance_.IsDynamicDepthClampEnableSupported()) {
+            push_dyn(vk::DynamicState::eDepthClampEnableEXT);
+        }
+    }
+    const vk::PipelineDynamicStateCreateInfo dyn_info{
+        .dynamicStateCount = dyn_count,
+        .pDynamicStates = dyn_states.data(),
+    };
+
+    vk::PipelineCreateFlags flags = vk::PipelineCreateFlagBits::eLibraryKHR;
+    if (retain_lto_) {
+        flags |= vk::PipelineCreateFlagBits::eRetainLinkTimeOptimizationInfoEXT;
+    }
+
+    const vk::GraphicsPipelineCreateInfo gp_info{
+        .pNext = &gpl_info,
+        .flags = flags,
+        .stageCount = stage_count,
+        .pStages = stages.data(),
+        .pTessellationState = has_tess ? &tess_state : nullptr,
+        .pViewportState = &vp_state,
+        .pRasterizationState = &rs_state,
+        .pDynamicState = &dyn_info,
+        .layout = key.layout,
+    };
+
+    DriverPcache::PipelineCreateLock cache_lock{instance_.IsValidationEnabled()};
+    const auto [res, pipe] = device.createGraphicsPipeline(cache, gp_info);
+    if (pipe) {
+        device.destroyPipeline(pipe);
+    }
+    return res == vk::Result::eSuccess;
+}
+
+bool GplManager::WarmFragmentShaderAndDestroy(const GplFragmentShaderKey& key_in,
+                                              const GplFragmentShaderDesc& desc,
+                                              vk::PipelineCache cache) {
+    const vk::Device device = instance_.GetDevice();
+    if (!device || !IsSupported() || !key_in.layout) {
+        return false;
+    }
+    const GplFragmentShaderKey key = NormalizeFsKey(key_in);
+    const bool use_spec = key.has_spec_constants;
+
+    const vk::GraphicsPipelineLibraryCreateInfoEXT gpl_info{
+        .flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader,
+    };
+
+    std::array<vk::SpecializationMapEntry, ShaderV2::GplMaxSpecConstants> spec_entries{};
+    vk::SpecializationInfo spec_info{};
+    if (use_spec) {
+        for (u32 id = 0; id < ShaderV2::GplMaxSpecConstants; ++id) {
+            spec_entries[id] =
+                vk::SpecializationMapEntry{id, id * u32(sizeof(u32)), u32(sizeof(u32))};
+        }
+        spec_info.mapEntryCount = static_cast<u32>(spec_entries.size());
+        spec_info.pMapEntries = spec_entries.data();
+        spec_info.dataSize = ShaderV2::GplMaxSpecConstants * sizeof(u32);
+        spec_info.pData = desc.spec_values.data();
+    }
+
+    vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_info{};
+    const void* stage_pnext = nullptr;
+    if (desc.fs_subgroup_size.has_value() && *desc.fs_subgroup_size != 0u) {
+        subgroup_info.requiredSubgroupSize = *desc.fs_subgroup_size;
+        stage_pnext = &subgroup_info;
+    }
+
+    const vk::PipelineShaderStageCreateInfo stage_info{
+        .pNext = stage_pnext,
+        .stage = vk::ShaderStageFlagBits::eFragment,
+        .module = desc.fs_module,
+        .pName = "main",
+        .pSpecializationInfo = use_spec ? &spec_info : nullptr,
+    };
+
+    vk::PipelineMultisampleStateCreateInfo ms_state{};
+    ms_state.rasterizationSamples =
+        key.rasterization_samples != vk::SampleCountFlagBits{} ? key.rasterization_samples
+                                                               : vk::SampleCountFlagBits::e1;
+    ms_state.sampleShadingEnable = key.sample_shading_enable;
+    const vk::PipelineDepthStencilStateCreateInfo ds_state{};
+
+    std::array<vk::DynamicState, 12> dyn_states{};
+    u32 dyn_count = 0;
+    const auto push_dyn = [&](vk::DynamicState ds) { dyn_states[dyn_count++] = ds; };
+    push_dyn(vk::DynamicState::eDepthTestEnable);
+    push_dyn(vk::DynamicState::eDepthWriteEnable);
+    push_dyn(vk::DynamicState::eDepthCompareOp);
+    push_dyn(vk::DynamicState::eStencilTestEnable);
+    push_dyn(vk::DynamicState::eStencilReference);
+    push_dyn(vk::DynamicState::eStencilWriteMask);
+    push_dyn(vk::DynamicState::eStencilCompareMask);
+    push_dyn(vk::DynamicState::eStencilOp);
+    if (instance_.IsDepthBoundsSupported()) {
+        push_dyn(vk::DynamicState::eDepthBounds);
+        push_dyn(vk::DynamicState::eDepthBoundsTestEnable);
+    }
+    const vk::PipelineDynamicStateCreateInfo dyn_info{
+        .dynamicStateCount = dyn_count,
+        .pDynamicStates = dyn_states.data(),
+    };
+
+    vk::PipelineCreateFlags flags = vk::PipelineCreateFlagBits::eLibraryKHR;
+    if (retain_lto_) {
+        flags |= vk::PipelineCreateFlagBits::eRetainLinkTimeOptimizationInfoEXT;
+    }
+
+    const bool has_fs = static_cast<bool>(stage_info.module);
+    const vk::GraphicsPipelineCreateInfo gp_info{
+        .pNext = &gpl_info,
+        .flags = flags,
+        .stageCount = has_fs ? 1u : 0u,
+        .pStages = has_fs ? &stage_info : nullptr,
+        .pMultisampleState = &ms_state,
+        .pDepthStencilState = &ds_state,
+        .pDynamicState = &dyn_info,
+        .layout = key.layout,
+    };
+
+    DriverPcache::PipelineCreateLock cache_lock{instance_.IsValidationEnabled()};
+    const auto [res, pipe] = device.createGraphicsPipeline(cache, gp_info);
+    if (pipe) {
+        device.destroyPipeline(pipe);
+    }
+    return res == vk::Result::eSuccess;
+}
+
 vk::Pipeline GplManager::GetOrCreateFragmentOutput(const GplFragmentOutputKey& key,
                                                    const GplFragmentOutputDesc& desc,
                                                    vk::PipelineCache cache, bool* out_miss) {

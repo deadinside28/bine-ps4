@@ -6,7 +6,11 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <filesystem>
+#include <shared_mutex>
+#include <span>
+#include <unordered_map>
 #include <vector>
 
 #include "common/types.h"
@@ -69,6 +73,102 @@ public:
     /// Atomically writes `entries` (deduplicated) to `path` via a temporary file + rename.
     static bool Save(const std::filesystem::path& path, const GplStateCacheKey& key,
                      const std::vector<GplSpirvCacheEntry>& entries);
+};
+
+/// Zero-copy view into an indexed `gpl_spirv_cache.bin` entry.
+struct GplSpirvEntryRef {
+    u8 stage = GplSpirvCacheEntry::StageFragment;
+    bool sample_shading_enable = false;
+    bool has_spec_constants = false;
+    u64 pgm_hash = 0;
+    u64 stage_state_hash = 0;
+    u32 subgroup_size = 64;
+    std::array<u32, GplMaxSpecConstants> spec_values{};
+    std::span<const u32> spirv{};
+};
+
+/// Offset-indexed / mmap reader for `gpl_spirv_cache.bin` (and optional `gpl_spirv_runtime.bin`).
+/// Keeps only a compact metadata index in heap RAM (~1-2 MiB) instead of loading all SPIR-V
+/// payloads into memory. Thread-safe for concurrent O(1) lookups.
+class GplSpirvIndexedCache {
+public:
+    GplSpirvIndexedCache() = default;
+    ~GplSpirvIndexedCache();
+
+    GplSpirvIndexedCache(const GplSpirvIndexedCache&) = delete;
+    GplSpirvIndexedCache& operator=(const GplSpirvIndexedCache&) = delete;
+
+    [[nodiscard]] static GplSpirvIndexedCache& Global();
+
+    [[nodiscard]] bool Open(const std::filesystem::path& path, const GplStateCacheKey& expected_key,
+                            bool use_mmap = true);
+    [[nodiscard]] bool AppendFile(const std::filesystem::path& path,
+                                  const GplStateCacheKey& expected_key, bool use_mmap = true);
+    void Close() noexcept;
+
+    [[nodiscard]] bool IsOpen() const noexcept;
+    [[nodiscard]] bool IsMapped() const noexcept;
+    [[nodiscard]] size_t EntryCount() const noexcept;
+
+    [[nodiscard]] bool Lookup(u8 stage, u64 pgm_hash, u64 stage_state_hash, u32 subgroup_size,
+                              GplSpirvEntryRef& out_ref, std::vector<u32>& scratch_spirv) const;
+
+    [[nodiscard]] bool ReadAt(size_t index, GplSpirvEntryRef& out_ref,
+                              std::vector<u32>& scratch_spirv) const;
+
+private:
+    struct MappedFile {
+        int fd = -1;
+        std::filesystem::path path{};
+        const u8* mapped_ptr = nullptr;
+        size_t mapped_size = 0;
+        u64 file_size = 0;
+    };
+
+    struct IndexedRecord {
+        u64 pgm_hash = 0;
+        u64 stage_state_hash = 0;
+        u64 spirv_offset = 0;
+        u32 spirv_bytes = 0;
+        u32 subgroup_size = 64;
+        u16 file_index = 0;
+        u8 stage = 0;
+        u8 sample_shading_enable = 0;
+        u8 has_spec_constants = 0;
+        u8 spec_count = 0;
+        std::array<u32, GplMaxSpecConstants> spec_values{};
+    };
+
+    struct LookupKey {
+        u64 pgm_hash = 0;
+        u64 stage_state_hash = 0;
+        u32 subgroup_size = 0;
+        u8 stage = 0;
+
+        bool operator==(const LookupKey&) const noexcept = default;
+    };
+
+    struct LookupKeyHash {
+        size_t operator()(const LookupKey& k) const noexcept {
+            u64 h = k.pgm_hash;
+            h ^= k.stage_state_hash + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= (u64(k.subgroup_size) << 8) | k.stage;
+            return static_cast<size_t>(h);
+        }
+    };
+
+    bool AppendFileLocked(const std::filesystem::path& path, const GplStateCacheKey& expected_key,
+                          bool use_mmap);
+    bool ReadAtLocked(size_t index, GplSpirvEntryRef& out_ref,
+                      std::vector<u32>& scratch_spirv) const;
+    static bool ReadBytesAt(const MappedFile& file, u64 offset, void* dst, size_t size) noexcept;
+    static void CloseFile(MappedFile& file) noexcept;
+
+    mutable std::shared_mutex mutex_{};
+    bool open_ = false;
+    std::vector<MappedFile> files_{};
+    std::vector<IndexedRecord> records_{};
+    std::unordered_map<LookupKey, size_t, LookupKeyHash> index_{};
 };
 
 } // namespace Vulkan::ShaderV2
