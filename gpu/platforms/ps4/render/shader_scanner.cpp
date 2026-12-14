@@ -20,6 +20,9 @@
 #ifndef _WIN32
 #include <sys/resource.h>
 #endif
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 #include "platform/ps4_core_api.h"
 #include "platform/ps4_host_bridge.h"
@@ -810,6 +813,11 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                 g_diag_precompile_completed.store(true, std::memory_order_release);
             }
             g_diag_precompile_in_progress.fetch_sub(1u, std::memory_order_acq_rel);
+#ifdef __GLIBC__
+            if (bb_env_off("BB_PRECOMPILE_HEAP_TRIM") == 0) {
+                (void)malloc_trim(0);
+            }
+#endif
         }
     } active_guard(options.show_ui, stats);
 
@@ -2383,6 +2391,12 @@ void ShaderScanner::WarmStageLibraries(const PrecompileOptions& options,
     for (auto& w : workers) {
         w.join();
     }
+    std::vector<SpirvCacheItem>().swap(items);
+#ifdef __GLIBC__
+    if (bb_env_off("BB_PRECOMPILE_HEAP_TRIM") == 0) {
+        (void)malloc_trim(0);
+    }
+#endif
 }
 
 bool ShaderScanner::HasCompletedPrecompile() noexcept {
