@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (715)
+## Tuning (716)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -623,6 +623,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_TEX_STATE_FAST` | =1: a texture set bound again skips transitions of images already wholly in the sampled state |
 | `BB_TILE_BIND_VRAM` | =0: tiled data read in place over the bus instead of from a VRAM copy |
 | `BB_TIMELINE_POLL_US` | =N (default 50): timeline semaphore poll interval |
+| `BB_UI_KEEP_DISPLAY_REDIRECT` | =0/1 (default 1): keep UI-only display redirect across frames without UI redraws until guest draws to a non-display target or starts a scene; =0 resets display_redirect every frame |
 | `BB_UNIFIED_MEMORY` | =1 / 0: treat the GPU as unified memory or not (over the device type) |
 | `BB_V2_ACCESS_WORDS` | =1 (default 0): a multi-dword buffer or scalar load/store of the plain V# path addresses its words with one dword index plus the word offset (index+i, the old translator's form) instead of shifting a byte address per word ((address+4i)>>2); the driver then sees adjacent dwords and widens them into one buffer_load_dwordx4 / buffer_store_dwordx4 instead of four dword accesses, and the module carries one byte-to-dword conversion per access instead of one per word. Values are the same bits as before for the dword-aligned accesses the instruction set defines; an unaligned multi-dword access (not defined by the hardware) reads the dword index's words, as the old translator did. The page-table and Set 2 readers keep their per-word bounds checks |
 | `BB_V2_AUTO_WAVE32` | =1 (default 0, with BB_SHADER_V2=on): compile and run v2 modules and pipelines with a 32-lane subgroup (Wave32) on stages where the driver supports requiredSubgroupSize=32 when static IR/plan analysis proves the program has no 64-lane dependencies; wave-dependent shaders stay on Wave64 |

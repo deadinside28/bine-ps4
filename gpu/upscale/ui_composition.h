@@ -62,4 +62,51 @@ inline uint32_t EdgeParam(float edge_x, float edge_y, bool y_down) {
     return std::max(2u, q(edge_x, 65535.0f) << 16 | q(edge_y, 32767.0f) << 1) | (y_down ? 1u : 0u);
 }
 
+// Tracks whether the off-screen UI image still holds the latest UI across frames where the guest
+// only re-presents its display buffer without redrawing UI (e.g., title/menu idle loops).
+struct PersistentRedirect {
+    bool ui_image_valid = false;
+    bool ui_color_drawn_without_redirect = false;
+
+    constexpr void OnUiPhase() noexcept {
+        ui_image_valid = true;
+        ui_color_drawn_without_redirect = false;
+    }
+
+    constexpr void OnSceneStart() noexcept {
+        ui_image_valid = false;
+        ui_color_drawn_without_redirect = false;
+    }
+
+    constexpr void OnNonDisplayTarget(bool same_ui_color) noexcept {
+        if (same_ui_color) {
+            ui_color_drawn_without_redirect = true;
+        } else {
+            ui_image_valid = false;
+            ui_color_drawn_without_redirect = false;
+        }
+    }
+
+    [[nodiscard]] constexpr bool CanPreserveUiImage(bool keep_redirect, bool same_ui_color,
+                                                    bool has_scene_depth,
+                                                    bool ui_resources_match) const noexcept {
+        return keep_redirect && ui_image_valid && same_ui_color && !has_scene_depth &&
+               ui_resources_match;
+    }
+
+    // Returns the new display_redirect for the frame's display pass.
+    constexpr bool OnFrameStart(bool keep_redirect, bool ui_phase, bool scaled,
+                              bool output_changed, bool has_ui_image) noexcept {
+        if (!keep_redirect) {
+            return ui_phase;
+        }
+        if (ui_phase) {
+            OnUiPhase();
+        } else if (!scaled || output_changed || !has_ui_image || ui_color_drawn_without_redirect) {
+            OnSceneStart();
+        }
+        return ui_image_valid;
+    }
+};
+
 } // namespace Vulkan::UiComposition

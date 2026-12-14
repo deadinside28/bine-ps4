@@ -2367,6 +2367,7 @@ bool TemporalUpscaler::ReactiveOn() const {
 
 void TemporalUpscaler::OnSceneColor(VideoCore::ImageId color) {
     scene_color = color;
+    ui_redirect.OnSceneStart();
     scene_color_address.store(texture_cache.GetImage(color).info.guest_address,
                               std::memory_order_relaxed);
 }
@@ -2579,7 +2580,9 @@ bool TemporalUpscaler::OnFrameStart() {
     dispatched_last_frame = false;
     if (ui_trace_on) ui_trace.clear();
 
-    display_redirect = ui_phase;
+    static const bool keep_display_redirect = !bb_env_off("BB_UI_KEEP_DISPLAY_REDIRECT");
+    display_redirect = ui_redirect.OnFrameStart(keep_display_redirect, ui_phase, Scaled(),
+                                                output_changed, static_cast<bool>(ui_image_handle_));
     ui_phase = false;
     done_this_frame = false;
     hdr_upscaled_this_frame = false;
@@ -2901,6 +2904,7 @@ void TemporalUpscaler::RunScaled() {
     if (ok) {
         dispatched_last_frame = true;
         ui_phase = true;
+        ui_redirect.OnUiPhase();
         hudless_taken = false;
         ui_color = ldr_target;
         ui_depth = camera_motion.Depth();
@@ -2973,6 +2977,20 @@ void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
 void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId depth_id) {
     if (!backend_) return;
     auto& color = texture_cache.GetImage(color_id);
+    static const bool keep_display_redirect = !bb_env_off("BB_UI_KEEP_DISPLAY_REDIRECT");
+    const bool ui_res_match = ui_image_handle_ && ui_width == target_width &&
+                              ui_height == target_height && ui_format == color.info.pixel_format;
+    if (ui_redirect.CanPreserveUiImage(keep_display_redirect, color_id == ui_color,
+                                         static_cast<bool>(camera_motion.Depth()), ui_res_match)) {
+        if (depth_id) {
+            PrepareUiDepth(depth_id);
+        }
+        done_this_frame = ui_phase = true;
+        ui_redirect.OnUiPhase();
+        ui_depth = depth_id;
+        SyncFastState();
+        return;
+    }
     const auto depth_format = depth_id ? texture_cache.GetImage(depth_id).info.pixel_format
                                        : vk::Format::eD32SfloatS8Uint;
     BineUpscalerUiOnlyDesc ud{};
@@ -3024,6 +3042,7 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
     }
     Api()->upscaler_run_ui_only(backend_, &ud);
     done_this_frame = ui_phase = true;
+    ui_redirect.OnUiPhase();
     ui_color = color_id;
     ui_depth = depth_id;
     ui_width = target_width;
@@ -3150,6 +3169,7 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
     const VAddr address = image.info.guest_address;
     if (!FrameCapture::IsDisplayBuffer(address)) {
         display_redirect = false;
+        ui_redirect.OnNonDisplayTarget(color == ui_color);
         SyncFastState();
         return false;
     }

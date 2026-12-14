@@ -15,6 +15,7 @@
 #include "shader/runtime_info.h"
 #include "textures/image.h"
 #include "textures/texture_cache.h"
+#include "upscale/ui_composition.h"
 #include "upscale/vk_camera_motion.h"
 #include "upscale/vk_object_motion.h"
 #include "upscale/vk_scene_resolution.h"
@@ -209,12 +210,58 @@ void TestSceneTargetsWithLiveVulkanIfAvailable() {
     s.object_motion = saved_obj;
 }
 
+void TestUiKeepDisplayRedirect() {
+    Vulkan::UiComposition::PersistentRedirect state{};
+
+    // Frame K: UI-only draw updates off-screen ui_image.
+    assert(!state.CanPreserveUiImage(true, true, false, true));
+    state.OnUiPhase();
+    assert(state.CanPreserveUiImage(true, true, false, true));
+
+    // Frame K+1: display pass uses redirect; OnDisplayPassEnd clears display_redirect afterwards.
+    assert(state.OnFrameStart(true, true, true, false, true));
+
+    // Frame K+2..N: idle title/menu loop only re-presents display buffer without UI redraws.
+    // display_redirect must stay active so DisplayPass reads ui_image instead of stale gray ui_color.
+    assert(state.OnFrameStart(true, false, true, false, true));
+    assert(state.OnFrameStart(true, false, true, false, true));
+
+    // Rollback (BB_UI_KEEP_DISPLAY_REDIRECT=0) clears display_redirect when ui_phase is false.
+    assert(!state.OnFrameStart(false, false, true, false, true));
+
+    // Subsequent UI-only overlay/text redraw on the same ui_color preserves existing background.
+    state.OnNonDisplayTarget(/*same_ui_color=*/true);
+    assert(state.CanPreserveUiImage(true, true, false, true));
+    state.OnUiPhase();
+    assert(state.OnFrameStart(true, true, true, false, true));
+
+    // Guest drawing into ui_color without entering UI phase invalidates ui_image at next frame.
+    state.OnNonDisplayTarget(/*same_ui_color=*/true);
+    assert(!state.OnFrameStart(true, false, true, false, true));
+
+    // Guest drawing into another non-display buffer or starting a 3D scene invalidates immediately.
+    state.OnUiPhase();
+    state.OnNonDisplayTarget(/*same_ui_color=*/false);
+    assert(!state.OnFrameStart(true, false, true, false, true));
+
+    state.OnUiPhase();
+    state.OnSceneStart();
+    assert(!state.OnFrameStart(true, false, true, false, true));
+
+    // Leaving scaled mode or changing output resolution also invalidates.
+    state.OnUiPhase();
+    assert(!state.OnFrameStart(true, false, /*scaled=*/false, false, true));
+    state.OnUiPhase();
+    assert(!state.OnFrameStart(true, false, true, /*output_changed=*/true, true));
+}
+
 } // namespace
 
 int main() {
     TestSceneTargetsNullGuards();
     TestUpscalerModeSettingsAndPresets();
     TestSceneTargetsWithLiveVulkanIfAvailable();
+    TestUiKeepDisplayRedirect();
     std::printf("test_upscale_adapter: all tests passed\n");
     return 0;
 }

@@ -1095,6 +1095,7 @@ BB_ENV(BB_TRACE_VERTEX_DATA, DEBUG, "set (with BB_TRACE_SHADER): the stream byte
 BB_ENV(BB_TROPHY_TEST, DEBUG, "=id: that trophy's announcement once, nothing recorded")
 BB_ENV(BB_UI_DRAWS, DEBUG, "=file: while it exists, one frame's UI draws (another aspect ratio, or the upscaler's UI phase) logged with their targets, stencil, blend, clip rects and redirection")
 BB_ENV(BB_UI_DRAWS_PS, DEBUG, "=hex pixel shader hash: BB_UI_DRAWS also dumps that shader's draws' vertex streams, first constant buffer and indices")
+BB_ENV(BB_UI_KEEP_DISPLAY_REDIRECT, TUNING, "=0|1 (default 1): keep UI-only display redirect across frames without UI redraws until guest draws to a non-display target or starts a scene; =0 resets display_redirect every frame")
 BB_ENV(BB_UI_TEXTURE_LOG, DEBUG, "=file: when it appears, the textures the UI binds over the next 2 s")
 BB_ENV(BB_UI_TRACE, DEBUG, "set: draws of frames that ended without the output-size UI")
 BB_ENV(BB_UI_TRIGGER_VS, DEBUG, "=hex hash: the vertex shader that starts the UI phase")
