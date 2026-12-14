@@ -822,11 +822,38 @@ static inline void bine_gpu_bindless_config_init(BineGpuBindlessConfig *cfg) {
 typedef void (*BineGpuPipelineCacheLockFn)(void *user_data, int32_t exclusive);
 typedef void (*BineGpuPipelineCacheUnlockFn)(void *user_data, int32_t exclusive);
 
+#ifndef BINE_VK_FEAT_DYNAMIC_POLYGON_MODE
+#define BINE_VK_FEAT_DYNAMIC_POLYGON_MODE (1ull << 46)
+#endif
+#ifndef BINE_VK_FEAT_DYNAMIC_PROVOKING_VERTEX
+#define BINE_VK_FEAT_DYNAMIC_PROVOKING_VERTEX (1ull << 47)
+#endif
+
+typedef enum BineGpuGplConfigFlags {
+    BINE_GPU_GPL_CONFIG_NONE = 0u,
+    BINE_GPU_GPL_CONFIG_STATICS_EXT = (1u << 0),
+    BINE_GPU_GPL_CONFIG_EDS3_PRE_RASTER = (1u << 1),
+    BINE_GPU_GPL_CONFIG_FS_DYNAMIC_SPEC = (1u << 2)
+} BineGpuGplConfigFlags;
+
+typedef enum BineGpuGplCacheHeaderFlags {
+    BINE_GPU_GPL_CACHE_FLAG_NONE = 0u,
+    BINE_GPU_GPL_CACHE_FLAG_DYNAMIC_TOPOLOGY = (1u << 0),
+    BINE_GPU_GPL_CACHE_FLAG_EDS3_PRE_RASTER = (1u << 1),
+    BINE_GPU_GPL_CACHE_FLAG_FS_DYNAMIC_SPEC = (1u << 2)
+} BineGpuGplCacheHeaderFlags;
+
+#define BINE_GPU_GPL_CANONICAL_POLYGON_MODE 0u
+#define BINE_GPU_GPL_CANONICAL_PROVOKING_VERTEX 0u
+#define BINE_GPU_GPL_CANONICAL_NEG_ONE_TO_ONE 0u
+#define BINE_GPU_GPL_CANONICAL_DEPTH_CLIP_ENABLE 1u
+#define BINE_GPU_GPL_CANONICAL_DEPTH_CLAMP_ENABLE 0u
+
 typedef struct BineGpuGplConfig {
     uint32_t struct_size;
     uint32_t abi_version;
     uint32_t retain_lto;
-    uint32_t statics_ext_enabled;
+    uint32_t statics_ext_enabled; /* BineGpuGplConfigFlags */
     BINE_PTR_FIELD(BineGpuPipelineCacheLockFn, lock_pipeline_cache_fn);
     BINE_PTR_FIELD(BineGpuPipelineCacheUnlockFn, unlock_pipeline_cache_fn);
     BINE_PTR_FIELD(BineGpuRenderStatBumpFn, on_stat_fn);
@@ -846,11 +873,29 @@ static inline void bine_gpu_gpl_config_init(BineGpuGplConfig *cfg) {
     cfg->retain_lto = 1u;
 }
 
+static inline void bine_gpu_gpl_config_set_eds3_pre_raster(BineGpuGplConfig *cfg, int32_t on) {
+    if (cfg == NULL) {
+        return;
+    }
+    if (on != 0) {
+        cfg->statics_ext_enabled |= (uint32_t)BINE_GPU_GPL_CONFIG_EDS3_PRE_RASTER;
+    } else {
+        cfg->statics_ext_enabled &= ~(uint32_t)BINE_GPU_GPL_CONFIG_EDS3_PRE_RASTER;
+    }
+}
+
+static inline int32_t bine_gpu_gpl_config_eds3_pre_raster_enabled(const BineGpuGplConfig *cfg) {
+    return (cfg != NULL &&
+            (cfg->statics_ext_enabled & (uint32_t)BINE_GPU_GPL_CONFIG_EDS3_PRE_RASTER) != 0u)
+               ? 1
+               : 0;
+}
+
 typedef struct BineGpuGplCacheKey {
     uint32_t struct_size;
     uint32_t abi_version;
     uint32_t v2_module_version;
-    uint32_t header_flags; /* bit 0: dynamic_topology_enabled */
+    uint32_t header_flags; /* BineGpuGplCacheHeaderFlags */
     uint64_t translator_hash;
     uint64_t ready_flags;
     uint64_t game_scan_fingerprint;
@@ -919,7 +964,18 @@ static inline void bine_gpu_gpl_pre_raster_key_init(BineGpuGplPreRasterKey *k) {
     bine_base_zero(k, sizeof(*k));
     k->struct_size = (uint32_t)sizeof(*k);
     k->abi_version = BINE_GPU_RENDER_ABI_VERSION;
-    k->depth_clip_enable = 1u;
+    k->depth_clip_enable = BINE_GPU_GPL_CANONICAL_DEPTH_CLIP_ENABLE;
+}
+
+static inline void bine_gpu_gpl_pre_raster_key_normalize_eds3(BineGpuGplPreRasterKey *k) {
+    if (k == NULL) {
+        return;
+    }
+    k->polygon_mode = BINE_GPU_GPL_CANONICAL_POLYGON_MODE;
+    k->provoking_vertex = BINE_GPU_GPL_CANONICAL_PROVOKING_VERTEX;
+    k->negative_one_to_one = (uint8_t)BINE_GPU_GPL_CANONICAL_NEG_ONE_TO_ONE;
+    k->depth_clip_enable = (uint8_t)BINE_GPU_GPL_CANONICAL_DEPTH_CLIP_ENABLE;
+    k->depth_clamp_enable = (uint8_t)BINE_GPU_GPL_CANONICAL_DEPTH_CLAMP_ENABLE;
 }
 
 typedef struct BineGpuGplPreRasterDesc {
@@ -970,6 +1026,14 @@ static inline void bine_gpu_gpl_fragment_shader_key_init(BineGpuGplFragmentShade
     k->struct_size = (uint32_t)sizeof(*k);
     k->abi_version = BINE_GPU_RENDER_ABI_VERSION;
     k->rasterization_samples = 1u;
+}
+
+static inline void bine_gpu_gpl_fragment_shader_key_clear_spec(BineGpuGplFragmentShaderKey *k) {
+    if (k == NULL) {
+        return;
+    }
+    k->color_spec_hash = 0u;
+    k->has_spec_constants = 0u;
 }
 
 typedef struct BineGpuGplFragmentShaderDesc {

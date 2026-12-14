@@ -1079,7 +1079,10 @@ typedef struct BineShaderUpscaleHints {
     uint8_t vs_role;
     uint8_t ps_class;
     uint8_t screen_sampling;
-    uint8_t reserved[5];
+    uint8_t mrt_color_mask;
+    uint8_t mrt_normal_mask;
+    uint8_t mrt_depth_vel_mask;
+    uint8_t reserved[2];
     uint64_t surface_uv_mask[2];
     uint64_t sampler_surface_mask[2];
 } BineShaderUpscaleHints;
@@ -1816,6 +1819,17 @@ typedef void (*BineSpvEmitAuxTessFn)(uint8_t aux_kind, const uint32_t *param_loc
 typedef void (*BineSpvEmitDiscardFn)(const uint8_t *locations, const uint8_t *components,
                                      uint32_t count, BineSpvWordsSinkFn spirv_sink,
                                      void *spirv_ctx);
+typedef int (*BineAnalyzeWave64Fn)(const BineShaderIrOpaque *ir, uint8_t stage,
+                                   uint32_t flags, uint32_t swizzle_nodes,
+                                   uint32_t gds_uses, uint32_t shared_uses,
+                                   uint32_t export_nodes);
+
+/* Flags for `BineAnalyzeWave64Fn`. */
+enum BineWavePlanFlags {
+    BINE_WAVE_PLAN_ALLOW_LOCAL_MASKS = 1u << 0,
+    BINE_WAVE_PLAN_SELECTIVE_FRAG_FLOOR = 1u << 1,
+    BINE_WAVE_PLAN_TESS_LDS_SAFE = 1u << 2
+};
 
 /* Complete C99 API exposed by `bine_shader_core` (`bine_shader_core_get_api`). */
 typedef struct BineShaderCoreApi {
@@ -1905,6 +1919,7 @@ typedef struct BineShaderCoreApi {
     BINE_PTR_FIELD(BineSpvEmitFn, spv_emit);
     BINE_PTR_FIELD(BineSpvEmitAuxTessFn, spv_emit_aux_tess);
     BINE_PTR_FIELD(BineSpvEmitDiscardFn, spv_emit_discard_fragment);
+    BINE_PTR_FIELD(BineAnalyzeWave64Fn, analyze_wave64);
 } BineShaderCoreApi;
 
 BINE_STATIC_ASSERT(sizeof(BineShaderCoreApi) % 8u == 0u,

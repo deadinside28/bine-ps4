@@ -618,7 +618,8 @@ BINE_STATIC_ASSERT(sizeof(BineObjectMotionTargetOut) == 40u,
 enum {
     BINE_SCENE_IMAGE_IS_DEPTH   = 1u << 0,
     BINE_SCENE_IMAGE_IS_BLOCK   = 1u << 1,
-    BINE_SCENE_IMAGE_HAS_PROXY  = 1u << 2
+    BINE_SCENE_IMAGE_HAS_PROXY  = 1u << 2,
+    BINE_SCENE_IMAGE_NO_TRANSIT = 1u << 3
 };
 
 typedef struct BineSceneNativeImageDesc {
