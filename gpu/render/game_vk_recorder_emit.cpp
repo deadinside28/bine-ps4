@@ -798,10 +798,8 @@ bool BeginSecondary(GameThreadCtx& ctx) noexcept {
                     ctx.build.has_last_index = false;
                     ctx.build.last_emitted_draw_id = ~0u;
                     ctx.build.multi_draw.Reset();
-                    if (bs_vbib_fast) {
-                        ctx.build.has_last_vertex_input = false;
-                        ctx.build.last_vb_count = 0;
-                    }
+                    ctx.build.has_last_vertex_input = false;
+                    ctx.build.last_vb_count = 0;
                     ctx.build.primary_stream = pstream;
                     ctx.build.cmdbuf = pcmd;
                     return true;
@@ -890,12 +888,18 @@ bool BeginSecondary(GameThreadCtx& ctx) noexcept {
     ctx.build.has_last_index = false;
     ctx.build.last_emitted_draw_id = ~0u;
     ctx.build.multi_draw.Reset();
-    if (bs_vbib_fast) {
-        ctx.build.has_last_vertex_input = false;
-        ctx.build.last_vb_count = 0;
-    }
+    ctx.build.has_last_vertex_input = false;
+    ctx.build.last_vb_count = 0;
     ctx.build.cmdbuf = cmd;
     return true;
+}
+
+inline bool TrappedStampHolds(u64 stamp, VAddr va, u64 size) noexcept {
+    static const bool strict = !bb_env_off("BB_D1_TRAPPED_STAMP_FIX");
+    if (strict && (stamp & BbMem::ChunkEpoch::GlobalFlag) != 0) {
+        return false;
+    }
+    return BbMem::ChunkEpoch::StampHolds(stamp, va, size);
 }
 
 bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_addr,
@@ -1346,8 +1350,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                 srt_holds_fp = true;
                 for (u32 k = 0; k < fp.srt_root_count; ++k) {
                     if (fp.srt_roots[k] != 0 &&
-                        !BbMem::ChunkEpoch::StampHolds(fp.srt_epochs[k], fp.srt_roots[k],
-                                                       fp.srt_sizes[k])) {
+                        !TrappedStampHolds(fp.srt_epochs[k], fp.srt_roots[k], fp.srt_sizes[k])) {
                         srt_holds_fp = false;
                         break;
                     }
@@ -1357,8 +1360,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             if (ctx.build.has_last_resolved_hw_vb) {
                 for (u32 k = 0; k < ctx.build.last_resolved_hw_vb_table_count; ++k) {
                     const auto& ts = ctx.build.last_resolved_hw_vb_tables[k];
-                    if (ts.va != 0 &&
-                        !BbMem::ChunkEpoch::StampHolds(ts.stamp, ts.va, ts.bytes)) {
+                    if (ts.va != 0 && !TrappedStampHolds(ts.stamp, ts.va, ts.bytes)) {
                         fetch_tables_hold_fp = false;
                         break;
                     }
@@ -1645,8 +1647,8 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         srt_fast_ok = true;
                         for (u32 k = 0; k < tok.srt_root_count; ++k) {
                             if (tok.srt_roots[k] != 0 &&
-                                !BbMem::ChunkEpoch::StampHolds(
-                                    tok.srt_epochs[k], tok.srt_roots[k], tok.srt_sizes[k])) {
+                                !TrappedStampHolds(tok.srt_epochs[k], tok.srt_roots[k],
+                                                   tok.srt_sizes[k])) {
                                 srt_fast_ok = false;
                                 break;
                             }
@@ -1726,8 +1728,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                         if (sc.roots[k] != srt_extracted.roots[k] ||
                             sc.sizes[k] != srt_extracted.sizes[k] ||
                             (sc.roots[k] != 0 &&
-                             !BbMem::ChunkEpoch::StampHolds(sc.epochs[k], sc.roots[k],
-                                                            sc.sizes[k]))) {
+                             !TrappedStampHolds(sc.epochs[k], sc.roots[k], sc.sizes[k]))) {
                             roots_match = false;
                             break;
                         }
@@ -2754,8 +2755,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             bool tables_hold = true;
             for (u32 k = 0; k < ctx.build.last_resolved_hw_vb_table_count; ++k) {
                 const auto& ts = ctx.build.last_resolved_hw_vb_tables[k];
-                if (ts.va != 0 &&
-                    !BbMem::ChunkEpoch::StampHolds(ts.stamp, ts.va, ts.bytes)) {
+                if (ts.va != 0 && !TrappedStampHolds(ts.stamp, ts.va, ts.bytes)) {
                     tables_hold = false;
                     break;
                 }

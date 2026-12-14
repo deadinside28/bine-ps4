@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (705)
+## Tuning (706)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -182,6 +182,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CP_FAST_LOOP_OPT` | =0/1 (default 1): hoist process-constant GameVkDirect/shadow/verify checks out of the inner PM4 packet loops in RunFastPackets and RunGraphics and skip RunCommands when the command queue is empty; =0 restores per-packet checks |
 | `BB_CP_RUSAGE_INTERVAL_US` | =us (default 50000 on PC, 500000 with BB_CPU_DECK_OPT=1): minimum interval in microseconds between CP getrusage(RUSAGE_THREAD) samples when BB_FRAME_STATS=1; =0 samples on every guest submission |
 | `BB_D1_GBUFFER_PROXIES` | =0/1 (default 1): admit >=5-MRT G-buffer writers, non-image draws, and post-upscale UI-phase spans onto V2Ready and GameVkDirect D1 when SceneTargets::Reduced() is active while keeping <5-MRT proxy-sampling scene passes on the inline SampleProxy path in the translation layer; =0 restores the whole-scene reduced fallback |
+| `BB_D1_TRAPPED_STAMP_FIX` | =0/1 (default 1): reject BbMem::ChunkEpoch::GlobalFlag (untrapped CPU-hot pages) in D1 recorder SRT and V# table stamp reuse checks (dirty_fastpath, last_draw_token, SrtMaterialCache, and skip_hw_vb_rebind) so direct guest stores to untrapped per-frame descriptor rings are never mistaken for unchanged tables; =0 restores legacy StampHolds check |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
 | `BB_DEDUP_SET0` | =1 (default 0): compare non-empty set-0 push descriptor writes against the previous draw in the same render pass |
