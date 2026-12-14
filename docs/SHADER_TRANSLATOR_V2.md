@@ -2,7 +2,7 @@
 
 > **Russian version:** [SHADER_TRANSLATOR_V2.ru.md](SHADER_TRANSLATOR_V2.ru.md) | **Related docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [ZERO_CP_PLAN.md](ZERO_CP_PLAN.md) · [GAMES_INFAMOUS.md](GAMES_INFAMOUS.md)
 
-Shader Translator V2 translates PlayStation 4 GFX7 (AMD Sea Islands / Bonaire-class GCN) binaries into Vulkan SPIR-V 1.3 modules. Across *inFAMOUS: Second Son* (`10,374` scanned programs) and *Bloodborne*, V2 compiles **100% valid SPIR-V** at both `subgroup_size = 64` (Wave64) and `subgroup_size = 32` (Wave32 / split-wave) with **`0` `spirv-val` errors**.
+Shader Translator V2 is the **sole shader translator** in `bine-ps4` (the legacy V1 translator has been completely removed). It translates PlayStation 4 GFX7 (AMD Sea Islands / Bonaire-class GCN) binaries into Vulkan SPIR-V 1.3 modules. Across *inFAMOUS: Second Son* (`10,374` scanned programs) and *Bloodborne*, V2 compiles **100% valid SPIR-V** at both `subgroup_size = 64` (Wave64) and `subgroup_size = 32` (Wave32 / split-wave) with **`0` `spirv-val` errors**.
 
 ---
 
@@ -149,40 +149,49 @@ To drive steady-state draw recording down to sub-microsecond cache hits, V2 laye
 - **`Vulkan::ShaderV2::ShaderScanner`** (`gpu/platforms/ps4/render/shader_scanner.h`, `gpu/platforms/ps4/render/shader_scanner.cpp`): Scans game archives (`.psarc`, `.ttdat`, unpacked `/app0` files via `gpu/platforms/ps4/render/shader_scan.cpp`) at startup across `BB_IMPORT_THREADS` worker threads to discover every embedded `OrbShdr` GCN binary before gameplay begins.
 - **Recipe-Free `StageInfo` Synthesis (`gpu/platforms/ps4/render/v2_stage_synth.h`, `gpu/platforms/ps4/render/v2_stage_synth.cpp`)**: Synthesizes canonical `VertexStageInfo`, `FragmentStageInfo`, and `ComputeInfo` directly from `GcnV2::FrontEnd` IR (`VINTRP` attributes, barycentric VGPRs, `S_SWAPPC_B64` vertex fetch groups, Cube/3D `MIMG` dimensions, and 56-dword identity `ABGR_32` MRT specialization constants) without requiring pre-bundled `shader_recipes.bin`.
 
-### 4.2 Four Persistent Disk Caches (`user/cache/<serial>/`)
+### 4.2 Persistent Disk Caches (`user/cache/<serial>/`) & Fossilize-Style Warm-and-Destroy
 
-All four cache files are invalidated automatically via **`BineGpuGplCacheKey`** (`gpu/render/gpl_cache_key.h`, `include/bine/gpu_render_abi.h`), which hashes the V2 translator fingerprint, driver `pipelineCacheUUID`, vendor/device IDs, subgroup size, and active `V2Ready` ABI flags:
+All cache files are invalidated automatically via **`BineGpuGplCacheKey`** (`gpu/render/gpl_cache_key.h`, `include/bine/gpu_render_abi.h`), which hashes the V2 translator fingerprint, driver `pipelineCacheUUID`, vendor/device IDs, subgroup size, and active `V2Ready` ABI flags:
 
 | Disk Cache (`user/cache/<serial>/`) | Manager Implementation | Stored Payload & Purpose |
 |---|---|---|
-| `gpl_spirv_cache.bin` | `gpu/render/gpl_spirv_cache.cpp` (`bine` `gpu/render/gpl_spirv_cache.cpp`) | Precompiled canonical + state-specialized VS/PS/CS SPIR-V modules produced by `ShaderScanner::RunStartupPrecompile`, turning cold **+86 s** (*Bloodborne*) / **+73 s** (*inFAMOUS*) startups into **+50 s** / **+26 s** warm starts. |
+| `gpl_spirv_cache.bin` | `GplSpirvIndexedCache` (`gpu/platforms/ps4/render/gpl_spirv_indexed_cache.cpp`) & `gpu/render/gpl_spirv_cache.cpp` | Precompiled canonical + state-specialized VS/PS/CS SPIR-V modules produced by `ShaderScanner::RunStartupPrecompile`. Opened via read-only `mmap` with a compact offset index (`BB_GPL_SPIRV_MMAP=1` default) for ~0.4 s warm index load and ~3.5 GB 3D RSS. |
+| `gpl_driver_warmed.bin` | `ShaderScanner` (`gpu/platforms/ps4/render/shader_scanner.cpp`) | Marker written after `WarmPreRasterAndDestroy` / `WarmFragmentShaderAndDestroy` (`BB_GPL_FOSSILIZE_CACHE=1` default) warm all stage libraries into `DriverPcache` and destroy their `VkPipeline` handles. On warm starts, startup skips stage-library creation and builds missing stage libraries on demand. |
+| `gpl_semantics.bin` | `ShaderScanner` (`gpu/platforms/ps4/render/shader_scanner.cpp`) | Persists semantic-ID interpolant location mappings when `BB_V2_SEMANTIC_LOCATIONS=1`. |
 | `gpl_spirv_runtime.bin` | `gpu/render/gpl_spirv_cache.cpp` | Append-only journal of new SPIR-V stage variants encountered at runtime (merged into warm startup loading on subsequent runs). |
-| `gpl_states.bin` | `gpu/platforms/ps4/render/gpl_state_cache.cpp` | Observed non-canonical `VertexStageInfo`, `FragmentStageInfo`, `ComputeInfo`, and MRT color specialization constant tuples serialized via `gpu/platforms/ps4/render/stage_info_serdes.h`. |
-| `gpl_pipelines.bin` | `gpu/render/gpl_pipeline_cache.cpp` (`bine` `gpu/render/gpl_pipeline_cache.cpp`) | Observed 4-part `GplFullPipelineKey` tuples (`VI + PreRaster + FS + FO`) replayed on warm startup to pre-link monolithic LTO `VkPipeline` objects into the driver `VkPipelineCache`. |
+| `gpl_states.bin` | `gpu/platforms/ps4/render/gpl_state_cache.cpp` | Observed non-canonical `VertexStageInfo`, `FragmentStageInfo`, `ComputeInfo`, and stage pairing tuples serialized via `gpu/platforms/ps4/render/stage_info_serdes.h`. |
+| `gpl_pipelines.bin` | `gpu/render/gpl_pipeline_cache.cpp` (`bine` `gpu/render/gpl_pipeline_cache.cpp`) | Observed 4-part `GplFullPipelineKey` tuples (`VI + PreRaster + FS + FO`) replayed when pre-linking pipelines into the driver `VkPipelineCache`. |
 
-### 4.3 Four-Library GPL Architecture & Async LTO Relinking
+### 4.3 December 2026 SPIR-V & GPL Unification Milestones
+
+To minimize variant explosion, cold-start time, and steady-state RAM, V2 unifies shader variants across several default-on passes:
+
+- **Semantic-ID Interpolant Locations (`BB_V2_SEMANTIC_LOCATIONS=1` default)**: Requires `maxVertexOutputComponents >= 128 && maxFragmentInputComponents >= 128`. Maps PS4 `Param0..Param31` interpolant exports and FS inputs directly to Vulkan `Location = semantic_id` (0..31) instead of compacted/shifted export indices, eliminating the 24× shifted FS precompile variants (persisted in `gpl_semantics.bin`).
+- **Unified Single/Multistage FS (`BB_V2_READY_UNIFIED_FS_MULTISTAGE=1` default)**: Aligns `ReadyGpuMultiDrawRow` (`gpu/platforms/ps4/shader/abi_v2/ready_gpu_prep.h`) field offsets with `ReadyGpuDrawRow` and enables dynamic FS color spec for multistage draws so single-stage and multistage FS share identical SPIR-V and GPL stage libraries.
+- **Unified Image Specs (`BB_V2_UNIFIED_IMAGE_SPECS=1` default)**: Omits runtime `single_mip` (`BB_V2_GATHER_OPT`) specialization from v2/Ready image stage state hashes so 1 program serves all mip-level counts with 1 SPIR-V.
+- **Dynamic FS Color Spec (`BB_GPL_FS_DYNAMIC_SPEC=1` default)**: Replaces FragmentShader color-export specialization constants (`SpecId 0..55`) in Ready modules with dynamic push-constant / flat-row loads and zero `color_spec_hash` in `GplFragmentShaderKey`.
+- **Non-Ready GPL (`BB_GPL_NON_READY=1` default)**: Enables GPL stage libraries and `LinkFast` for non-Ready all-V2 pipelines while preserving static `color_spec` constants on non-Ready FS libraries.
+- **Opt-In Motion Variants (`BB_PRECOMPILE_MOTION_VARIANTS=0` default)**: `ShaderScanner` precompiles only `motion_vectors=false` by default; `motion_vectors=true` variants are built on demand or when opted in.
+
+### 4.4 Four-Library GPL Architecture & Opt-In LTO Relinking
 
 `Vulkan::GplManager` (`gpu/render/pipeline_gpl.h`, `gpu/render/pipeline_gpl.cpp`, backed across `include/bine/gpu_render_abi.h` by `bine` `gpu/render/pipeline_gpl.cpp`) partitions every graphics pipeline into the four standard Vulkan GPL libraries:
 1. **`VERTEX_INPUT_INTERFACE`** (`GplVertexInputKey`: topology, primitive restart, dynamic vertex input).
 2. **`PRE_RASTERIZATION_SHADERS`** (`GplPreRasterKey`: VS/GS/TCS/TES SPIR-V hashes, shared `V2Ready` `VkPipelineLayout`, polygon mode, provoking vertex, clip/clamp flags).
-3. **`FRAGMENT_SHADER`** (`GplFragmentShaderKey`: FS SPIR-V hash, MRT specialization constants hash, rasterization samples, sample shading).
+3. **`FRAGMENT_SHADER`** (`GplFragmentShaderKey`: FS SPIR-V hash, MRT specialization constants hash—zeroed under `BB_GPL_FS_DYNAMIC_SPEC=1`—rasterization samples, sample shading).
 4. **`FRAGMENT_OUTPUT_INTERFACE`** (`GplFragmentOutputKey`: attachment formats, sample counts, blend state hash).
 
 When a new draw combination appears at runtime:
 - **Synchronous Fast Link (`GplManager::LinkFast`)**: Links the 4 pre-built library handles on the spot in **~3–9 µs**, avoiding frame-time stalls.
-- **Asynchronous Background LTO (`GplManager::LinkOptimized`, `BB_GPL_LTO=1`)**: When `BB_GPL_LTO=1` is active, `GplManager` retains `VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT` on stage libraries and dispatches background worker tasks via `gpl_enqueue_lto_task` (`BineGpuRenderApi`). Once `LinkOptimized` finishes cross-stage driver optimization (`VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT`), `gpl_store_optimized` atomically publishes the optimized `VkPipeline` for subsequent draws while retiring the fast-linked handle after frame completion.
+- **Opt-In Asynchronous Background LTO (`GplManager::LinkOptimized`, `BB_GPL_LTO=0` default)**: `BB_GPL_LTO` defaults to `0` to avoid retaining LTO metadata and high memory overhead in GPL libraries. When opted in (`BB_GPL_LTO=1`), `GplManager` retains `VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT` and dispatches background worker tasks via `gpl_enqueue_lto_task` (`BineGpuRenderApi`) to link optimized monolithic pipelines (`VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT`).
 
 ---
 
 ## 5. Current Limitations & Entry Points for Contributors
 
-### 5.1 Moving Context-Dependent State Out of `stage_state_hash` (`PA_CL_UCP_0`..`PA_CL_UCP_5`)
+### 5.1 Dynamic User Clip Planes (`PA_CL_UCP_0`..`PA_CL_UCP_5`) — Resolved
 
-- **Problem**: `gpu/platforms/ps4/render/stage_state_hash.h` currently folds `VertexStageInfo::user_clip_plane_mask` and the six 4-float plane equations `VertexStageInfo::user_clip_planes`—populated from GCN context registers `PA_CL_UCP_0`..`PA_CL_UCP_5` (`PA_CL_UCP_0_X = 0xA16F`..`0xA186` in `gpu/gcn/regs.h`) and `PA_CL_CLIP_CNTL = 0xA204` (`user_clip_plane_enable`)—directly into the VS `stage_state_hash`. In `bine` (`gpu/shader/v2/spirv/spirv_interface.cpp`), those float literals are baked as SPIR-V constants into `gl_ClipDistance` dot-product stores. When a title updates `PA_CL_UCP_0` continuously as the camera moves (notably the **12.3k-draw bridge scene in *inFAMOUS: Second Son***), every new plane equation triggers a fresh VS SPIR-V translation and pipeline link storm.
-- **Solution Path**:
-  1. Hash only the 6-bit `user_clip_plane_mask` (or non-zero enable bit) in `gpu/platforms/ps4/render/stage_state_hash.h`, removing the 24 float plane coefficients from `stage_state_hash`.
-  2. Pass the 6 `vec4` plane equations (`96 B`) dynamically via the per-draw `V2Ready` flat row (`ReadyGpuDrawRow` / pass-params BDA block) and load them in `gpu/shader/v2/spirv/spirv_interface.cpp` when computing `gl_ClipDistance[plane]`.
-  3. Migrate remaining fixed pipeline state bits into `VK_EXT_extended_dynamic_state3` (`gpu/render/dynamic_state.h`) where supported by the host driver.
+- **Resolved (`BB_V2_DYNAMIC_USER_CLIP_PLANES=1` default)**: The six PS4 user clip-plane equations (`PA_CL_UCP_0`..`PA_CL_UCP_5`) are now loaded dynamically from per-draw data (`ReadyGpuDrawRow` / `ReadyGpuMultiDrawRow` `clip_planes`), while the vertex module key retains only the enable mask. This eliminated the *inFAMOUS: Second Son* bridge compile storm. Set `BB_V2_DYNAMIC_USER_CLIP_PLANES=0` only to restore legacy constant-baked behavior.
 
 ### 5.2 Reducing Remaining `plan_dynamic` Rejections
 

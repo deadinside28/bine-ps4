@@ -4,16 +4,24 @@
 
 ## Documentation Index
 
-- **[System Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Three-repository C99 ABI isolation, Orbis ELF/SELF loader, lock-free `memfd` write-traps, `42/42` HLE `libGnm`, D1 / R2 / Zero-CP direct Vulkan pipeline, and December 2026 benchmarks.
-- **[Shader Translator V2 (`docs/SHADER_TRANSLATOR_V2.md`)](docs/SHADER_TRANSLATOR_V2.md)** — `GCN → V2 IR → SPIR-V` compiler split, `V2Ready` Set 1/Set 2/BDA layout, 4-cache `VK_EXT_graphics_pipeline_library` (GPL) precompiler, and open contributor bottlenecks (`PA_CL_UCP_0`, `plan_dynamic`, `sampler:vgpr`).
-- **[inFAMOUS: Second Son Status (`docs/GAMES_INFAMOUS.md`)](docs/GAMES_INFAMOUS.md)** — Subsystem audit, tunnel vs. bridge telemetry, and prioritized optimization targets.
+- **[System Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Three-repository C99 ABI isolation, Orbis ELF/SELF loader, lock-free `memfd` write-traps, `42/42` HLE `libGnm`, D1 / R2 / Zero-CP direct Vulkan pipeline, Fossilize-style GPL cache, VRAM trimming, and live upscaler proxy sync.
+- **[Shader Translator V2 (`docs/SHADER_TRANSLATOR_V2.md`)](docs/SHADER_TRANSLATOR_V2.md)** — `GCN → V2 IR → SPIR-V` compiler split, `V2Ready` Set 1/Set 2/BDA layout, semantic interpolant locations, unified FS multistage, `VK_EXT_graphics_pipeline_library` (GPL) warm-and-destroy cache, and `mmap` SPIR-V index.
+- **[inFAMOUS: Second Son Status (`docs/GAMES_INFAMOUS.md`)](docs/GAMES_INFAMOUS.md)** — Subsystem audit, `PA_CL_UCP_0` & D1 `PREDISPATCH` fixes, tunnel vs. bridge telemetry, and optimization targets.
 - **[Zero-CP Design Plan (`docs/ZERO_CP_PLAN.md`)](docs/ZERO_CP_PLAN.md)** — Engineering roadmap and design invariants behind direct `libGnm`-to-Vulkan submission assembly.
+- **[Known Issues (`docs/KNOWN_ISSUES.md`)](docs/KNOWN_ISSUES.md)** — Current open limitations, cold-start shader scan behavior, and resolved issues log.
+- **[Adding a Game or SDK Module (`docs/ADDING_A_GAME_OR_SDK.md`)](docs/ADDING_A_GAME_OR_SDK.md)** — How to add game profiles, patches, and HLE `libSce*` modules.
+- **[Experiments & Lessons (`docs/EXPERIMENTS_AND_LESSONS.md`)](docs/EXPERIMENTS_AND_LESSONS.md)** — Verified architectural lessons and performance findings.
+- **[Debugging & Environment (`docs/DEBUGGING.md`)](docs/DEBUGGING.md)** & **[Environment Variables (`docs/ENVIRONMENT.md`)](docs/ENVIRONMENT.md)** — Logging, crash diagnostics, and full `BB_*` reference.
 
 ---
 
 ## 1. Role & Scope
 
-`bine-ps4` (`GPL-3.0-or-later`) encapsulates all PlayStation 4-specific functionality of the `bine` translation layer. It runs guest x86-64 PS4 executables (`eboot.bin` / Orbis ELF/SELF) natively on the host CPU and translates PS4 system calls, `libGnm` graphics commands, and GCN shaders into platform-neutral Vulkan calls into `bine` via the pure C99 `bine-sdk` ABI.
+`bine-ps4` (`GPL-3.0-or-later`) encapsulates all PlayStation 4-specific functionality of the `bine` translation layer. It follows a strict 3-repository architecture with a pure C99 ABI boundary:
+
+- **`bine-sdk` (`0BSD`)** — Pure C99 ABI headers separating host/core from platform frontends.
+- **`bine` (`LGPL-3.0-or-later`)** — Platform-neutral Vulkan engine, shader core (`bine_shader_core`), upscalers, and runtime host.
+- **`bine-ps4` (`GPL-3.0-or-later`)** — PlayStation 4 frontend: runs guest x86-64 PS4 executables (`eboot.bin` / Orbis ELF/SELF) natively on the host CPU and translates PS4 system calls, `libGnm` graphics commands, and GCN shaders into platform-neutral Vulkan calls into `bine`.
 
 ---
 
@@ -62,21 +70,26 @@ flowchart TB
 
 ---
 
-## Status (December 2026) and Next Steps
+## Status (December 2026) and Capabilities
 
-At baseline `bine-ps4` (`2b544cb`) + `bine` (`0ded8b0`) + `bine-sdk` (`ccb63cf`), the 3-repository C99 ABI split, full 4-cache `VK_EXT_graphics_pipeline_library` (GPL) precompiler (`BB_SHADER_PRECOMPILE_GPL=1`), and D1 + R2 + Zero-CP pipeline are operational with automatic per-submission PM4 fallback:
+The 3-repository C99 ABI split (`bine-sdk` / `bine` / `bine-ps4`), V2-only GCN shader translator, Fossilize-style GPL precompiler, and D1 + R2 + Zero-CP direct Vulkan pipeline are operational with automatic per-submission PM4 fallback:
+
+### Key December 2026 Capabilities
+
+- **Fossilize-Style GPL Precompilation & Low-RSS Warm Start:** Full `VK_EXT_graphics_pipeline_library` precompilation (`BB_SHADER_PRECOMPILE_GPL=1` default; exposed in launcher UI as `shader_precompile_gpl`: `sync` / `async` / `auto` / `off`) with warm-and-destroy driver cache (`BB_GPL_FOSSILIZE_CACHE=1`), read-only `mmap` + compact offset index for `gpl_spirv_cache.bin` (`BB_GPL_SPIRV_MMAP=1`), semantic-ID interpolant locations (`BB_V2_SEMANTIC_LOCATIONS=1`), unified single/multistage FS (`BB_V2_READY_UNIFIED_FS_MULTISTAGE=1`), and non-Ready GPL (`BB_GPL_NON_READY=1`). Warm startup loads the shader index in ~0.4 s, keeps ~3.5 GB RSS in 3D, and achieves **0** steady-state compiles.
+- **Live Upscaler Preset Switching:** Switch between `FSR 4`, `FSR 3.1`, `FSR 1`, `DLSS` (on RTX), and `TAA` at runtime without restarts, flashes, or FPS drops.
+- **Verified NVIDIA Limits Compatibility:** Validated with `BB_EMULATE_NV_LIMITS=turing` (Turing and later) and `=1` (Pascal), 32-lane subgroups, and manual interpolation fallback.
 
 | Platform & Configuration | Title & Scene | Verified Throughput | Cold → Warm GPL Startup | Key Notes |
 |---|---|---|---|---|
-| **Desktop PC**<br>`Ryzen 7 5700X3D + RX 7800 XT`<br>Native `2560×1080`, **LTO** | ***Bloodborne*** | **86.4–87.9 FPS**<br>(`1% low`: **65.9 FPS**) | **+86 s → +50 s** | **93.1% D1** coverage; **0** shader/pipeline compilations in steady state |
-| **Desktop PC**<br>`Ryzen 7 5700X3D + RX 7800 XT`<br>Native `2560×1080`, **LTO** | ***inFAMOUS: Second Son***<br>(Bridge, **12.3k draws**) | Launches & renders cleanly | **+73 s → +26 s** | Current frame-time bottleneck: `PA_CL_UCP_0` user-clip-plane compile storm |
+| **Desktop PC**<br>`Ryzen 7 5700X3D + RX 7800 XT`<br>Native `2560×1080`, **LTO** | ***Bloodborne*** | **86.4–87.9 FPS**<br>(`1% low`: **65.9 FPS**) | **~0.4 s** warm shader index | **93.1% D1** coverage; **0** shader/pipeline compilations in steady state; ~3.5 GB RSS in 3D |
+| **Desktop PC**<br>`Ryzen 7 5700X3D + RX 7800 XT`<br>Native `2560×1080`, **LTO** | ***inFAMOUS: Second Son***<br>(Bridge, **12.3k draws**) | Launches & renders cleanly | **+73 s → +26 s** (~2.8× faster) | `PA_CL_UCP_0` compile storm resolved via `BB_V2_DYNAMIC_USER_CLIP_PLANES=1`; clean 8/8 burst frames |
 | **Steam Deck**<br>`1280×800`, **FSR 3**, **LTO → LTO+PGO** | ***Bloodborne*** | **40.7 FPS** (LTO) → **42.8 FPS**<br>(peak **43.0 FPS**, LTO+PGO) | Cached GPL warm start | **91.7 µs/draw** (**−37.4% CPU/draw** with LTO+PGO) |
-| **Steam Deck**<br>`1280×800`, **FSR 3** | ***inFAMOUS: Second Son***<br>(Bridge, **12.3k draws**) | **5.2 FPS** | Cached GPL warm start | Clean image and full HUD; **0** GPU faults or resets |
+| **Steam Deck**<br>`1280×800`, **FSR 3** | ***inFAMOUS: Second Son***<br>(Bridge, **12.3k draws**) | **5.2 FPS** (pre-UCP fix baseline) | Cached GPL warm start | Clean image and full HUD; **0** GPU faults or resets |
 
 **Next engineering priorities** (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SHADER_TRANSLATOR_V2.md](docs/SHADER_TRANSLATOR_V2.md)):
-1. Move `PA_CL_UCP_0`..`PA_CL_UCP_5` plane coefficients out of `gpu/platforms/ps4/render/stage_state_hash.h` into dynamic push/flat-row data to eliminate the *inFAMOUS: Second Son* bridge compile storm.
-2. Extend D1 / Zero-CP direct execution to high-frequency compute dispatches and `DrawIndexIndirect`, and synchronize R2 gap walks on mixed inline-PM4 workloads.
-3. Lower remaining `plan_dynamic` cases and divergent vertex-shader `sampler:vgpr` indexing via Set 1/Set 2 bindless arrays.
+1. Extend D1 / Zero-CP direct execution to high-frequency compute dispatches and `DrawIndexIndirect`, and synchronize R2 gap walks on mixed inline-PM4 workloads.
+2. Lower remaining `plan_dynamic` cases and divergent vertex-shader `sampler:vgpr` indexing via Set 1/Set 2 bindless arrays.
 
 ---
 

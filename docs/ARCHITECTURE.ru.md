@@ -191,27 +191,48 @@ flowchart TB
 
 ---
 
-## 5. Подтверждённые метрики производительности (декабрь 2026, LTO и LTO+PGO)
+## 5. Кэш пайплайнов, управление памятью и живая синхронизация апскейлера
 
-Все замеры выполнены на `bine-ps4` (`2b544cb`) + `bine` (`0ded8b0`) с полной визуальной корректностью кадра:
+### 5.1 Предкомпиляция GPL в стиле Fossilize и `mmap`-индекс SPIR-V
 
-| Платформа и конфигурация | Игра и сцена | Установившаяся производительность | Холодный → тёплый старт (кэш GPL) | Ключевые показатели конвейера |
-|---|---|---|---|---|
-| **Настольный ПК**<br>`Ryzen 7 5700X3D + RX 7800 XT`<br>Нативное `2560×1080`, **LTO** | ***Bloodborne*** | **86,4–87,9 FPS**<br>(`1% low`: **65,9 FPS**) | **+86 с → +50 с** | **93,1 % D1** прямого покрытия; **0** компиляций шейдеров и пайплайнов в установившемся режиме |
-| **Настольный ПК**<br>`Ryzen 7 5700X3D + RX 7800 XT`<br>Нативное `2560×1080`, **LTO** | ***inFAMOUS: Second Son***<br>(Сцена на мосту, **12,3k draw/кадр**) | Чистый запуск и рендеринг | **+73 с → +26 с** | Чистая картинка; текущее узкое место — шторм компиляций из-за плоскостей отсечения `PA_CL_UCP_0` |
-| **Steam Deck**<br>`1280×800`, **FSR 3**, **LTO** | ***Bloodborne*** | **40,7 FPS** | Тёплый старт из кэша GPL | Полная загрузка 15 Вт APU до применения PGO |
-| **Steam Deck**<br>`1280×800`, **FSR 3**, **LTO+PGO** | ***Bloodborne*** | **42,8 FPS**<br>(пик **43,0 FPS**) | Тёплый старт из кэша GPL | **91,7 мкс/draw** (**−37,4 % CPU/draw** относительно базового уровня до Zero-CP/PGO) |
-| **Steam Deck**<br>`1280×800`, **FSR 3**, **LTO / LTO+PGO** | ***inFAMOUS: Second Son***<br>(Сцена на мосту, **12,3k draw/кадр**) | **5,2 FPS** | Тёплый старт из кэша GPL | Чистое изображение и полный HUD, **0** ошибок или сбросов GPU (GPU faults/resets) |
+- **Кэш драйвера «прогрел и уничтожил» (`BB_GPL_FOSSILIZE_CACHE=1` по умолчанию):** На холодном/непрогретом старте `ShaderScanner` (`gpu/platforms/ps4/render/shader_scanner.cpp`) вызывает `GplManager::WarmPreRasterAndDestroy` и `GplManager::WarmFragmentShaderAndDestroy` (`gpu/render/pipeline_gpl.cpp`), прогревая библиотеки стадий в `DriverPcache` и сразу уничтожая их `VkPipeline`-дескрипторы вместо удержания 11k+ пайплайнов в `GplManager`. После завершения записывается маркер `gpl_driver_warmed.bin`; на тёплом старте (при валидных `gpl_spirv_cache.bin` и `gpl_driver_warmed.bin`) создание библиотек на старте пропускается, а недостающие стадии достраиваются по требованию из `DriverPcache`.
+- **Read-only `mmap`-индекс SPIR-V (`BB_GPL_SPIRV_MMAP=1` по умолчанию):** `GplSpirvIndexedCache` (`gpu/platforms/ps4/render/gpl_spirv_indexed_cache.cpp`) открывает `gpl_spirv_cache.bin` через read-only `mmap` с компактным индексом смещений вместо загрузки всех SPIR-V модулей в кучу (~0,4 с загрузка индекса шейдеров на тёплом старте, ~3,5 ГБ RSS в 3D).
+- **Отключение LTO по умолчанию и обрезка кучи:** `BB_GPL_LTO=0` (флаг `LINK_TIME_OPTIMIZATION_BIT_EXT` включается только явно) предотвращает удержание LTO-метаданных в библиотеках GPL, а `malloc_trim(0)` (`gpu/platforms/ps4/render/shader_scanner.cpp`) возвращает освобождённые страницы кучи обратно ОС.
+
+### 5.2 Управление VRAM и гостевыми зеркалами памяти
+
+- **Обрезка статических аллокаций VRAM (`BB_VRAM_TRIM=1` по умолчанию):** Уменьшает завышенные статические пулы VRAM (`StagingBufferPool` keep/initial сегменты 128/32 МиБ, `ObjectMotion` 1 Mi вершин / 32 МиБ, `MirrorPoolCap` 64 МиБ в `gpu/layer/buffer_cache_layer.cpp`).
+- **Вытеснение неиспользуемых гостевых блоков из VRAM (`BB_LAYER_IDLE_DIRECT_USE=1` по умолчанию):** `LayerProcessIdle` (`gpu/layer/buffer_cache_layer.cpp`) отслеживает простаивающие зеркала гостевой памяти по прямым привязкам (`layer_group_use`) вместо широких страничных привязок (`group_use`), позволяя переводить неактивные блоки из VRAM в RAM.
+
+### 5.3 Живая синхронизация прокси апскейлера
+
+- **Гибридные пресеты (`BB_LIVE_HYBRID=1`) и `SceneTargets`:** `SceneTargets` (`gpu/upscale/upscale_abi_adapter.cpp`) управляет прокси-буферами пониженного разрешения совместно с `BB_LIVE_HYBRID=1`, обеспечивая переключение между `FSR 4`, `FSR 3.1`, `FSR 1`, `DLSS` (на RTX) и `TAA` на лету без перезапуска.
+- **Исправление read-only прокси глубины (`BB_PROXY_RO_DEPTH_FIX=1` по умолчанию):** Привязывает read-only прокси глубины `SceneTargets` через `SampleProxy` в layout `eDepthStencilReadOnlyOptimal` вместо принудительного `eDepthStencilAttachmentOptimal` (`gpu/render/raster_targets.cpp`).
+- **Сброс масштаба прохода сцены:** `InvalidateScenePassEnv(bool reset_last_scale)` (`gpu/render/game_vk_recorder_caches.cpp`) сбрасывает кэшированный масштаб при смене пресета апскейлера на лету, устраняя вспышки и просадки FPS.
 
 ---
 
-## 6. Руководство для контрибьюторов и инженерные инварианты
+## 6. Подтверждённые метрики производительности (декабрь 2026, LTO и LTO+PGO)
+
+Все замеры выполнены с полной визуальной корректностью кадра:
+
+| Платформа и конфигурация | Игра и сцена | Установившаяся производительность | Холодный → тёплый старт (кэш GPL) | Ключевые показатели конвейера |
+|---|---|---|---|---|
+| **Настольный ПК**<br>`Ryzen 7 5700X3D + RX 7800 XT`<br>Нативное `2560×1080`, **LTO** | ***Bloodborne*** | **86,4–87,9 FPS**<br>(`1% low`: **65,9 FPS**) | **~0,4 с** индекс шейдеров | **93,1 % D1** прямого покрытия; **0** компиляций шейдеров и пайплайнов в установившемся режиме; ~3,5 ГБ RSS в 3D |
+| **Настольный ПК**<br>`Ryzen 7 5700X3D + RX 7800 XT`<br>Нативное `2560×1080`, **LTO** | ***inFAMOUS: Second Son***<br>(Сцена на мосту, **12,3k draw/кадр**) | Чистый запуск и рендеринг | **+73 с → +26 с** (~2,8× быстрее) | Шторм компиляций `PA_CL_UCP_0` устранён через `BB_V2_DYNAMIC_USER_CLIP_PLANES=1`; чистые 8/8 кадров серии |
+| **Steam Deck**<br>`1280×800`, **FSR 3**, **LTO** | ***Bloodborne*** | **40,7 FPS** | Тёплый старт из кэша GPL | Полная загрузка 15 Вт APU до применения PGO |
+| **Steam Deck**<br>`1280×800`, **FSR 3**, **LTO+PGO** | ***Bloodborne*** | **42,8 FPS**<br>(пик **43,0 FPS**) | Тёплый старт из кэша GPL | **91,7 мкс/draw** (**−37,4 % CPU/draw** относительно базового уровня до Zero-CP/PGO) |
+| **Steam Deck**<br>`1280×800`, **FSR 3**, **LTO / LTO+PGO** | ***inFAMOUS: Second Son***<br>(Сцена на мосту, **12,3k draw/кадр**) | **5,2 FPS** (замер до фикса UCP) | Тёплый старт из кэша GPL | Чистое изображение и полный HUD, **0** ошибок или сбросов GPU (GPU faults/resets) |
+
+---
+
+## 7. Руководство для контрибьюторов и инженерные инварианты
 
 ### Приоритетные точки входа для контрибьюторов
 
 1. **Прямой compute в D1 и `DrawIndexIndirect`**: расширение покрытия D1 / Zero-CP на высокочастотные compute-диспатчи (~920 на кадр в сцене на мосту *inFAMOUS: Second Son*) и косвенные вызовы рисования (`gpu/render/game_vk_recorder.cpp`, `gpu/cp/zero_cp_assembler.cpp`).
-2. **Динамические плоскости отсечения (`PA_CL_UCP_0`..`PA_CL_UCP_5`) и разгрузка `stage_state_hash`**: вынос `VertexStageInfo::{user_clip_plane_mask, user_clip_planes}` из `gpu/platforms/ps4/render/stage_state_hash.h` в динамические push/flat-данные для устранения шторма компиляций в *inFAMOUS: Second Son* (см. [SHADER_TRANSLATOR_V2.ru.md](SHADER_TRANSLATOR_V2.ru.md)).
-3. **Синхронизация гэпов R2 для игр с внехуковым PM4**: согласование `walk_cursor` и теневого состояния `DcbStream` при смешивании инлайновых пакетов PM4 с вызовами `libGnm` (`gpu/render/game_vk_hook_direct.cpp`).
+2. **Синхронизация гэпов R2 для игр с внехуковым PM4**: согласование `walk_cursor` и теневого состояния `DcbStream` при смешивании инлайновых пакетов PM4 с вызовами `libGnm` (`gpu/render/game_vk_hook_direct.cpp`).
+3. **Покрытие транслятора шейдеров V2**: снижение числа отказов `plan_dynamic` и поддержка дивергентной индексации `sampler:vgpr` в вершинных шейдерах через bindless-массивы Set 1 / Set 2 (см. [SHADER_TRANSLATOR_V2.ru.md](SHADER_TRANSLATOR_V2.ru.md)).
 
 ### Обязательные инженерные инварианты
 

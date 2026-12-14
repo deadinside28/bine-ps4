@@ -25,7 +25,7 @@ All Steam Deck measurements below were taken on Bloodborne (`Cathedral Ward`, `6
 | **`HOOK_DIRECT` `stamp_bound_mode`** | Confirmed (`gpu/render/game_vk_recorder.cpp`) | Using `stamp_bound_mode` (`HookDirectOn() && build.committed_hash == 0`) for indirect/hashed spans fixed `HOOK_DIRECT` + `WITNESS_EXT=1` on partial-coverage workloads (inFAMOUS `no_ab 36.3% → 94.0%`). |
 | **Color RT DCC (`BB_IMAGE_DCC_RT=1`)** | Confirmed on inFAMOUS | Omits storage/feedback-loop/unrestricted mutable flags on color RTs: achieves **100% DCC (`48/48`)** at `960×540` and **`35/43`** at `1280×720` in inFAMOUS Second Son. |
 
-### Release Validation (2026-11-26)
+### Release Validation (2026-11-26 baseline; see [ARCHITECTURE.md](ARCHITECTURE.md) for December 2026 updates)
 - **Deck FPS:** the 2026-11-26 Bloodborne figures and the PGO A/B pairs are recorded in
   [`STATUS_AND_CAPABILITIES.md`](https://github.com/deadinside28/bine/blob/main/docs/STATUS_AND_CAPABILITIES.md)
   in the `bine` repository.

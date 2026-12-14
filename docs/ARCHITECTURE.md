@@ -191,27 +191,48 @@ Correctness is preserved unconditionally via two automatic fallback layers:
 
 ---
 
-## 5. Verified Performance Metrics (December 2026, LTO & LTO+PGO)
+## 5. Pipeline Cache, Memory Management & Live Upscaler Sync
 
-All measurements below were collected on `bine-ps4` (`2b544cb`) + `bine` (`0ded8b0`) with zero steady-state visual regressions:
+### 5.1 Fossilize-Style GPL Precompilation & `mmap` SPIR-V Index
 
-| Platform & Build | Title & Scene | Steady-State Throughput | Startup (Cold → Warm GPL Cache) | Key Pipeline Telemetry |
-|---|---|---|---|---|
-| **Desktop PC**<br>`Ryzen 7 5700X3D + RX 7800 XT`<br>Native `2560×1080`, **LTO** | ***Bloodborne*** | **86.4–87.9 FPS**<br>(`1% low`: **65.9 FPS**) | **+86 s → +50 s** | **93.1% D1** direct coverage; **0** shader or pipeline compilations in steady state |
-| **Desktop PC**<br>`Ryzen 7 5700X3D + RX 7800 XT`<br>Native `2560×1080`, **LTO** | ***inFAMOUS: Second Son***<br>(Bridge scene, **12.3k draws/frame**) | Launches & renders cleanly | **+73 s → +26 s** | Clean rendering; current frame-time bottleneck is the `PA_CL_UCP_0` user-clip-plane pipeline compile storm |
-| **Steam Deck**<br>`1280×800`, **FSR 3**, **LTO** | ***Bloodborne*** | **40.7 FPS** | Cached GPL warm start | Full 15 W APU budget prior to PGO |
-| **Steam Deck**<br>`1280×800`, **FSR 3**, **LTO+PGO** | ***Bloodborne*** | **42.8 FPS**<br>(peak **43.0 FPS**) | Cached GPL warm start | **91.7 µs/draw** (**−37.4% CPU/draw** vs. pre-Zero-CP/PGO baseline) |
-| **Steam Deck**<br>`1280×800`, **FSR 3**, **LTO / LTO+PGO** | ***inFAMOUS: Second Son***<br>(Bridge scene, **12.3k draws/frame**) | **5.2 FPS** | Cached GPL warm start | Clean image and full HUD, **0** GPU faults or GPU resets |
+- **Warm-and-Destroy Driver Cache (`BB_GPL_FOSSILIZE_CACHE=1` default)**: On cold/unwarmed start, `ShaderScanner` (`gpu/platforms/ps4/render/shader_scanner.cpp`) calls `GplManager::WarmPreRasterAndDestroy` and `GplManager::WarmFragmentShaderAndDestroy` (`gpu/render/pipeline_gpl.cpp`) to compile stage libraries into `DriverPcache` and immediately destroy their `VkPipeline` handles instead of retaining 11k+ pipelines in `GplManager`. Once complete, `gpl_driver_warmed.bin` is written; on subsequent warm starts (valid `gpl_spirv_cache.bin` + `gpl_driver_warmed.bin`), startup skips stage-library creation and builds missing stage libraries on demand from `DriverPcache`.
+- **Read-Only `mmap` SPIR-V Index (`BB_GPL_SPIRV_MMAP=1` default)**: `GplSpirvIndexedCache` (`gpu/platforms/ps4/render/gpl_spirv_indexed_cache.cpp`) opens `gpl_spirv_cache.bin` via read-only `mmap` with a compact offset index rather than loading all SPIR-V payloads into heap RAM (~0.4 s warm shader index load, ~3.5 GB RSS in 3D).
+- **LTO Off by Default & Heap Trimming**: `BB_GPL_LTO=0` (opt-in `LINK_TIME_OPTIMIZATION_BIT_EXT`) avoids retaining LTO metadata in GPL libraries, and `malloc_trim(0)` (`gpu/platforms/ps4/render/shader_scanner.cpp`) returns freed precompilation heap pages to the OS.
+
+### 5.2 VRAM & Guest Mirror Memory Management
+
+- **Static VRAM Trimming (`BB_VRAM_TRIM=1` default)**: Trims oversized static VRAM allocations (`StagingBufferPool` keep/initial segments 128/32 MiB, `ObjectMotion` 1 Mi vertices / 32 MiB, `MirrorPoolCap` 64 MiB in `gpu/layer/buffer_cache_layer.cpp`).
+- **Idle Demotion of Unused Guest Blocks (`BB_LAYER_IDLE_DIRECT_USE=1` default)**: `LayerProcessIdle` (`gpu/layer/buffer_cache_layer.cpp`) tracks idle guest VRAM mirrors using direct bindings (`layer_group_use`) instead of broad paged bindings (`group_use`), allowing unused guest blocks to be demoted from VRAM cleanly.
+
+### 5.3 Live Upscaler Proxy Sync
+
+- **Hybrid Live Presets (`BB_LIVE_HYBRID=1`) & `SceneTargets`**: `SceneTargets` (`gpu/upscale/upscale_abi_adapter.cpp`) manages reduced-resolution scene target proxies alongside `BB_LIVE_HYBRID=1`, allowing live switching across `FSR 4`, `FSR 3.1`, `FSR 1`, `DLSS` (on RTX), and `TAA` without restarts.
+- **Read-Only Depth Proxy Fix (`BB_PROXY_RO_DEPTH_FIX=1` default)**: Binds read-only `SceneTargets` depth proxies via `SampleProxy` in `eDepthStencilReadOnlyOptimal` instead of forcing `eDepthStencilAttachmentOptimal` (`gpu/render/raster_targets.cpp`).
+- **Scene-Pass Scale Invalidation**: `InvalidateScenePassEnv(bool reset_last_scale)` (`gpu/render/game_vk_recorder_caches.cpp`) resets cached scene-pass scale state on live preset changes, eliminating flashes and FPS drops.
 
 ---
 
-## 6. Contributor Guide & Engineering Invariants
+## 6. Verified Performance Metrics (December 2026, LTO & LTO+PGO)
+
+All measurements below were collected with zero steady-state visual regressions:
+
+| Platform & Build | Title & Scene | Steady-State Throughput | Startup (Cold → Warm GPL Cache) | Key Pipeline Telemetry |
+|---|---|---|---|---|
+| **Desktop PC**<br>`Ryzen 7 5700X3D + RX 7800 XT`<br>Native `2560×1080`, **LTO** | ***Bloodborne*** | **86.4–87.9 FPS**<br>(`1% low`: **65.9 FPS**) | **~0.4 s** warm shader index | **93.1% D1** direct coverage; **0** shader or pipeline compilations in steady state; ~3.5 GB RSS in 3D |
+| **Desktop PC**<br>`Ryzen 7 5700X3D + RX 7800 XT`<br>Native `2560×1080`, **LTO** | ***inFAMOUS: Second Son***<br>(Bridge scene, **12.3k draws/frame**) | Launches & renders cleanly | **+73 s → +26 s** (~2.8× faster) | `PA_CL_UCP_0` compile storm eliminated via `BB_V2_DYNAMIC_USER_CLIP_PLANES=1`; clean 8/8 burst frames |
+| **Steam Deck**<br>`1280×800`, **FSR 3**, **LTO** | ***Bloodborne*** | **40.7 FPS** | Cached GPL warm start | Full 15 W APU budget prior to PGO |
+| **Steam Deck**<br>`1280×800`, **FSR 3**, **LTO+PGO** | ***Bloodborne*** | **42.8 FPS**<br>(peak **43.0 FPS**) | Cached GPL warm start | **91.7 µs/draw** (**−37.4% CPU/draw** vs. pre-Zero-CP/PGO baseline) |
+| **Steam Deck**<br>`1280×800`, **FSR 3**, **LTO / LTO+PGO** | ***inFAMOUS: Second Son***<br>(Bridge scene, **12.3k draws/frame**) | **5.2 FPS** (pre-UCP fix baseline) | Cached GPL warm start | Clean image and full HUD, **0** GPU faults or GPU resets |
+
+---
+
+## 7. Contributor Guide & Engineering Invariants
 
 ### High-Impact Areas for Contributors
 
 1. **D1 Direct Compute & `DrawIndexIndirect`**: Extending D1 / Zero-CP coverage to high-frequency compute dispatches (~920/frame on the *inFAMOUS: Second Son* bridge) and indirect draw packets (`gpu/render/game_vk_recorder.cpp`, `gpu/cp/zero_cp_assembler.cpp`).
-2. **Dynamic User Clip Planes (`PA_CL_UCP_0`..`PA_CL_UCP_5`) & `stage_state_hash` Reduction**: Moving `VertexStageInfo::{user_clip_plane_mask, user_clip_planes}` out of `gpu/platforms/ps4/render/stage_state_hash.h` into dynamic push/flat-row data to eliminate the *inFAMOUS: Second Son* bridge compile storm (see [SHADER_TRANSLATOR_V2.md](SHADER_TRANSLATOR_V2.md)).
-3. **R2 Gap-Sync for Non-`OnGnmDraw` Titles**: Synchronizing `walk_cursor` and `DcbStream` shadow state when titles mix inline PM4 packets with hooked `libGnm` calls (`gpu/render/game_vk_hook_direct.cpp`).
+2. **R2 Gap-Sync for Non-`OnGnmDraw` Titles**: Synchronizing `walk_cursor` and `DcbStream` shadow state when titles mix inline PM4 packets with hooked `libGnm` calls (`gpu/render/game_vk_hook_direct.cpp`).
+3. **Shader Translator V2 Coverage**: Lowering remaining `plan_dynamic` cases and divergent vertex-shader `sampler:vgpr` indexing via Set 1/Set 2 bindless arrays (see [SHADER_TRANSLATOR_V2.md](SHADER_TRANSLATOR_V2.md)).
 
 ### Mandatory Engineering Invariants
 

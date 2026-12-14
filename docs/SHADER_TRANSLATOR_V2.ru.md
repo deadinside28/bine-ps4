@@ -2,7 +2,7 @@
 
 > **English version:** [SHADER_TRANSLATOR_V2.md](SHADER_TRANSLATOR_V2.md) | **Связанные документы:** [ARCHITECTURE.ru.md](ARCHITECTURE.ru.md) · [ZERO_CP_PLAN.md](ZERO_CP_PLAN.md) · [GAMES_INFAMOUS.ru.md](GAMES_INFAMOUS.ru.md)
 
-Транслятор шейдеров V2 компилирует бинарный код шейдеров PlayStation 4 GFX7 (AMD Sea Islands / GCN класса Bonaire) в модули Vulkan SPIR-V 1.3. На полном наборе программ *inFAMOUS: Second Son* (`10 374` отсканированных шейдера) и *Bloodborne* транслятор V2 генерирует **100 % валидный SPIR-V** как для `subgroup_size = 64` (Wave64), так и для `subgroup_size = 32` (Wave32 / split-wave) с **`0` ошибок `spirv-val`**.
+Транслятор шейдеров V2 является **единственным транслятором шейдеров** в `bine-ps4` (устаревший транслятор V1 полностью удалён). Он компилирует бинарный код шейдеров PlayStation 4 GFX7 (AMD Sea Islands / GCN класса Bonaire) в модули Vulkan SPIR-V 1.3. На полном наборе программ *inFAMOUS: Second Son* (`10 374` отсканированных шейдера) и *Bloodborne* транслятор V2 генерирует **100 % валидный SPIR-V** как для `subgroup_size = 64` (Wave64), так и для `subgroup_size = 32` (Wave32 / split-wave) с **`0` ошибок `spirv-val`**.
 
 ---
 
@@ -149,40 +149,49 @@ flowchart LR
 - **`Vulkan::ShaderV2::ShaderScanner`** (`gpu/platforms/ps4/render/shader_scanner.h`, `gpu/platforms/ps4/render/shader_scanner.cpp`): при запуске параллельно на `BB_IMPORT_THREADS` потоках сканирует игровые архивы (`.psarc`, `.ttdat` и распакованные файлы `/app0` через `gpu/platforms/ps4/render/shader_scan.cpp`), находя все бинарники `OrbShdr` до входа в геймплей.
 - **Безрецептный синтез стадий (`gpu/platforms/ps4/render/v2_stage_synth.h`, `gpu/platforms/ps4/render/v2_stage_synth.cpp`)**: автоматически синтезирует канонические `VertexStageInfo`, `FragmentStageInfo` и `ComputeInfo` прямо из IR `GcnV2::FrontEnd` (атрибуты `VINTRP`, входные барицентрики VGPR, группы выборки вершин `S_SWAPPC_B64`, размерности Cube/3D `MIMG` и 56-dword тождественные константы специализации `ABGR_32` MRT) без привязки к внешним файлам `shader_recipes.bin`.
 
-### 4.2 Четыре дисковых кэша (`user/cache/<serial>/`)
+### 4.2 Дисковые кэши (`user/cache/<serial>/`) и прогрев в стиле Fossilize
 
-Все четыре файла кэша верифицируются ключом **`BineGpuGplCacheKey`** (`gpu/render/gpl_cache_key.h`, `include/bine/gpu_render_abi.h`), включающим хэш версии транслятора V2, `pipelineCacheUUID` драйвера, `vendorID`/`deviceID`, размер подгруппы и активные флаги ABI `V2Ready`:
+Все файлы кэша верифицируются ключом **`BineGpuGplCacheKey`** (`gpu/render/gpl_cache_key.h`, `include/bine/gpu_render_abi.h`), включающим хэш версии транслятора V2, `pipelineCacheUUID` драйвера, `vendorID`/`deviceID`, размер подгруппы и активные флаги ABI `V2Ready`:
 
 | Файл кэша (`user/cache/<serial>/`) | Реализация менеджера | Содержимое и назначение |
 |---|---|---|
-| `gpl_spirv_cache.bin` | `gpu/render/gpl_spirv_cache.cpp` (в `bine`: `gpu/render/gpl_spirv_cache.cpp`) | Предскомпилированные канонические и специализированные модули SPIR-V (VS/PS/CS) от `ShaderScanner::RunStartupPrecompile`; ускоряют старт с **+86 с → +50 с** в *Bloodborne* и с **+73 с → +26 с** в *inFAMOUS: Second Son*. |
-| `gpl_spirv_runtime.bin` | `gpu/render/gpl_spirv_cache.cpp` | Дописываемый журнал новых вариантов SPIR-V, встреченных в рантайме (автоматически подхватывается при следующем тёплом запуске). |
-| `gpl_states.bin` | `gpu/platforms/ps4/render/gpl_state_cache.cpp` | Наблюдавшиеся неканонические состояния `VertexStageInfo`, `FragmentStageInfo`, `ComputeInfo` и specialization-константы MRT (сериализация в `gpu/platforms/ps4/render/stage_info_serdes.h`). |
-| `gpl_pipelines.bin` | `gpu/render/gpl_pipeline_cache.cpp` (в `bine`: `gpu/render/gpl_pipeline_cache.cpp`) | Полные четвёрки ключей `GplFullPipelineKey` (`VI + PreRaster + FS + FO`), используемые при тёплом старте для предлинковки монолитных LTO `VkPipeline` в драйверный `VkPipelineCache`. |
+| `gpl_spirv_cache.bin` | `GplSpirvIndexedCache` (`gpu/platforms/ps4/render/gpl_spirv_indexed_cache.cpp`) и `gpu/render/gpl_spirv_cache.cpp` | Предскомпилированные канонические и специализированные модули SPIR-V (VS/PS/CS) от `ShaderScanner::RunStartupPrecompile`. Открывается через read-only `mmap` с компактным индексом смещений (`BB_GPL_SPIRV_MMAP=1` по умолчанию): загрузка индекса за ~0,4 с, ~3,5 ГБ RSS в 3D. |
+| `gpl_driver_warmed.bin` | `ShaderScanner` (`gpu/platforms/ps4/render/shader_scanner.cpp`) | Маркер завершения прогрева `WarmPreRasterAndDestroy` / `WarmFragmentShaderAndDestroy` (`BB_GPL_FOSSILIZE_CACHE=1` по умолчанию) в `DriverPcache` с немедленным уничтожением `VkPipeline`. На тёплом старте создание библиотек пропускается, а недостающие достраиваются по требованию. |
+| `gpl_semantics.bin` | `ShaderScanner` (`gpu/platforms/ps4/render/shader_scanner.cpp`) | Сохраняет таблицу семантических локаций интерполянтов при `BB_V2_SEMANTIC_LOCATIONS=1`. |
+| `gpl_spirv_runtime.bin` | `gpu/render/gpl_spirv_cache.cpp` | Дописываемый журнал новых вариантов SPIR-V, встреченных в рантайме (подхватывается при следующем тёплом запуске). |
+| `gpl_states.bin` | `gpu/platforms/ps4/render/gpl_state_cache.cpp` | Наблюдавшиеся неканонические состояния `VertexStageInfo`, `FragmentStageInfo`, `ComputeInfo` и пары стадий (сериализация в `gpu/platforms/ps4/render/stage_info_serdes.h`). |
+| `gpl_pipelines.bin` | `gpu/render/gpl_pipeline_cache.cpp` (в `bine`: `gpu/render/gpl_pipeline_cache.cpp`) | Полные четвёрки ключей `GplFullPipelineKey` (`VI + PreRaster + FS + FO`), используемые при предлинковке пайплайнов в драйверный `VkPipelineCache`. |
 
-### 4.3 Четырёхбиблиотечная архитектура GPL и фоновая LTO-перелинковка
+### 4.3 Унификация SPIR-V и GPL (декабрь 2026)
+
+Для устранения взрывного роста вариантов, ускорения старта и снижения потребления RAM в V2 по умолчанию включены следующие проходы унификации:
+
+- **Семантические локации интерполянтов (`BB_V2_SEMANTIC_LOCATIONS=1` по умолчанию):** Требует `maxVertexOutputComponents >= 128 && maxFragmentInputComponents >= 128`. Отображает экспорты `Param0..Param31` PS4 и входы FS напрямую в Vulkan `Location = semantic_id` (0..31) вместо уплотнённых/сдвинутых индексов, полностью исключая 24× сдвинутых вариантов предкомпиляции FS (сохраняется в `gpl_semantics.bin`).
+- **Унифицированный одно-/мультистадийный FS (`BB_V2_READY_UNIFIED_FS_MULTISTAGE=1` по умолчанию):** Выравнивает смещения полей `ReadyGpuMultiDrawRow` (`gpu/platforms/ps4/shader/abi_v2/ready_gpu_prep.h`) с `ReadyGpuDrawRow` и включает динамический `color_spec` для мультистадийных draw, благодаря чему одностадийный и мультистадийный FS используют один и тот же SPIR-V и одинаковые библиотеки GPL.
+- **Унифицированные image-спеки (`BB_V2_UNIFIED_IMAGE_SPECS=1` по умолчанию):** Исключает специализацию `single_mip` (`BB_V2_GATHER_OPT`) из хэшей состояния стадий v2/Ready, чтобы 1 программа обслуживала любое число mip-уровней одним модулем SPIR-V.
+- **Динамический `color_spec` FS (`BB_GPL_FS_DYNAMIC_SPEC=1` по умолчанию):** Заменяет specialization-константы экспорта цвета FS (`SpecId 0..55`) в Ready-модулях на динамическую загрузку из push-констант / плоской строки, обнуляя `color_spec_hash` в `GplFragmentShaderKey`.
+- **GPL для не-Ready конвейеров (`BB_GPL_NON_READY=1` по умолчанию):** Включает библиотеки стадий GPL и `LinkFast` для не-Ready V2-пайплайнов с сохранением статических `color_spec` на не-Ready FS.
+- **Опциональные motion-варианты (`BB_PRECOMPILE_MOTION_VARIANTS=0` по умолчанию):** `ShaderScanner` предкомпилирует только `motion_vectors=false`; варианты `motion_vectors=true` собираются по требованию или при явном включении.
+
+### 4.4 Четырёхбиблиотечная архитектура GPL и опциональная LTO-перелинковка
 
 `Vulkan::GplManager` (`gpu/render/pipeline_gpl.h`, `gpu/render/pipeline_gpl.cpp`, работающий поверх `include/bine/gpu_render_abi.h` и `gpu/render/pipeline_gpl.cpp` в `bine`) декомпозирует графический пайплайн на 4 стандартные библиотеки Vulkan GPL:
 1. **`VERTEX_INPUT_INTERFACE`** (`GplVertexInputKey`: топология примитивов, primitive restart, динамический vertex input).
 2. **`PRE_RASTERIZATION_SHADERS`** (`GplPreRasterKey`: хэши SPIR-V VS/GS/TCS/TES, общий `VkPipelineLayout` `V2Ready`, режим полигонов, provoking vertex, clip/clamp).
-3. **`FRAGMENT_SHADER`** (`GplFragmentShaderKey`: хэш SPIR-V FS, хэш specialization-констант MRT, число сэмплов растеризации, sample shading).
+3. **`FRAGMENT_SHADER`** (`GplFragmentShaderKey`: хэш SPIR-V FS, хэш specialization-констант MRT — обнуляется при `BB_GPL_FS_DYNAMIC_SPEC=1`, число сэмплов растеризации, sample shading).
 4. **`FRAGMENT_OUTPUT_INTERFACE`** (`GplFragmentOutputKey`: форматы рендер-таргетов, число сэмплов, хэш состояния смешивания цветов).
 
 При появлении новой комбинации стадий в кадре:
 - **Синхронная быстрая линковка (`GplManager::LinkFast`)**: мгновенно соединяет 4 готовые библиотеки за **~3–9 мкс** без просадок времени кадра.
-- **Фоновая LTO-оптимизация (`GplManager::LinkOptimized`, `BB_GPL_LTO=1`)**: при `BB_GPL_LTO=1` библиотеки сохраняют `VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT`, а `GplManager` ставит фоновую задачу в пул через `gpl_enqueue_lto_task` (`BineGpuRenderApi`). После завершения межстадийной оптимизации драйвером (`VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT`) вызов `gpl_store_optimized` атомарно публикует монолитный `VkPipeline` для следующих кадров и безопасно освобождает fast-link пайплайн по завершении кадра.
+- **Опциональная фоновая LTO-оптимизация (`GplManager::LinkOptimized`, `BB_GPL_LTO=0` по умолчанию)**: по умолчанию `BB_GPL_LTO=0`, чтобы не удерживать LTO-метаданные и лишнюю память в библиотеках GPL. При явном включении (`BB_GPL_LTO=1`) `GplManager` сохраняет `VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT` и ставит фоновые задачи через `gpl_enqueue_lto_task` (`BineGpuRenderApi`) для сборки оптимизированных монолитных пайплайнов (`VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT`).
 
 ---
 
 ## 5. Текущие ограничения и точки входа для контрибьюторов
 
-### 5.1 Вынос контекстно-зависимых полей из `stage_state_hash` (`PA_CL_UCP_0`..`PA_CL_UCP_5`)
+### 5.1 Динамические плоскости отсечения (`PA_CL_UCP_0`..`PA_CL_UCP_5`) — решено
 
-- **Проблема**: `gpu/platforms/ps4/render/stage_state_hash.h` сейчас включает битовую маску `VertexStageInfo::user_clip_plane_mask` и все шесть уравнений пользовательских плоскостей отсечения `VertexStageInfo::user_clip_planes` — читаемых из контекстных регистров GCN `PA_CL_UCP_0`..`PA_CL_UCP_5` (`PA_CL_UCP_0_X = 0xA16F`..`0xA186` в `gpu/gcn/regs.h`) и `PA_CL_CLIP_CNTL = 0xA204` (`user_clip_plane_enable`) — непосредственно в `stage_state_hash` вершинного шейдера. На стороне `bine` (`gpu/shader/v2/spirv/spirv_interface.cpp`) эти коэффициенты запекаются константами SPIR-V при вычислении `gl_ClipDistance`. Когда игра обновляет `PA_CL_UCP_0` при каждом движении камеры (главный пример — **сцена на мосту с 12,3k draw в *inFAMOUS: Second Son***), каждое новое положение плоскости порождает шторм перекомпиляций VS SPIR-V и перелинковок пайплайнов.
-- **План решения**:
-  1. Оставить в `gpu/platforms/ps4/render/stage_state_hash.h` только 6-битную маску `user_clip_plane_mask`, полностью исключив 24 float-коэффициента плоскостей из ключа шейдера.
-  2. Передавать 6 векторов `vec4` (`96 Б`) динамически через плоскую BDA-строку `V2Ready` (`ReadyGpuDrawRow` / блок параметров прохода) и читать их в `gpu/shader/v2/spirv/spirv_interface.cpp` при записи `gl_ClipDistance[plane]`.
-  3. Перевести оставшиеся статические биты состояния растеризатора в `VK_EXT_extended_dynamic_state3` (`gpu/render/dynamic_state.h`).
+- **Решено (`BB_V2_DYNAMIC_USER_CLIP_PLANES=1` по умолчанию):** Шесть уравнений пользовательских плоскостей отсечения PS4 (`PA_CL_UCP_0`..`PA_CL_UCP_5`) теперь загружаются динамически из данных вызова (`ReadyGpuDrawRow` / `ReadyGpuMultiDrawRow` `clip_planes`), а в ключе вершинного модуля остаётся только маска включения. Это полностью устранило шторм компиляций на мосту в *inFAMOUS: Second Son*. Значение `BB_V2_DYNAMIC_USER_CLIP_PLANES=0` оставлено только для возврата к старому запеканию констант.
 
 ### 5.2 Сокращение отказов `plan_dynamic`
 

@@ -71,4 +71,4 @@ Before enabling a new game profile or SDK variant, validate all four gates:
    ```
    - Confirm `0` SPIR-V validation errors (`subgroup_size=32` on fragment/compute) and `0` `DeviceLost` / `STUCK`.
 4. **Offline Shader Corpus Scan:**
-   - Scan captured/extracted shaders with `tools/spirv_check` at both `BB_SPIRV_SUBGROUP_SIZE=64` and `32` to verify `0` `spirv-val` failures.
+   - Scan captured/extracted shaders with `spirv_check` (`tools/spirv_check.cpp`) at both `BB_SPIRV_SUBGROUP_SIZE=64` and `32` to verify `0` `spirv-val` failures.

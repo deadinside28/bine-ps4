@@ -1,6 +1,8 @@
 # Plan: remove the command-processor thread (bb:GpuComm)
 
-State of 2026-11-29. Measurements: Steam Deck, Bloodborne reference save, D1
+> **Status (December 2026):** The Zero-CP assembler (`BB_ZERO_CP_ASSEMBLER=1`), `HOOK_DIRECT` with automatic gap fallback, `PREDISPATCH`, `keep_open`, and LTO+PGO are now implemented and active. See [ARCHITECTURE.md](ARCHITECTURE.md) for the current pipeline and metrics; this document is preserved as the original design plan and invariants reference.
+
+State of 2026-11-29 (historical baseline). Measurements: Steam Deck, Bloodborne reference save, D1
 (`BB_V2_READY=full BB_GAME_VK_DIRECT=1`), LTO build, no PGO. Short version in the README.
 
 ## 1. Where the CPU goes today
