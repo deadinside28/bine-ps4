@@ -1,6 +1,6 @@
 # Архитектура `bine-ps4`
 
-> **English version:** [README.md](README.md)
+> **English version:** [README.md](README.md) · **Discord:** https://discord.gg/hgdauHFrM
 
 ## Указатель документации
 
@@ -162,6 +162,10 @@ GPL-3.0-or-later по разделу 3.3 MPL-2.0. Сторонние компо�
 [NOTICE](NOTICE).
 
 ---
+
+## Сообщество
+
+- **Discord:** https://discord.gg/hgdauHFrM
 
 ## Поддержать проект
 

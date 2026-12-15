@@ -1,6 +1,6 @@
 # `bine-ps4` Architecture
 
-> **Russian version:** [README.ru.md](README.ru.md)
+> **Russian version:** [README.ru.md](README.ru.md) · **Discord:** https://discord.gg/hgdauHFrM
 
 ## Documentation Index
 
@@ -162,6 +162,10 @@ GPL-3.0-or-later distribution under section 3.3 of MPL-2.0. Third-party componen
 own licenses; see [NOTICE](NOTICE).
 
 ---
+
+## Community
+
+- **Discord:** https://discord.gg/hgdauHFrM
 
 ## Support the Project
 
