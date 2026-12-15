@@ -948,22 +948,47 @@ void Vbao::OnAoPass(VideoCore::ImageId target_id, VideoCore::ImageId normals_id,
     const auto depth_id = camera.Depth();
     const auto proj = camera.SceneProjection();
     if (!depth_id || proj[0] == 0.0f || proj[1] == 0.0f) return;
-    auto& ao = texture_cache.GetImage(target_id);
-    auto& depth = texture_cache.GetImage(depth_id);
+    auto* ao_ptr = texture_cache.TryGetImage(target_id, 0);
+    auto* depth_ptr = texture_cache.TryGetImage(depth_id, 0);
+    if (!ao_ptr || !depth_ptr || !ao_ptr->backing || !depth_ptr->backing ||
+        !ao_ptr->GetImage() || !depth_ptr->GetImage()) {
+        return;
+    }
+    auto& ao = *ao_ptr;
+    auto& depth = *depth_ptr;
+    if (ao.info.props.is_depth || ao.info.type != Gcn::ImageType::Color2D ||
+        ao.info.num_samples != 1 || !depth.info.props.is_depth ||
+        depth.info.type != Gcn::ImageType::Color2D || depth.info.num_samples != 1) {
+        return;
+    }
+    texture_cache.MarkFound(target_id);
+    texture_cache.MarkFound(depth_id);
     if (!(ao.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
         runtime.EnsureBackingUsage(&ao, vk::ImageUsageFlagBits::eStorage);
-        if (!(ao.usage_flags & vk::ImageUsageFlagBits::eStorage)) return;
+        if (!(ao.usage_flags & vk::ImageUsageFlagBits::eStorage) || !ao.backing || !ao.GetImage()) {
+            return;
+        }
     }
     scheduler.EndRendering();
     runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderRead);
     runtime.Transit(&ao, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
-    VideoCore::Image* norm_img = normals_id ? &texture_cache.GetImage(normals_id) : nullptr;
+    VideoCore::Image* norm_img = normals_id ? texture_cache.TryGetImage(normals_id, 0) : nullptr;
     if (norm_img) {
-        runtime.Transit(norm_img, vk::ImageLayout::eGeneral,
-                        vk::PipelineStageFlagBits2::eComputeShader,
-                        vk::AccessFlagBits2::eShaderRead);
+        const bool norm_ok =
+            norm_img->backing != nullptr && norm_img->GetImage() != vk::Image{} &&
+            !norm_img->info.props.is_depth && !norm_img->info.props.is_block &&
+            norm_img->info.type == Gcn::ImageType::Color2D && norm_img->info.num_samples == 1 &&
+            norm_img->info.resources.layers == 1;
+        if (!norm_ok) {
+            norm_img = nullptr;
+        } else {
+            texture_cache.MarkFound(normals_id);
+            runtime.Transit(norm_img, vk::ImageLayout::eGeneral,
+                            vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderRead);
+        }
     }
     runtime.FlushBarriers();
 

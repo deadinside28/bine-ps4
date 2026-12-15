@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (718)
+## Tuning (719)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -800,6 +800,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VBAO_NORMALS` | =0: VBAO from depth only |
 | `BB_VBAO_POWER` | =f (default 1.5): VBAO strength |
 | `BB_VBAO_RADIUS` | =metres (default 1.5): VBAO radius |
+| `BB_VBAO_READY_NORMALS_FIX` | =0/1 (default 1): resolve G-buffer normals T# for GT-VBAO live from ps->UserData() via V2BindTables::Resolve on V2 Ready draws (preventing stale FlatUserData() reads and GPUVM TCP faults in pass vbao) and validate AO/depth/normals images before dispatch; =0 restores legacy GetSharp() lookup |
 | `BB_VBAO_THICKNESS` | =metres (default 0.4): VBAO assumed thickness |
 | `BB_VBLANK_DEADLINE_WAIT` | =0/1 (default 0, opt-in): sleep bb:Vblank on absolute event deadlines via condition-variable wait_until without the 200 us active-yield tail and lazily materialize VblankStatus ticks when no vblank observers are active in the translation layer; =0 restores periodic vblank ticking |
 | `BB_VBLANK_DECOUPLE_FLIP` | =0/1 (default 1): complete VideoOut flips immediately upon arrival when flip_rate==0 (respecting BB_FPS_LIMIT) instead of quantizing to the guest vblank tick grid while keeping guest vblank counters and events at BB_VBLANK_HZ; =0 restores legacy vblank-coupled flip timing |
