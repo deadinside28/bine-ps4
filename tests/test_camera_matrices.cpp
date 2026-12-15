@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // upscale/camera_matrices.h: the clip-space matrices DLSS Frame Generation gets from the game's
 // cameras. No GPU: a point is taken through the matrices and compared with the direct way.
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>

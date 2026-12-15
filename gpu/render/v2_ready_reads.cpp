@@ -15,7 +15,9 @@
 #include <memory>
 #include <mutex>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
+#endif
 #include <pthread.h>
 #ifndef _WIN32
 #include <sys/mman.h>

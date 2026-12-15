@@ -18,13 +18,17 @@
 #include <sys/syscall.h>
 #include <dlfcn.h>
 #include <dirent.h>
+#ifndef __APPLE__ /* macOS: ucontext_t comes from <signal.h> */
 #include <ucontext.h>
+#endif
 #include <signal.h>
 #include <sys/uio.h>
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/time.h>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
+#endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 #define PAGE 16384
 
@@ -311,7 +315,11 @@ void runtime_thread_keys_cleanup(void) {
             void *value=key_values[i];
             if (!value || !keys[i].used || !keys[i].destructor) continue;
             key_values[i]=NULL; any=1;
+#if defined(__aarch64__) /* the guest's code runs in bbcpu */
+            bb_guest_call1((const void *)keys[i].destructor,(uint64_t)(uintptr_t)value);
+#else
             keys[i].destructor(value);
+#endif
         }
         if (!any) break;
     }
@@ -391,7 +399,11 @@ int runtime_wait_stats_init(void) {
 }
 void runtime_wait_note(int kind, uint64_t ns) {
     if (!runtime_wait_stats_enabled()) return;
+#ifdef __APPLE__
+    if (!wait_tid) wait_tid=(int)gettid();
+#else
     if (!wait_tid) wait_tid=(int)syscall(SYS_gettid);
+#endif
     uint64_t sites[3];
     guest_call_sites(sites);
     const uint64_t key=((sites[0]<<20)^(sites[1]*0x9E3779B1ull)^(sites[2]<<7)^((uint64_t)wait_tid<<4)^(uint64_t)kind)|1;
@@ -440,6 +452,8 @@ void runtime_wait_report(double frames) {
 static _Atomic uint64_t sample_keys[SAMPLE_SLOTS], sample_counts[SAMPLE_SLOTS];
 static uint64_t sample_rips[SAMPLE_SLOTS], sample_callers[SAMPLE_SLOTS];
 static _Atomic uint64_t samples_total;
+/* The sampler finds its thread through /proc and interrupts it with tgkill: not on macOS. */
+#if !defined(__APPLE__)
 /* The GPU library's code (/proc/self/maps at start): host samples outside it (libc, libstdc++)
  * are keyed with the nearest return address into it, the GPU code that called them. */
 static uint64_t gpu_text_lo, gpu_text_hi;
@@ -533,6 +547,16 @@ static void sample_start(void) {
     pthread_create(&thread,NULL,sampler_main,(void *)name);
     pthread_detach(thread);
 }
+#else
+static void sample_start(void) {
+    static int told;
+    const char *name=bb_env("BB_SAMPLE_THREAD");
+    (void)sample_keys; /* written by the sampler only */
+    if (told || !name || !*name) return;
+    told=1;
+    printf("Runtime: BB_SAMPLE_THREAD is not available on macOS (it finds and signals threads through /proc and tgkill)\n");
+}
+#endif
 /* BB_SAMPLE_REPORT_SECONDS=N (with BB_SAMPLE_THREAD): the samples every N seconds whether frames
  * come or not (a hang while loading shows no frame statistics). */
 static void *sample_reporter(void *arg) {

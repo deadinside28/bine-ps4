@@ -135,7 +135,7 @@ constexpr u32 StaticSeedWordMask(u32 word, bool mask_statics = true) noexcept {
 }
 
 namespace DirtyFlags {
-inline constexpr u32 kNone        = 0u;
+[[maybe_unused]] inline constexpr u32 kNone = 0u;
 inline constexpr u32 kPrograms    = 1u << 0;
 inline constexpr u32 kStaticRegs  = 1u << 1;
 inline constexpr u32 kDynamicRegs = 1u << 2;

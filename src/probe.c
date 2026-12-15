@@ -8,7 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <cpuid.h>
+#endif
 #include "runtime.h"
 #include "runtime_mods.h"
 #include "runtime_trophy.h"
@@ -20,8 +22,8 @@ __attribute__((weak)) extern const void *const bb_contributors_table_anchor;
 extern uint64_t bb_verify_contributors_table(int print_table);
 extern const void *const bb_contributors_table_anchor;
 #endif
-#if !defined(__x86_64__) || !defined(__GNUC__)
-#error This prototype requires x86-64 GCC or Clang (including MinGW).
+#if !(defined(__x86_64__) || (defined(__aarch64__) && defined(__APPLE__))) || !defined(__GNUC__)
+#error This prototype requires x86-64 GCC or Clang (including MinGW), or native arm64 macOS with bbcpu.
 #endif
 #include <sys/mman.h>
 #include <unistd.h>
@@ -33,14 +35,17 @@ extern const void *const bb_contributors_table_anchor;
 #include <pthread.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 #include <sys/prctl.h>
 #endif
+#include "gpu/common/guest_context.h" /* the guest's registers in the fault handlers */
 #ifdef _WIN32
 #include <process.h>
 #include <windows.h>
 #else
+#ifndef __APPLE__
 #include <malloc.h>
+#endif
 #endif
 
 typedef struct { uint64_t address, size, flags; } Segment;
@@ -52,6 +57,9 @@ static PatchWrite *patch_writes;
 static uint64_t patch_write_count;
 static char (*names)[128];
 static uint64_t import_count;
+#if defined(__aarch64__)
+uint64_t bb_image_base; /* bbcpu reads it (weak) for its reports */
+#endif
 static unsigned char *image;
 static size_t page_size;
 typedef struct { uint64_t base, size, init, tls_address, tls_memsz, tls_filesz, tls_module; } LinkedModule;
@@ -109,6 +117,11 @@ static void print_environment(void) {
  * against the loaded executable code below, not here. SSE4a is the other way round: AMD has it,
  * Intel does not, and the port's SIGILL handler emulates EXTRQ/INSERTQ/MOVNTSD/MOVNTSS (inFAMOUS
  * uses EXTRQ). Said before the game starts; BB_SKIP_CPU_CHECK=1 skips it. */
+#if defined(__aarch64__)
+/* Native arm64: the game's instructions run in bbcpu, which provides all of these. */
+static int cpu_has_f16c(void) { return 1; }
+static void check_cpu(void) {}
+#else
 static int cpu_has_f16c(void) {
     unsigned a, b, c, d;
     return __get_cpuid(1, &a, &b, &c, &d) && (c & bit_F16C);
@@ -150,6 +163,7 @@ static void check_cpu(void) {
             "newer, or an AMD Ryzen. BB_SKIP_CPU_CHECK=1 starts anyway.\n", missing);
     exit(1);
 }
+#endif
 static uint64_t read64(FILE *f) {
     unsigned char b[8];
     if (fread(b, 1, 8, f) != 8) fail("truncated boot file");
@@ -195,14 +209,14 @@ static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argu
     uintptr_t caller=(uintptr_t)__builtin_return_address(0)-(uintptr_t)image;
     for (uint64_t m=0;m<module_count;++m)
         if (caller>=modules[m].base && caller-modules[m].base<modules[m].size)
-            printf("Caller in linked module %" PRIu64 " (%s): +0x%" PRIxPTR "\n",m,m==0 ? "libc.prx" : "system module",caller-modules[m].base);
+            printf("Caller in linked module %" PRIu64 " (%s): +0x%" PRIxPTR "\n",m,m==0 ? "libc.prx" : "system module",(uintptr_t)(caller-modules[m].base));
     runtime_report();
     puts(entered_game ? "Original guest entry instructions executed; game initialization is incomplete." :
                         "Native libc initialization is incomplete; game entry has not run.");
     fflush(NULL);
     _exit(20); /* no destructors: GPU, audio and guest threads are still running */
 }
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(__x86_64__)
 /* enter_on_stack(entry, arg0, arg1, stack_top): call entry(arg0,arg1) on a new stack. */
 void enter_on_stack(void *entry, void *arg0, void *arg1, void *top);
 __asm__(".text\n.globl enter_on_stack\nenter_on_stack:\n"
@@ -287,8 +301,21 @@ static void fault(int sig, siginfo_t *info, void *context) {
         siglongjmp(*recover, 1);
     }
     /* The process is terminating: dladdr/snprintf are acceptable here. */
-    ucontext_t *uc = context;
-    uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    /* The guest's registers (gpu/common/guest_context.h): the signal context itself where the game
+     * runs on the host CPU; on native arm64 bbcpu's copy at a fault in translated code, else NULL.
+     * rip is the faulting instruction's host address. */
+    GuestContext guest_storage;
+    GuestContext *uc = guest_context_of_signal(context, &guest_storage);
+    uintptr_t rip = host_fault_pc(context);
+#if defined(__aarch64__)
+    {
+        char described[512];
+        if (bbcpu_describe_fault(context, described, sizeof(described))) {
+            ssize_t written_ = write(2, described, strlen(described)); (void)written_;
+            written_ = write(2, "\n", 1); (void)written_;
+        }
+    }
+#endif
     char line[512];
     Dl_info where;
     if (rip - (uintptr_t)image < 0x10000000)
@@ -317,11 +344,11 @@ static void fault(int sig, siginfo_t *info, void *context) {
 #endif
     /* A guest fault: its thread and the game's call chain (return addresses along rbp, read with
      * process_vm_readv so a broken chain cannot fault again). */
-    if (rip - (uintptr_t)image < 0x10000000) {
+    if (uc && rip - (uintptr_t)image < 0x10000000) {
         char thread[32] = "?";
         pthread_getname_np(pthread_self(), thread, sizeof(thread));
         int at = snprintf(line, sizeof(line), "  thread %s; calls:", thread);
-        uintptr_t rbp = (uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
+        uintptr_t rbp = (uintptr_t)GUEST_RBP(uc);
         for (int i = 0; i < 12 && rbp && at < (int)sizeof(line) - 24; ++i) {
             uintptr_t frame[2] = {0, 0};
             struct iovec local = {frame, sizeof(frame)}, remote = {(void *)rbp, sizeof(frame)};
@@ -359,9 +386,9 @@ static void fault(int sig, siginfo_t *info, void *context) {
     /* A jump through a null pointer: dladdr cannot name RIP, but the return address pushed by
      * the caller is still on the stack and the arguments name the call that produced the call. */
 #ifndef _WIN32
-    if (rip == 0) {
+    if (rip == 0 && uc) {
         uintptr_t caller_pc = 0;
-        uintptr_t rsp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+        uintptr_t rsp = (uintptr_t)GUEST_RSP(uc);
         struct iovec local = {&caller_pc, sizeof(caller_pc)}, remote = {(void *)rsp, sizeof(caller_pc)};
         if (rsp && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)sizeof(caller_pc)) {
             Dl_info cw;
@@ -369,15 +396,15 @@ static void fault(int sig, siginfo_t *info, void *context) {
                 snprintf(line, sizeof(line), "  caller [rsp]=%p (%s+0x%lx %s) rdi=%#lx rsi=%#lx rax=%#lx\n",
                          (void *)caller_pc, cw.dli_fname, (unsigned long)(caller_pc - (uintptr_t)cw.dli_fbase),
                          cw.dli_sname ? cw.dli_sname : "?",
-                         (unsigned long)uc->uc_mcontext.gregs[REG_RDI],
-                         (unsigned long)uc->uc_mcontext.gregs[REG_RSI],
-                         (unsigned long)uc->uc_mcontext.gregs[REG_RAX]);
+                         (unsigned long)GUEST_RDI(uc),
+                         (unsigned long)GUEST_RSI(uc),
+                         (unsigned long)GUEST_RAX(uc));
             else
                 snprintf(line, sizeof(line), "  caller [rsp]=%p rdi=%#lx rsi=%#lx rax=%#lx\n",
                          (void *)caller_pc,
-                         (unsigned long)uc->uc_mcontext.gregs[REG_RDI],
-                         (unsigned long)uc->uc_mcontext.gregs[REG_RSI],
-                         (unsigned long)uc->uc_mcontext.gregs[REG_RAX]);
+                         (unsigned long)GUEST_RDI(uc),
+                         (unsigned long)GUEST_RSI(uc),
+                         (unsigned long)GUEST_RAX(uc));
             ssize_t written_ = write(2, line, strlen(line));
             (void)written_;
         }
@@ -406,34 +433,37 @@ static void write_hex(char *out, uint64_t v) {
     const char digits[] = "0123456789abcdef";
     for (int i = 0; i < 16; ++i) out[i] = digits[(v >> (60 - i * 4)) & 15];
 }
-static void dump_frames(ucontext_t *uc) {
+static void dump_frames(void *context) {
+    GuestContext guest_storage;
+    GuestContext *uc = guest_context_of_signal(context, &guest_storage);
     char line[] = "  tid=0000000000000000 rip=0000000000000000 image-relative=0000000000000000 host-relative=0000000000000000\n";
-    uintptr_t rip=(uintptr_t)uc->uc_mcontext.gregs[REG_RIP], rbp=(uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
+    uintptr_t rip=host_fault_pc(context), rbp=uc ? (uintptr_t)GUEST_RBP(uc) : 0;
     uint64_t tid=(uint64_t)gettid();
     /* First argument register: the lock address when a thread waits on a futex. */
     char arg[]="  tid=0000000000000000 rdi=0000000000000000\n";
-    write_hex(arg+6,tid); write_hex(arg+27,(uint64_t)uc->uc_mcontext.gregs[REG_RDI]);
+    write_hex(arg+6,tid); write_hex(arg+27,uc ? guest_gpr(uc,7) : 0);
     { ssize_t written_=write(2,arg,sizeof(arg)-1); (void)written_; }
     /* All the registers and the top of the stack: what a thread waits for (a lock, a job, an event)
      * is in them; the hang of a game thread is read from here afterwards. */
-    {
+    if (uc) { /* no guest registers on native arm64 outside translated code */
+        /* By x86 register number (guest_gpr). */
         static const struct { const char *name; int reg; } regs[]={
-            {"rax",REG_RAX},{"rbx",REG_RBX},{"rcx",REG_RCX},{"rdx",REG_RDX},{"rsi",REG_RSI},{"rdi",REG_RDI},
-            {"rbp",REG_RBP},{"rsp",REG_RSP},{"r8",REG_R8},{"r9",REG_R9},{"r10",REG_R10},{"r11",REG_R11},
-            {"r12",REG_R12},{"r13",REG_R13},{"r14",REG_R14},{"r15",REG_R15},
+            {"rax",0},{"rbx",3},{"rcx",1},{"rdx",2},{"rsi",6},{"rdi",7},
+            {"rbp",5},{"rsp",4},{"r8",8},{"r9",9},{"r10",10},{"r11",11},
+            {"r12",12},{"r13",13},{"r14",14},{"r15",15},
         };
         for (size_t i=0;i<sizeof(regs)/sizeof(*regs);++i) {
             char r[]="  tid=0000000000000000 NNN=0000000000000000\n";
             write_hex(r+6,tid);
             r[23]=regs[i].name[0]; r[24]=regs[i].name[1]; r[25]=regs[i].name[2] ? regs[i].name[2] : ' ';
-            write_hex(r+27,(uint64_t)uc->uc_mcontext.gregs[regs[i].reg]);
+            write_hex(r+27,guest_gpr(uc,regs[i].reg));
             { ssize_t written_=write(2,r,sizeof(r)-1); (void)written_; }
         }
         /* What the pointer registers point at (guest addresses only): the 8 qwords there, so the
          * object a thread waits on can be read from the log. */
-        static const int pointer_regs[]={REG_RDI,REG_RSI,REG_RBX,REG_R12,REG_R13,REG_R14,REG_R15,REG_RCX,REG_RDX};
+        static const int pointer_regs[]={7,6,3,12,13,14,15,1,2}; /* rdi rsi rbx r12-r15 rcx rdx */
         for (size_t i=0;i<sizeof(pointer_regs)/sizeof(*pointer_regs);++i) {
-            const uintptr_t p=(uintptr_t)uc->uc_mcontext.gregs[pointer_regs[i]];
+            const uintptr_t p=(uintptr_t)guest_gpr(uc,pointer_regs[i]);
             if (p<0x800000000ull || p>=0x1200000000ull) continue;
             uint64_t words[8];
             struct iovec local={words,sizeof(words)}, remote={(void *)p,sizeof(words)};
@@ -446,7 +476,7 @@ static void dump_frames(ucontext_t *uc) {
                 { ssize_t written_=write(2,m,sizeof(m)-1); (void)written_; }
             }
         }
-        uintptr_t sp=(uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+        uintptr_t sp=(uintptr_t)guest_gpr(uc,4);
         for (int i=0;i<24;++i) {
             uint64_t word=0;
             struct iovec local={&word,sizeof(word)}, remote={(void *)(sp+8*(uintptr_t)i),sizeof(word)};
@@ -474,6 +504,7 @@ static void watchdog(int sig, siginfo_t *info, void *context) {
     const char head[]="STOP: watchdog timeout; thread stacks:\n";
     { ssize_t written_=write(2,head,sizeof(head)-1); (void)written_; }
     dump_frames(context);
+#if !defined(__APPLE__) /* the other threads by thread id (/proc, tgkill): Linux's */
     int dir=open("/proc/self/task",O_RDONLY|O_DIRECTORY);
     char buffer[4096];
     long n;
@@ -485,6 +516,7 @@ static void watchdog(int sig, siginfo_t *info, void *context) {
             if (tid>0 && tid!=self) { syscall(SYS_tgkill,getpid(),tid,SIGUSR2); usleep(20000); }
             at+=d->reclen;
         }
+#endif
     usleep(100000);
     _exit(128 + sig);
 }
@@ -629,7 +661,11 @@ void runtime_restart(void) {
     }
     _exit(0);
 #else
+#ifdef __APPLE__
+    for (int fd = 3, last = getdtablesize(); fd < last; ++fd) close(fd);
+#else
     syscall(SYS_close_range, 3u, ~0u, 0u);
+#endif
     execlp("bash", "bash", "run.sh", (char *)NULL);
     perror("runtime_restart: exec");
     _exit(1);
@@ -638,12 +674,14 @@ void runtime_restart(void) {
 
 int bb_probe_main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
        non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits. */
     mallopt(M_ARENA_MAX,1);
     mallopt(M_MMAP_THRESHOLD,32*1024*1024);
 #endif
+    /* macOS has no brk heap below 1 TiB: the objects handed to the guest need a low allocator there
+     * (open: before the game runs on macOS). */
     /* --help and the argument count of every command: a mistyped command used to fall through
      * to the game path. Based on SrShadowy/bloodborne_pc@49250fe by SrShadowy
      * (GPL-2.0-or-later). */
@@ -871,7 +909,9 @@ int bb_probe_main(int argc, char **argv) {
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
 #ifndef _WIN32
+#if !defined(__APPLE__)
     { const char *w = getenv("BB_FAULT_WAIT"); if (w && !strcmp(w, "1")) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0); }
+#endif
 #endif
     Dl_info self_info;
     if (dladdr((void *)bb_probe_main,&self_info)) exe_base=(uintptr_t)self_info.dli_fbase;
@@ -1118,6 +1158,14 @@ int bb_probe_main(int argc, char **argv) {
     patch_make_pages_executable(segments, ns);
     if (!executable_entry) fail("entry is not executable");
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
+#if defined(__aarch64__)
+    /* Native arm64: the game's code, and the x86 stubs of unresolved imports, run in bbcpu. */
+    bb_image_base = (uint64_t)(uintptr_t)image; /* bbcpu's reports: offsets in the game's image */
+    for (uint64_t i = 0; i < ns; ++i)
+        if (segments[i].flags & 1) bbcpu_add_guest_code((uintptr_t)(image + segments[i].address), segments[i].size);
+    bbcpu_add_guest_code((uintptr_t)traps, round_page((import_count + 1) * 32));
+    puts("CPU: the game's code runs in bbcpu");
+#endif
     runtime_orbis_fpu(); /* the PS4's state from the module initializers and the game's main on */
     if (native_libc) {
         for (uint64_t m=0;m<module_count;++m) {
@@ -1135,8 +1183,12 @@ int bb_probe_main(int argc, char **argv) {
         /* Dependencies start in link order (libc first), as the PS4 dynamic linker does. */
         for (uint64_t m=0;m<module_count;++m) {
             printf("Starting linked module %" PRIu64 " at image offset 0x%" PRIx64 "; native bindings=%" PRIu64 "\n",m,modules[m].init,nb);
+#if defined(__aarch64__)
+            int result=(int)bb_guest_call3((const void *)(image+modules[m].init),0,0,0);
+#else
             typedef int (ABI *ModuleInit)(uint64_t,void *,void *);
             int result=((ModuleInit)(image+modules[m].init))(0,NULL,NULL);
+#endif
             printf("Module %" PRIu64 " initializer returned %d\n",m,result);
             if (result) fail("module initializer failed");
         }
@@ -1183,7 +1235,14 @@ int bb_probe_main(int argc, char **argv) {
     enum { MAIN_STACK=8*1024*1024 };
     unsigned char *stack=runtime_low_map(MAIN_STACK,PROT_READ|PROT_WRITE);
     if (!stack) fail("cannot allocate guest main stack");
+#if defined(__aarch64__)
+    { /* bbcpu runs the game from its entry, on the same stack */
+        const uint64_t entry_args[2]={(uint64_t)(uintptr_t)&params,(uint64_t)(uintptr_t)guest_exit};
+        bbcpu_call_on_stack((uintptr_t)(image+entry),2,entry_args,stack,MAIN_STACK-64);
+    }
+#else
     enter_on_stack(image+entry,&params,(void *)guest_exit,stack+MAIN_STACK-64);
+#endif
 #endif
     fail("entry unexpectedly returned");
     return 1;

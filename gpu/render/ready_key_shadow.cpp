@@ -46,7 +46,7 @@ namespace {
 std::atomic<bool> sample_caps_any{true};
 std::atomic<bool> sample_caps_depth{true};
 
-#if !defined(__x86_64__) && !defined(_M_X64)
+#if !defined(__x86_64__) && !defined(_M_X64) && !defined(__aarch64__)
 inline std::uint64_t __rdtsc() {
     return 0;
 }

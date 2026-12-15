@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstring>
 
+#if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
+#endif
 
 #include "render/ready_trap_memo.h"
 #include "platform/ps4_core_api.h"

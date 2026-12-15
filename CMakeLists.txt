@@ -71,7 +71,7 @@ add_executable(zero-cp-records-test
     gpu/cp/zero_cp_records.cpp)
 target_compile_options(zero-cp-records-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(zero-cp-records-test PRIVATE
-    ${BINE_SDK_INCLUDE_DIR} . gpu gpu/platforms/ps4 gpu/third_party/half/include)
+    ${BINE_SDK_INCLUDE_DIR} gpu gpu/platforms/ps4 gpu/third_party/half/include)
 add_test(NAME zero-cp-records-test COMMAND zero-cp-records-test)
 
 add_executable(zero-cp-assembler-test
@@ -80,7 +80,7 @@ add_executable(zero-cp-assembler-test
     gpu/cp/zero_cp_records.cpp)
 target_compile_options(zero-cp-assembler-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(zero-cp-assembler-test PRIVATE
-    ${BINE_SDK_INCLUDE_DIR} . gpu gpu/platforms/ps4 gpu/third_party/half/include)
+    ${BINE_SDK_INCLUDE_DIR} gpu gpu/platforms/ps4 gpu/third_party/half/include)
 add_test(NAME zero-cp-assembler-test COMMAND zero-cp-assembler-test)
 
 add_executable(test_cpu_slimming_phase1 tests/test_cpu_slimming_phase1.cpp)
@@ -203,9 +203,52 @@ add_custom_target(ps4_shaders DEPENDS ${PS4_GENERATED_HEADERS})
 file(GLOB_RECURSE PS4_PLATFORM_SOURCES CONFIGURE_DEPENDS gpu/platform/*.cpp)
 if (NOT WIN32)
     list(FILTER PS4_PLATFORM_SOURCES EXCLUDE REGEX "/gpu/platform/win32/")
+endif()
+# macOS: the Linux interfaces under their Linux names (gpu/platform/macos), as win32/ does for
+# Windows. Native arm64: the guest's code runs in bbcpu, which executes F16C and SSE4a itself, so
+# the host-CPU emulators give way to arm64_emulation.cpp.
+set(BINE_ARM64 OFF)
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" OR CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+    set(BINE_ARM64 ON)
+endif()
+if (APPLE)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platform/macos/include/bine_macos.h>")
+    include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platform/macos/include)
 else()
+    list(FILTER PS4_PLATFORM_SOURCES EXCLUDE REGEX "/gpu/platform/macos/")
+endif()
+if (BINE_ARM64)
+    list(FILTER PS4_PLATFORM_SOURCES EXCLUDE REGEX "/gpu/platform/(f16c|sse4a)_emulation\\.cpp$")
+else()
+    list(FILTER PS4_PLATFORM_SOURCES EXCLUDE REGEX "/gpu/platform/macos/arm64_emulation\\.cpp$")
+endif()
+if (WIN32)
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mno-ms-bitfields>)
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platform/win32/include/bbport_win32.h>")
+endif()
+# Native arm64 (macOS): the host-side x86 intrinsics (cycle counts, spin waits, CRC32C) on arm64
+# instructions; the guest's x86-64 code runs in bbcpu.
+if (BINE_ARM64)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/gpu/platform/macos/include/bine_arm64.h>")
+    # The guest's x86-64 code runs in bbcpu (https://github.com/bloodborne-native/bbcpu): its
+    # header for trap handlers and guest registers (gpu/common/guest_context.h).
+    set(BBCPU_DIR "" CACHE PATH "bbcpu checkout (native arm64)")
+    if (NOT EXISTS "${BBCPU_DIR}/src/cpu/bbcpu.h")
+        message(FATAL_ERROR "Native arm64 needs bbcpu: pass -DBBCPU_DIR=/path/to/bbcpu (a checkout of https://github.com/bloodborne-native/bbcpu).")
+    endif()
+    include_directories(${BBCPU_DIR}/src/cpu)
+    # bbcpu's build.sh makes out/libbbcpu.a (built against the same Zydis, Zydis::Zydis below).
+    if (NOT EXISTS "${BBCPU_DIR}/out/libbbcpu.a")
+        message(FATAL_ERROR "bbcpu is not built: run build.sh in ${BBCPU_DIR} (out/libbbcpu.a).")
+    endif()
+    set(BBCPU_LIBRARIES "${BBCPU_DIR}/out/libbbcpu.a")
+endif()
+# Zydis's package names its Zycore by bare name: on macOS the prefix it lives in is not on the
+# linker's default path.
+if (APPLE)
+    find_library(BINE_ZYCORE Zycore REQUIRED)
+    get_filename_component(BINE_ZYCORE_DIR "${BINE_ZYCORE}" DIRECTORY)
+    link_directories(${BINE_ZYCORE_DIR})
 endif()
 
 file(GLOB_RECURSE PS4_SHADER_FRONTEND_SOURCES CONFIGURE_DEPENDS gpu/platforms/ps4/shader/*.cpp)
@@ -269,13 +312,40 @@ if (WIN32)
 endif()
 target_compile_definitions(bine_ps4 PRIVATE BINE_STANDALONE_PS4 BOOST_ASIO_STANDALONE NDEBUG)
 target_compile_options(bine_ps4 PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
-if (NOT WIN32)
+if (APPLE)
+    # Apple's linker has no version scripts: the exports of cmake/bine_ps4.map as an
+    # exported-symbols list (C names with a leading underscore). It reports undefined symbols
+    # by default (no --no-undefined) and binds a dylib's own calls directly.
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_ps4.map" bine_ps4_map_lines)
+    set(bine_ps4_exports "")
+    foreach(line IN LISTS bine_ps4_map_lines)
+        if (line MATCHES "^[ \t]*([A-Za-z_][A-Za-z0-9_]*);")
+            string(APPEND bine_ps4_exports "_${CMAKE_MATCH_1}\n")
+        endif()
+    endforeach()
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bine_ps4.exports" "${bine_ps4_exports}")
+    set_property(TARGET bine_ps4 APPEND PROPERTY
+        LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_ps4.map")
+    target_link_options(bine_ps4 PRIVATE
+        "-Wl,-exported_symbols_list,${CMAKE_CURRENT_BINARY_DIR}/bine_ps4.exports")
+elseif (NOT WIN32)
     set_property(TARGET bine_ps4 APPEND PROPERTY
         LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_ps4.map")
     target_link_options(bine_ps4 PRIVATE
         -Wl,--no-undefined
         -Wl,-Bsymbolic-functions
         "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_ps4.map")
+endif()
+if (APPLE)
+    # The full engine's symbols the frontend declares weak (runtime_gpu_host.h, probe.c,
+    # kernel_api.c): resolved when the engine is loaded, as weak undefined symbols are on ELF.
+    foreach(symbol BineGetGpuHostApi g_runtime_gpu_host_api bb_verify_contributors_table
+                   bb_contributors_table_anchor bbgpu_gpu_touched bbgpu_straddle_report)
+        target_link_options(bine_ps4 PRIVATE "LINKER:-U,_${symbol}")
+    endforeach()
+endif()
+if (BINE_ARM64)
+    target_link_libraries(bine_ps4 PRIVATE ${BBCPU_LIBRARIES})
 endif()
 target_link_libraries(bine_ps4 PRIVATE Boost::headers magic_enum::magic_enum tsl::robin_map
     PkgConfig::XXHASH PkgConfig::SDL3 PkgConfig::FFMPEG miniz::miniz Zydis::Zydis fmt::fmt
@@ -297,6 +367,9 @@ if (BINE_PS4_BUILD_RUNTIME)
     add_library(bine_ps4_runtime_core STATIC
         src/vulkan_smoke.c
         ${PS4_RUNTIME_C_SOURCES})
+    if (APPLE)
+        target_sources(bine_ps4_runtime_core PRIVATE gpu/platform/macos/posix_macos.c)
+    endif()
     set_target_properties(bine_ps4_runtime_core PROPERTIES
         C_STANDARD 11
         C_EXTENSIONS ON
@@ -340,7 +413,10 @@ if (BINE_PS4_BUILD_RUNTIME)
     target_compile_definitions(bine_ps4 PRIVATE BINE_PS4_HAS_RUNTIME=1)
     target_include_directories(bine_ps4 PRIVATE src)
     target_link_libraries(bine_ps4 PRIVATE bine_ps4_runtime)
-    if (NOT WIN32)
+    if (APPLE)
+        # Mach-O symbol names carry a leading underscore.
+        target_link_options(bine_ps4 PRIVATE -Wl,-u,_bine_dev_register_export)
+    elseif (NOT WIN32)
         target_link_options(bine_ps4 PRIVATE -Wl,-u,bine_dev_register_export)
     endif()
 endif()
@@ -1440,4 +1516,62 @@ if (TARGET bbgpu)
     target_include_directories(hle-exact-gaps-and-stage-reuse-test PRIVATE ${BB_PS4_DIAGNOSTIC_INCLUDES})
     target_link_libraries(hle-exact-gaps-and-stage-reuse-test PRIVATE bbgpu Threads::Threads)
     add_test(NAME hle-exact-gaps-and-stage-reuse-test COMMAND hle-exact-gaps-and-stage-reuse-test)
+endif()
+
+# The repository root holds VERSION, which on case-insensitive disks (the macOS default)
+# answers libc++'s #include <version>. Test programs that put the root on the include path
+# get it as an -iquote directory instead: the same lookup for "gpu/...", none for <...>.
+if (APPLE)
+    get_property(_bine_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach (_t IN LISTS _bine_targets)
+        get_target_property(_type ${_t} TYPE)
+        if (NOT _type STREQUAL "EXECUTABLE")
+            continue()
+        endif()
+        get_target_property(_dirs ${_t} INCLUDE_DIRECTORIES)
+        if (NOT _dirs)
+            continue()
+        endif()
+        set(_kept "")
+        set(_root OFF)
+        foreach (_d IN LISTS _dirs)
+            get_filename_component(_abs "${_d}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+            if (_abs STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+                set(_root ON)
+            else()
+                list(APPEND _kept "${_d}")
+            endif()
+        endforeach()
+        if (_root)
+            set_property(TARGET ${_t} PROPERTY INCLUDE_DIRECTORIES "${_kept}")
+            target_compile_options(${_t} PRIVATE -iquote ${CMAKE_CURRENT_SOURCE_DIR})
+        endif()
+    endforeach()
+
+    # Standalone tests written against Linux interfaces (memfd_create, cpu_set_t, SCHED_IDLE,
+    # pthread_getcpuclockid) or only built with GCC so far: not built on macOS, and listed
+    # by ctest as disabled rather than left out.
+    set(_bine_tests_not_on_macos
+        zero-cp-assembler-test
+        task1-sys-sync-zerocp-test
+        wave5-direct-submit-and-zcp-pool-test
+        wave5-primary-worker-streams-test
+        wave6-direct-bindless-no-prep-test
+        wave6-direct-hle-no-pm4-test
+        wave6-zero-overhead-primary-pool-test
+        wave7b-async-submit-present-test
+        wave7b-session-flags-fast-env-test
+        wave8-narrow-barriers-dcc-store-none-test
+        wave9a-eop-flip-latency-test
+        wave9b-vblank-deadline-test
+        wave9c-submit-latency-and-dedup-test
+        fire-fog-flicker-fixes-test)
+    foreach (_t IN LISTS _bine_tests_not_on_macos)
+        if (TARGET ${_t})
+            set_target_properties(${_t} PROPERTIES EXCLUDE_FROM_ALL ON)
+        endif()
+        if (TEST ${_t})
+            set_tests_properties(${_t} PROPERTIES DISABLED ON)
+        endif()
+    endforeach()
 endif()
