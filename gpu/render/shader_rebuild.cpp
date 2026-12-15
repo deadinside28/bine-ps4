@@ -41,7 +41,9 @@
 #else
 #include <sched.h>
 #include <sys/mman.h>
+#ifdef __linux__
 #include <sys/prctl.h>
+#endif
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <csetjmp>
@@ -1032,6 +1034,7 @@ struct SharedQueue {
 };
 
 u32 AvailableCpus() {
+#ifdef __linux__ // macOS has no affinity masks: every core is the process's
     cpu_set_t set;
     CPU_ZERO(&set);
     if (sched_getaffinity(0, sizeof(set), &set) == 0) {
@@ -1040,6 +1043,7 @@ u32 AvailableCpus() {
             return count;
         }
     }
+#endif
     return std::max(1u, std::thread::hardware_concurrency());
 }
 
@@ -1165,7 +1169,9 @@ void RunTasks(const fs::path& dir, const fs::path& staging, const std::vector<Im
         if (child == 0) {
             // The import process is killed when the game unloads the cache; its translators go
             // with it instead of writing into a staging folder the next session will delete.
+#ifdef __linux__
             prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
             if (getppid() != parent) {
                 _exit(0);
             }

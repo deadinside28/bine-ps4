@@ -73,8 +73,7 @@ bool LayerTrapHandler(void* context, void* fault_address) {
         // writes there went unseen, its VRAM copy stale for good (another game: exploding vertices
         // everywhere, 2026-10-14).
         LayerUnprotect(block); // the write runs again, now through
-        const auto* g = static_cast<const ucontext_t*>(context)->uc_mcontext.gregs;
-        const u64 rip = u64(g[REG_RIP]);
+        const u64 rip = reinterpret_cast<u64>(Common::GetRip(context));
         BbMem::WriterCensus::NoteLayerFault(rip, reinterpret_cast<u64>(fault_address));
         layer_trap_hits.emplace_back(block, rip);
     }

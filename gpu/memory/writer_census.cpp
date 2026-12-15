@@ -78,6 +78,11 @@ bool GuestCode(u64 address) {
 /// Width of the store at `rip`: enough to tell a 16/32-byte SIMD store from a scalar one and to
 /// estimate the bytes a sampled fault wrote. Unknown instructions count as one byte.
 u32 StoreWidth(u64 rip) {
+#if !defined(__x86_64__) && !defined(_M_X64)
+    // The faulting code is bbcpu's arm64 translation, not x86: the width is unknown.
+    (void)rip;
+    return 0;
+#endif
     const auto* p = reinterpret_cast<const u8*>(rip);
     u32 i = 0;
     bool opsize = false, rexw = false, rep = false, repne = false;
@@ -409,8 +414,7 @@ bool OnFault(void* context, u64 address) {
         return false;
     }
     TakeSamplePage(page);
-    const auto* regs = static_cast<const ucontext_t*>(context)->uc_mcontext.gregs;
-    const u64 rip = u64(regs[REG_RIP]);
+    const u64 rip = reinterpret_cast<u64>(Common::GetRip(context));
     g_faults.fetch_add(1, std::memory_order_relaxed);
     const u32 width = StoreWidth(rip);
     g_source_events[3].fetch_add(1, std::memory_order_relaxed);
@@ -508,8 +512,8 @@ void Report() {
 extern "C" {
 int bbgpu_writer_census = 0;
 
-void bbgpu_writer_note_write(std::uintptr_t address, std::uint64_t size, int source,
-                             std::uintptr_t caller) {
+void bbgpu_writer_note_write(std::uint64_t address, std::uint64_t size, int source,
+                             std::uint64_t caller) {
     if (!bbgpu_writer_census) {
         return;
     }

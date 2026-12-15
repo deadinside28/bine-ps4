@@ -20,7 +20,8 @@
 namespace Vulkan {
 
 void DumpAllThreadStacks(const char* bine_reason) {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
+    // macOS: every thread is reached through /proc and tgkill here, which it does not have.
     (void)bine_reason;
 #else
     // The handler is the loader's (src/probe.c). Without it SIGUSR2 terminates the process: a

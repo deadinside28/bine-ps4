@@ -40,20 +40,28 @@
 #define BB_FONT_SECTION ".section .rdata,\"dr\"\n"
 #define BB_FONT_HIDDEN(name) ""
 #define BB_FONT_END ".text\n"
+#define BB_FONT_SYMBOL(name) name
+#elif defined(__APPLE__)
+// Mach-O: read-only data in __TEXT,__const, C names with a leading underscore.
+#define BB_FONT_SECTION ".section __TEXT,__const\n"
+#define BB_FONT_HIDDEN(name) ".private_extern _" name "\n"
+#define BB_FONT_END ".text\n"
+#define BB_FONT_SYMBOL(name) "_" name
 #else
 #define BB_FONT_SECTION ".section .rodata\n"
 #define BB_FONT_HIDDEN(name) ".hidden " name "\n"
 #define BB_FONT_END ".previous\n"
+#define BB_FONT_SYMBOL(name) name
 #endif
 asm(BB_FONT_SECTION
     ".balign 16\n"
     BB_FONT_HIDDEN("bb_font_ttf")
-    ".global bb_font_ttf\n"
-    "bb_font_ttf:\n"
+    ".global " BB_FONT_SYMBOL("bb_font_ttf") "\n"
+    BB_FONT_SYMBOL("bb_font_ttf") ":\n"
     ".incbin \"" BB_FONT_PATH "\"\n"
     BB_FONT_HIDDEN("bb_font_ttf_end")
-    ".global bb_font_ttf_end\n"
-    "bb_font_ttf_end:\n"
+    ".global " BB_FONT_SYMBOL("bb_font_ttf_end") "\n"
+    BB_FONT_SYMBOL("bb_font_ttf_end") ":\n"
     BB_FONT_END);
 extern "C" const unsigned char bb_font_ttf[];
 extern "C" const unsigned char bb_font_ttf_end[];

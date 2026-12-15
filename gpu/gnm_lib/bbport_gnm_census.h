@@ -61,5 +61,5 @@ extern "C" {
 /// Set once when libbbgpu is loaded (BB_COHERENCE_CENSUS=1): the C runtime checks it before
 /// calling the counter, so an ordinary run pays one load and branch per guest libc copy.
 extern int bbgpu_coherence_census;
-void bbgpu_coherence_note_write(std::uintptr_t address, std::uint64_t size, int source);
+void bbgpu_coherence_note_write(std::uint64_t address, std::uint64_t size, int source);
 }

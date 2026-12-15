@@ -26,7 +26,7 @@ class Scheduler;
 namespace VideoCore {
 
 struct ImageInfo;
-class Image;
+struct Image;
 
 namespace TextureReplace {
 

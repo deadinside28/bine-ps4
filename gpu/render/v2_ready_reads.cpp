@@ -476,8 +476,8 @@ struct Ranges {
                 newest = std::max(newest, large[slot]);
             }
             if (medium_summary[slot] > done) {
-                const VAddr lo = std::max(address, c << LargeShift);
-                const VAddr hi = std::min(end, (c + 1) << LargeShift);
+                const VAddr lo = std::max<u64>(address, c << LargeShift);
+                const VAddr hi = std::min<u64>(end, (c + 1) << LargeShift);
                 for (u64 p = lo >> MediumShift; p <= (hi - 1) >> MediumShift; ++p) {
                     const u64 tick = medium[Slot(p, MediumBits)];
                     if (tick > done) {
@@ -486,8 +486,8 @@ struct Ranges {
                 }
             }
             if (small_summary[slot] > done) {
-                const VAddr lo = std::max(address, c << LargeShift);
-                const VAddr hi = std::min(end, (c + 1) << LargeShift);
+                const VAddr lo = std::max<u64>(address, c << LargeShift);
+                const VAddr hi = std::min<u64>(end, (c + 1) << LargeShift);
                 for (u64 g = lo >> SmallShift; g <= (hi - 1) >> SmallShift; ++g) {
                     const u64 tick = small[Slot(g, SmallBits)];
                     if (tick > done) {

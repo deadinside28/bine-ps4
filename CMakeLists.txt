@@ -5,6 +5,11 @@
 # with zero internal `bine` headers and zero `-Wl,--allow-shlib-undefined`.
 cmake_minimum_required(VERSION 3.22)
 project(bine-ps4 LANGUAGES C CXX)
+
+# Some targets turn off GCC-only warnings (-Wno-class-memaccess); clang does not know them.
+if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    add_compile_options(-Wno-unknown-warning-option)
+endif()
 enable_testing()
 
 set(CMAKE_CXX_STANDARD 23)
@@ -340,7 +345,8 @@ if (APPLE)
     # The full engine's symbols the frontend declares weak (runtime_gpu_host.h, probe.c,
     # kernel_api.c): resolved when the engine is loaded, as weak undefined symbols are on ELF.
     foreach(symbol BineGetGpuHostApi g_runtime_gpu_host_api bb_verify_contributors_table
-                   bb_contributors_table_anchor bbgpu_gpu_touched bbgpu_straddle_report)
+                   bb_contributors_table_anchor bbgpu_gpu_touched bbgpu_straddle_report
+                   bbgpu_window_loop)
         target_link_options(bine_ps4 PRIVATE "LINKER:-U,_${symbol}")
     endforeach()
 endif()
@@ -737,6 +743,14 @@ if (_bine_ps4_full_engine)
         -Wno-missing-field-initializers)
     if (NOT WIN32)
         target_compile_options(bbgpu PRIVATE -ftls-model=initial-exec)
+    endif()
+    if (APPLE)
+        # The Linux interfaces under their Linux names (gpu/platform/macos) for this library too,
+        # and, as --allow-shlib-undefined does on Linux, the runtime's symbols (runtime_*,
+        # bb_fault_wait, bbcpu_*) come from the process that loads it.
+        target_sources(bbgpu PRIVATE gpu/platform/macos/posix_macos.c)
+        target_link_options(bbgpu PRIVATE -Wl,-undefined,dynamic_lookup)
+    elseif (NOT WIN32)
         target_link_options(bbgpu PRIVATE -Wl,--allow-shlib-undefined)
         if (BB_NO_SEMANTIC_INTERPOSITION)
             target_compile_options(bbgpu PRIVATE -fno-semantic-interposition)
@@ -929,12 +943,26 @@ if (_bine_ps4_full_engine)
             third_party/LibAtrac9/C/src)
         target_compile_definitions(bb-probe PRIVATE BINE_STANDALONE_PS4)
         target_compile_options(bb-probe PRIVATE -Wall -Wextra -Werror)
-        if (NOT WIN32)
+        if (APPLE)
+            # Every arm64 macOS executable is position independent; Mach-O spells $ORIGIN
+            # @executable_path.
+            target_link_options(bb-probe PRIVATE -Wl,-rpath,@executable_path -Wl,-rpath,@executable_path/gpu)
+            # libbbgpu looks up the runtime's symbols (runtime_*, bb_*, bbcpu_*) in this executable at
+            # load. GNU ld pulls the archive members a linked shared library needs; Apple's linker
+            # takes only the members the executable itself references, so the archives go in whole.
+            # ENABLE_EXPORTS adds no flag on Apple: -export_dynamic keeps those globals through LTO,
+            # as -rdynamic does on Linux.
+            target_link_options(bb-probe PRIVATE
+                -Wl,-export_dynamic
+                -Wl,-force_load,$<TARGET_FILE:bine_ps4_runtime_core>
+                -Wl,-force_load,${BBCPU_DIR}/out/libbbcpu.a)
+        elseif (NOT WIN32)
             target_link_options(bb-probe PRIVATE -no-pie -Wl,-rpath,$ORIGIN -Wl,-rpath,$ORIGIN/gpu)
         endif()
         target_link_libraries(bb-probe PRIVATE
             bbgpu
             bine_ps4_runtime_core
+            ${BBCPU_LIBRARIES}
             bine_ps4_atrac9
             PkgConfig::SDL3
             Vulkan::Vulkan
@@ -968,6 +996,12 @@ if (_bine_ps4_full_engine)
             Threads::Threads
             ${CMAKE_DL_LIBS}
             $<$<NOT:$<BOOL:${WIN32}>>:m>)
+        if (BINE_ARM64)
+            # Native arm64: the runtime core calls into bbcpu (guest calls, guest code ranges).
+            # bbcpu reads bb_image_base weakly (bb-probe defines it); there is no image here.
+            target_link_libraries(sema-test PRIVATE ${BBCPU_LIBRARIES})
+            target_link_options(sema-test PRIVATE -Wl,-U,_bb_image_base)
+        endif()
         add_test(NAME sema-test COMMAND sema-test)
     endif()
 
@@ -1554,7 +1588,7 @@ if (APPLE)
     endforeach()
 
     # Standalone tests written against Linux interfaces (memfd_create, cpu_set_t, SCHED_IDLE,
-    # pthread_getcpuclockid) or only built with GCC so far: not built on macOS, and listed
+    # pthread_getcpuclockid), x86 inline assembly, or only built with GCC so far: not built on macOS, and listed
     # by ctest as disabled rather than left out.
     set(_bine_tests_not_on_macos
         zero-cp-assembler-test
@@ -1570,7 +1604,14 @@ if (APPLE)
         wave9a-eop-flip-latency-test
         wave9b-vblank-deadline-test
         wave9c-submit-latency-and-dedup-test
-        fire-fog-flicker-fixes-test)
+        fire-fog-flicker-fixes-test
+        gnm-dcb-replace-test
+        task3-draw-fast-inline-push-test
+        dgpu-200fps-fixes-test
+        # Open on macOS: upscale-adapter-test needs a device with nullDescriptor, which MoltenVK
+        # lacks; v2-aux-and-info-test's fragment case reads its T# and S# as zeros.
+        upscale-adapter-test
+        v2-aux-and-info-test)
     foreach (_t IN LISTS _bine_tests_not_on_macos)
         if (TARGET ${_t})
             set_target_properties(${_t} PROPERTIES EXCLUDE_FROM_ALL ON)

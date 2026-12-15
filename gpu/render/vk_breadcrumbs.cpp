@@ -83,6 +83,8 @@ void EnsureBreadcrumbsConfigured() {
     });
 }
 
+// The state is the core's shared memory, written there; it reaches us through a const pointer.
+// Loads go through std::atomic_ref<T> over a const_cast: Apple's libc++ has no atomic_ref<const T>.
 [[nodiscard]] const BineGpuBreadcrumbsSharedState* SharedState() noexcept {
     static const BineGpuBreadcrumbsSharedState* const st =
         RenderAbi::RequireRenderApi()->breadcrumbs_shared_state();
@@ -126,18 +128,18 @@ u32 NewStream(const Instance& instance, const char* name) {
 bool Enabled() noexcept {
     const BineGpuBreadcrumbsSharedState* st = SharedState();
     return st != nullptr &&
-           std::atomic_ref<const uint32_t>(st->enabled).load(std::memory_order_acquire) != 0u;
+           std::atomic_ref<uint32_t>(const_cast<uint32_t&>(st->enabled)).load(std::memory_order_acquire) != 0u;
 }
 
 bool DrawCrumbsEnabled() noexcept {
     const BineGpuBreadcrumbsSharedState* st = SharedState();
-    return st != nullptr && std::atomic_ref<const uint32_t>(st->draw_crumbs_enabled)
+    return st != nullptr && std::atomic_ref<uint32_t>(const_cast<uint32_t&>(st->draw_crumbs_enabled))
                                     .load(std::memory_order_acquire) != 0u;
 }
 
 bool InternalCrumbsEnabled() noexcept {
     const BineGpuBreadcrumbsSharedState* st = SharedState();
-    return st != nullptr && std::atomic_ref<const uint32_t>(st->internal_crumbs_enabled)
+    return st != nullptr && std::atomic_ref<uint32_t>(const_cast<uint32_t&>(st->internal_crumbs_enabled))
                                     .load(std::memory_order_acquire) != 0u;
 }
 

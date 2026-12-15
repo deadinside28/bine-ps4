@@ -554,7 +554,7 @@ void Report() {
 extern "C" {
 int bbgpu_coherence_census = 0;
 
-void bbgpu_coherence_note_write(std::uintptr_t address, std::uint64_t size, int source) {
+void bbgpu_coherence_note_write(std::uint64_t address, std::uint64_t size, int source) {
     if (!bbgpu_coherence_census || source < 0 || source >= int(BbGnmCensus::SourceCount)) {
         return;
     }

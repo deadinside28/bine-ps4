@@ -1964,7 +1964,7 @@ private:
                 if (bine_useSummary && summary[Slot(bine_c, 4)].load(std::memory_order_relaxed) <= bine_done) {
                     continue; // nothing newer noted over these 2 MiB
                 }
-                const u64 bine_lo = std::max(bine_address, bine_c << SummaryShift);
+                const u64 bine_lo = std::max<u64>(bine_address, bine_c << SummaryShift);
                 const u64 bine_hi = std::min(bine_end, (bine_c + 1) << SummaryShift);
                 for (u32 bine_level = 0; bine_level < 4; ++bine_level) {
                     if (level_newest[bine_level].load(std::memory_order_relaxed) <= bine_done) {

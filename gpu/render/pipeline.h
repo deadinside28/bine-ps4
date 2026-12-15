@@ -483,11 +483,13 @@ protected:
     mutable std::once_flag ready_read_plan_once;
     mutable ReadyReadPlan ready_read_plan;
     mutable std::array<std::once_flag, 4> flat_row_dep_once{};
-    mutable std::array<std::unique_ptr<V2Ready::FlatRowDepMap>, 4> flat_row_dep_cache{};
+    // No {}: with it libc++ instantiates the deleter wherever this header is included, and
+    // FlatRowDepMap is incomplete here. The pointers start out null either way.
+    mutable std::array<std::unique_ptr<V2Ready::FlatRowDepMap>, 4> flat_row_dep_cache;
 };
 
 struct ComputePipelineKey {
-    std::size_t value;
+    u64 value;
 
     [[nodiscard]] friend bool operator==(const ComputePipelineKey&,
                                         const ComputePipelineKey&) = default;
@@ -532,7 +534,7 @@ private:
 
 /// The fixed-function state baked into a graphics pipeline (compared bytewise).
 struct GraphicsPipelineKey {
-    std::array<std::size_t, MaxShaderStages> stage_hashes{};
+    std::array<u64, MaxShaderStages> stage_hashes{};
     std::array<vk::Format, MaxVertexBufferCount> vertex_buffer_formats{};
     u32 patch_control_points{};
     u32 num_color_attachments{};
@@ -705,14 +707,14 @@ inline vk::Pipeline Pipeline::ResolveHandleSlow() const noexcept {
         if (CanLatchActiveHandle()) {
             active = active_handle.load(std::memory_order_acquire);
             if (active != VK_NULL_HANDLE) {
-                const vk::Pipeline resolved{active};
+                vk::Pipeline resolved{active}; // clang's __atomic_store takes a non-const value
                 __atomic_store(&ready_handle_, &resolved, __ATOMIC_RELAXED);
                 return resolved;
             }
         }
         return vk::Pipeline{active};
     }
-    const vk::Pipeline resolved = *pipeline;
+    vk::Pipeline resolved = *pipeline;
     if (resolved) {
         __atomic_store(&ready_handle_, &resolved, __ATOMIC_RELAXED);
     }

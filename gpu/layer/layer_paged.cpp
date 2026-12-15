@@ -652,7 +652,7 @@ bool BufferCache::LayerPrepareReadyPageTable(bool* out_updated) {
             if (size == 0 || addr > std::numeric_limits<u64>::max() - size) {
                 continue;
             }
-            const u64 first = std::max(window_first, addr >> block_shift);
+            const u64 first = std::max<u64>(window_first, addr >> block_shift);
             const u64 end = std::min(window_end, ((addr + size - 1) >> block_shift) + 1);
             if (first < end) {
                 scan_ranges.emplace_back(first, end);
