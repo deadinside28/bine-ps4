@@ -319,7 +319,7 @@ u64 HoleEnd(u64 phys) {
 /// the page table. A function of the buffer alone: decided again when it is bound, after the
 /// shader's permutation was chosen, an answer from the runtime's current mappings could differ
 /// (the game remaps memory while areas load) and the descriptor did not match the shader (GPUVM
-/// faults, 2026-10-23). The game's heaps are mapped at 0x1000000000 + their physical address (a
+/// faults, 2026-10-23). The game's heaps are mapped at BINE_USER_MIN + their physical address (a
 /// multiple of a granule apart), so this is the imports' boundary there; elsewhere a range it
 /// misses takes the import windows as before. BB_PAGED_CROSSING=0: windows only.
 bool CrossesImports(std::uint64_t va, std::uint64_t size) {

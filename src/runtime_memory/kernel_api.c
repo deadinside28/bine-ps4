@@ -197,7 +197,7 @@ static int32_t unmap_locked(uintptr_t start, uint64_t size) {
             mprotect((void *)a,b-a,PROT_NONE);
             continue;
         }
-        if (munmap((void *)a,b-a)) return INVALID;
+        if (guest_release(a,b-a)) return INVALID;
     }
     drop_range(start,end);
     trap_forget(start,end,1);

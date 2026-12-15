@@ -7,6 +7,7 @@
 #pragma once
 
 #include "platform/ps4_core_api.h"
+#include "common/guest_layout.h"
 #include "bbport_guest_hooks.h"
 #include "bbport_guest_code.h"
 #include "bbport_heap_sites.h"
@@ -42,7 +43,7 @@ namespace BbGuestHooks {
 
 using u64 = std::uint64_t;
 using u8 = std::uint8_t;
-constexpr u64 ImageBase = 0x800000000ull;
+constexpr u64 ImageBase = BINE_IMAGE_BASE;
 
 inline RangeCallback on_range_dead = nullptr;
 inline RangeCallback on_range_live = nullptr;

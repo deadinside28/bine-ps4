@@ -5,6 +5,7 @@
 // safe for several threads.
 
 #include "bbport_engine_fixes.h"
+#include "common/guest_layout.h"
 #include "platform/ps4_core_api.h"
 
 #include <algorithm>
@@ -25,7 +26,7 @@
 namespace BbEngineFixes {
 namespace {
 
-constexpr std::uint64_t ImageBase = 0x800000000ull;
+constexpr std::uint64_t ImageBase = BINE_IMAGE_BASE;
 /// vcvttss2si rcx, xmm0: the frame's play time in ms (xmm0 = dt * 1000), added to the save's
 /// play time (GameDataMan + 0x94) right after.
 constexpr std::uint64_t PlayTimeConvert = 0x19419de;

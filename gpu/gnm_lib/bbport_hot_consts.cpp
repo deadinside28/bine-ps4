@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "gnm_lib/bbport_hot_consts.h"
+#include "common/guest_layout.h"
 
 #include "platform/ps4_core_api.h"
 
@@ -42,8 +43,8 @@ constexpr u64 kRecentMicroseconds = 250'000;
 constexpr u32 kMaxRangePages = 32;
 /// The guest's layout (src/runtime_memory.c and low.c): host-owned image data and stacks below
 /// the user arena, the game's direct/flexible mappings in it.
-constexpr u64 kLowMin = 0x0800000000ull;
-constexpr u64 kUserMin = 0x1000000000ull;
+constexpr u64 kLowMin = BINE_LOW_MIN;
+constexpr u64 kUserMin = BINE_USER_MIN;
 
 u64 Now() {
 #if defined(__x86_64__) || defined(_M_X64)

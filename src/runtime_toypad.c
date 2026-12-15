@@ -17,6 +17,7 @@
  * BB_TOYPAD=0: no device, as before (sceUsbd finds nothing). */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "gpu/common/guest_layout.h"
 #include "runtime_env.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -626,7 +627,7 @@ static ABI void *open_vid_pid(uint16_t vendor, uint16_t product) {
     return enabled() && vendor == VENDOR && product == PRODUCT ? &handle : NULL;
 }
 static ABI int32_t device_ok(void *h) {
-    trace("ResetDevice", (long)(uintptr_t)h, (long)((uintptr_t)__builtin_return_address(0) - 0x800000000ull));
+    trace("ResetDevice", (long)(uintptr_t)h, (long)((uintptr_t)__builtin_return_address(0) - BINE_IMAGE_BASE));
     return h == &handle || h == &device ? 0 : USBD_ERROR_NO_DEVICE;
 }
 /* 0: still connected (anything else and the game takes the pad as unplugged). */

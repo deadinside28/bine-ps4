@@ -6,7 +6,10 @@
  * Guest addresses are placed below 1 TiB (PS4 user range): GPU descriptors
  * encode 40-bit addresses, so host-default 0x7f... addresses would not fit. */
 #define _GNU_SOURCE
+/* The low heap (runtime_memory/low.c) is defined here: this file keeps the system allocator. */
+#define BINE_LOW_HEAP_IMPL
 #include "runtime.h"
+#include "gpu/common/guest_layout.h"
 #include "runtime_env.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,8 +54,8 @@ static uint64_t pool_size_bytes(void) { return game_pool_bytes() + extra_pool_by
 #define GAME_POOL_SIZE game_pool_bytes()
 #define FLEXIBLE_SIZE (UINT64_C(448) * 1024 * 1024)
 #define PAGE UINT64_C(16384)
-#define USER_MIN UINT64_C(0x1000000000)
-#define USER_MAX UINT64_C(0xfc00000000)
+#define USER_MIN BINE_USER_MIN
+#define USER_MAX BINE_USER_MAX
 #define LIMIT 4096
 #define INVALID ((int32_t)UINT32_C(0x80020016))
 #define NO_MEMORY ((int32_t)UINT32_C(0x8002000c))
@@ -234,6 +237,8 @@ static uint64_t live_bytes, flexible_bytes;
 static int valid_alignment(uint64_t a) { return a >= PAGE && a <= POOL_SIZE && !(a & (a-1)); }
 static uint64_t align_up(uint64_t n, uint64_t a) { return (n+a-1) & ~(a-1); }
 /* The rest by topic, in src/runtime_memory/ (one translation unit with this file). */
+/* low.c: gives guest memory up (unmapped, or back to the reservation on hosts that keep one). */
+static int guest_release(uintptr_t address, size_t size);
 #include "runtime_memory/backing.c"
 #include "runtime_memory/vma.c"
 #include "runtime_memory/kernel_api.c"
