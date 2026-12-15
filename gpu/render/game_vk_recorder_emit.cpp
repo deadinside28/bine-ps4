@@ -8,6 +8,7 @@
 #include "render/v2_direct_bindless_row.h"
 #include "shader/abi_v2/spec_constants.h"
 #include "shim/bbport_toggles.h"
+#include "upscale/ui_composition.h"
 #ifndef _WIN32
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -39,6 +40,98 @@ inline bool RecorderSessionPackEnabled() noexcept {
 
 inline bool SeedDirtyPagesEnabled() noexcept {
     return BB_ENV_CACHED_BOOL("BB_SEED_DIRTY_PAGES", true);
+}
+
+inline bool DirectUiEdgeStretchFixEnabled() noexcept {
+    return BB_ENV_CACHED_BOOL("BB_D1_UI_EDGE_STRETCH_FIX", true);
+}
+
+/// Computes the per-draw UI edge-stretch parameter for D1 draws, matching
+/// Rasterizer::UiEdgeStretch so full-screen pictures (>=2048px), glyph atlases,
+/// stencil-masked HUD elements, and clip-disabled draws keep their 16:9 proportions
+/// on any non-16:9 output (21:9, 16:10, 4:3, etc.) instead of inheriting a stale
+/// env.ui_motion_param from an earlier fade/dimming draw.
+u32 ComputeDirectUiMotionParam(const GameThreadCtx& ctx, const Gcn::Regs& regs,
+                               const PassEnv& env, const PublishedPipeline& pub,
+                               std::span<const u32> ps_ud,
+                               const std::array<float, 2>& effective_scale,
+                               u32 effective_scene_size) noexcept {
+    if (!DirectUiEdgeStretchFixEnabled()) {
+        return pub.motion_vectors ? 0u : env.ui_motion_param;
+    }
+    if (pub.motion_vectors || effective_scene_size != 0u ||
+        env.ui_output_width == 0u || env.ui_output_height == 0u || env.ui_native_ui == 0u) {
+        return 0u;
+    }
+    const bool in_ui_phase =
+        ctx.predicted_ui_phase || (env.ui_phase_active != 0u && !ctx.ui_phase_overridden_by_scene);
+    if (!in_ui_phase || (effective_scale[0] == 1.0f && effective_scale[1] == 1.0f)) {
+        return 0u;
+    }
+    const auto edges = UiComposition::ScreenEdges(env.ui_output_width, env.ui_output_height);
+    if (edges[0] >= 1.0f && edges[1] >= 1.0f) {
+        return 0u;
+    }
+    const auto& vp = regs.viewports[0];
+    UiComposition::EdgeStretchInput in{};
+    in.output_width = env.ui_output_width;
+    in.output_height = env.ui_output_height;
+    in.native_ui = true;
+    in.native_viewport = UiComposition::NativeViewport(vp.xscale * 2.0f, vp.yscale * 2.0f);
+    in.clip_disabled = regs.IsClipDisabled();
+    in.motion_vectors = pub.motion_vectors != 0;
+    in.stencil_active = regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid();
+    in.allow_big_textures = BbToggle::Experiment(32);
+    in.y_down = vp.yscale > 0.0f;
+    if (!in.native_viewport || in.clip_disabled || in.stencil_active) {
+        return 0u;
+    }
+    if (!in.allow_big_textures && pub.ps_pgm_addr != 0u) {
+        const auto* const ps_stage =
+            pub.pipeline != nullptr ? pub.pipeline->GetStages()[u32(Shader::SwStage::Fragment)]
+                                    : nullptr;
+        const bool stage_has_images = ps_stage != nullptr && !ps_stage->images.empty();
+        if (const ProgramWitness* const ps_w = FindProgramWitness(pub.ps_pgm_addr);
+            ps_w != nullptr && ps_w->valid) {
+            bool found_sampled = false;
+            for (const auto& res : ps_w->ready_resources) {
+                if (res.kind != u8(ShaderV2::DescriptorKind::SampledImage)) {
+                    continue;
+                }
+                found_sampled = true;
+                in.has_primary_texture = true;
+                std::array<u32, 8> dwords{};
+                if (!WitnessResourceWords(res, ps_ud, dwords)) {
+                    in.primary_texture_known = false;
+                    break;
+                }
+                Gcn::Image tex{};
+                static_assert(sizeof(tex) == sizeof(dwords));
+                std::memcpy(&tex, dwords.data(), sizeof(tex));
+                if (!tex.Valid()) {
+                    continue;
+                }
+                const u32 w = u32(tex.width) + 1u;
+                const u32 h = u32(tex.height) + 1u;
+                if (in.primary_tex_width == 0u || w >= 2048u || h >= 2048u) {
+                    in.primary_texture_known = true;
+                    in.primary_tex_width = w;
+                    in.primary_tex_height = h;
+                }
+                if (w >= 2048u || h >= 2048u) {
+                    break;
+                }
+            }
+            if (!found_sampled && stage_has_images) {
+                in.has_primary_texture = true;
+                in.primary_texture_known = false;
+            }
+        } else if (stage_has_images) {
+            in.has_primary_texture = true;
+            in.primary_texture_known = false;
+        }
+    }
+    return UiComposition::DrawEdgeParam(in);
 }
 
 void RefreshSessionFlags(GameThreadCtx& c, const PassEnv& e) noexcept {
@@ -511,7 +604,8 @@ u32 SrtCacheSlotIndex(u64 vs, u64 ps, u64 fetch_addr, u64 inline_hash) noexcept 
 bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
                const PipelineRenderingFormats& formats, const PassEnv& env,
                u64 start_addr, const Gcn::Regs& regs,
-               const std::array<float, 2>& effective_scale, u32 effective_scene_size) noexcept {
+               const std::array<float, 2>& effective_scale, u32 effective_scene_size,
+               u32 initial_motion_param) noexcept {
     RefreshSessionFlags(ctx, env);
     RecordedSpan& span = ctx.build.span;
     span.ResetForReuse();
@@ -536,8 +630,8 @@ bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
     pass = {};
     FillPassTransform(regs, effective_scale.data(), pass);
     // A motion span's draws are the gated static class: the ordinary path's own parameter for
-    // them is 0 (no history slot), whatever the last inline draw published in the environment.
-    pass.motion_param = pub.motion_vectors ? 0u : env.ui_motion_param;
+    // them is 0 (no history slot). Non-motion draws use per-draw ComputeDirectUiMotionParam.
+    pass.motion_param = initial_motion_param;
     pass.scene_size = effective_scene_size;
     pass.zero_bda_lo = u32(env.zero_bda);
     pass.zero_bda_hi = u32(env.zero_bda >> 32);
@@ -2820,6 +2914,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
         }
     }
 
+    const u32 want_motion_param = ComputeDirectUiMotionParam(
+        ctx, *effective, env, *pub, ps_ud, effective_scale, effective_scene_size);
+
     const auto* const pre_draw_pipeline = use_pulled_twin ? pub->twin_pipeline : pub->pipeline;
     const bool dynamic_clip_planes = HasDynamicClipPlanes(*effective);
     const bool unified_fs_ms = !bb_env_off("BB_V2_READY_UNIFIED_FS_MULTISTAGE");
@@ -2961,10 +3058,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                      (span.recorded_target_scale != effective_scale ||
                       (!sess_pass_bda && span.recorded_cpass.scene_size != effective_scene_size))) ||
                     (sess_motion_key && !sess_pass_bda &&
-                     span.recorded_cpass.motion_param !=
-                         (span.published != nullptr && span.published->motion_vectors
-                              ? 0u
-                              : env.ui_motion_param)) ||
+                     span.recorded_cpass.motion_param != want_motion_param) ||
                     (ctx.build.primary_stream != nullptr && [&]() noexcept {
                         PrimaryPassSignature cur_sig{};
                         return !ResolvePrimaryPassSignature(*effective, effective_scale.data(),
@@ -2998,7 +3092,7 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
             const u64 span_start = use_preamble ? stream.preamble.start_addr : packet_addr;
             const u32 preamble_first_word = use_preamble ? stream.preamble.first_word : 0u;
             if (!BeginSpan(ctx, *pub, formats, env, span_start, *effective, effective_scale,
-                           effective_scene_size)) {
+                           effective_scene_size, want_motion_param)) {
                 stream.preamble.Clear();
                 return reject_fate(ZeroAbInlineReason::RecOther);
             }
@@ -3496,6 +3590,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                                 dst.vs_ud.begin());
                     std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), dst.ps_ud.size()),
                                 dst.ps_ud.begin());
+                    static const bool clear_motion_param =
+                        !bb_env_off("BB_GAME_VK_DIRECT_PREP_CLEAR_MOTION_PARAM");
+                    if (clear_motion_param) {
+                        dst.motion_param = 0;
+                    }
                 }
                 if (active_prep_tpl != nullptr) {
                     active_prep_tpl->CopyPackedIndicesTo(dst.image_index, dst.sampler_index);
@@ -3976,10 +4075,9 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                   const RecordProfScope bine_prof{ctx, RecordProf::HashDynamic};
                   return HashDynamicBaseState(*effective);
               }());
-    const u32 want_motion_param = pub->motion_vectors ? 0u : env.ui_motion_param;
     const u64 draw_rows = pub->multistage ? MultiRowsBaseBda() : RowsBaseBda();
     const bool skip_open_span_cpass =
-        fp_dec.same_dynamic ||
+        (fp_dec.same_dynamic && want_motion_param == ctx.build.last_cpass.motion_param) ||
         (sess_pack && ctx.build.any_draw && sess_scale_key &&
          (self_contained || seed_cache_hit) &&
          (stream.dirty_flags & (DirtyFlags::kDynamicRegs | DirtyFlags::kPassTargets)) == 0u &&

@@ -1636,7 +1636,8 @@ bool DrawGatesAllow(const PublishedPipeline& entry, std::span<const u32> vs_ud,
 bool BeginSpan(GameThreadCtx& ctx, const PublishedPipeline& pub,
                const PipelineRenderingFormats& formats, const PassEnv& env,
                u64 start_addr, const Gcn::Regs& regs,
-               const std::array<float, 2>& effective_scale, u32 effective_scene_size) noexcept;
+               const std::array<float, 2>& effective_scale, u32 effective_scene_size,
+               u32 initial_motion_param) noexcept;
 bool ReserveSlot(GameThreadCtx& ctx, u32& out_slot) noexcept;
 bool SplitHostPrepChunk(GameThreadCtx& ctx, u32& out_slot) noexcept;
 bool BeginSecondary(GameThreadCtx& ctx) noexcept;

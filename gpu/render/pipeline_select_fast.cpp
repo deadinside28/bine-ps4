@@ -201,7 +201,8 @@ u64 PipelineCache::StageDrawSpec(const Shader::Info& info,
 
 u64 PipelineCache::V2StageState(const Shader::Info& info, SwStage stage,
                                 std::span<const u32> code,
-                                bool ready_unified_formats) const {
+                                bool ready_unified_formats,
+                                bool allow_semantic_locations) const {
     if (!ShaderV2::Enabled()) {
         return 0;
     }
@@ -210,7 +211,8 @@ u64 PipelineCache::V2StageState(const Shader::Info& info, SwStage stage,
     std::string reason;
     if (!ShaderV2::ModuleStageState(info, sel.runtime_infos[u32(stage)], profile,
                                     regs.vs_output_control, regs.clip_user_data, code, state,
-                                    nullptr, nullptr, nullptr, reason, ready_unified_formats)) {
+                                    nullptr, nullptr, nullptr, reason, ready_unified_formats,
+                                    allow_semantic_locations)) {
         return 0;
     }
     return state;
@@ -768,10 +770,18 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
         // module's own fields (a T#'s UInt/SInt class, a fetch attribute's exact number format
         // and conversion): two draws equal there can still need different v2 modules. Compare
         // the module state the full selection keys the stages with.
+        const bool use_sem_locs =
+            h.vs != nullptr &&
+            ShaderV2::UseSemanticLocationsForPair(
+                profile, h.vs->info.pgm_hash, h.ps != nullptr ? h.ps->info.pgm_hash : 0ull,
+                h.ps != nullptr ? &sel.runtime_infos[u32(SwStage::Fragment)].hw.fs : nullptr);
         const u64 vs_v2_state =
-            h.vs != nullptr ? V2StageState(h.vs->info, SwStage::Vertex, vs_code) : 0;
+            h.vs != nullptr ? V2StageState(h.vs->info, SwStage::Vertex, vs_code, false, use_sem_locs)
+                            : 0;
         const u64 ps_v2_state =
-            h.ps != nullptr ? V2StageState(h.ps->info, SwStage::Fragment, ps_code) : 0;
+            h.ps != nullptr
+                ? V2StageState(h.ps->info, SwStage::Fragment, ps_code, false, use_sem_locs)
+                : 0;
         const size_t entry_base =
             PermEntrySet(select_key, vs_perm, ps_perm, motion) * RememberedEntryWays;
         RememberedEntry* ready_entry = nullptr;
@@ -800,11 +810,14 @@ const GraphicsPipeline* PipelineCache::TryRememberedSelection() {
             if (e.pipeline->UsesReady() && ready_unified) {
                 if (!ready_v2_state_known) {
                     ready_vs_v2_state =
-                        h.vs != nullptr ? V2StageState(h.vs->info, SwStage::Vertex, vs_code, true)
-                                        : 0;
+                        h.vs != nullptr
+                            ? V2StageState(h.vs->info, SwStage::Vertex, vs_code, true, use_sem_locs)
+                            : 0;
                     ready_ps_v2_state =
-                        h.ps != nullptr ? V2StageState(h.ps->info, SwStage::Fragment, ps_code, true)
-                                        : 0;
+                        h.ps != nullptr
+                            ? V2StageState(h.ps->info, SwStage::Fragment, ps_code, true,
+                                           use_sem_locs)
+                            : 0;
                     ready_v2_state_known = true;
                 }
                 if (e.table_formats != 0 || e.vs_v2_state != ready_vs_v2_state ||
@@ -928,6 +941,13 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
     u32 ps_perm = ~0u, vs_perm = ~0u;
     u64 ps_formats = 0, vs_formats = 0;
     u64 ps_v2_state = 0, vs_v2_state = 0;
+    const auto* sel_vs_info = sel.infos[u32(SwStage::Vertex)];
+    const auto* sel_fs_info = sel.infos[u32(SwStage::Fragment)];
+    const bool use_sem_locs =
+        sel_vs_info != nullptr &&
+        ShaderV2::UseSemanticLocationsForPair(
+            profile, sel_vs_info->pgm_hash, sel_fs_info != nullptr ? sel_fs_info->pgm_hash : 0ull,
+            sel_fs_info != nullptr ? &sel.runtime_infos[u32(SwStage::Fragment)].hw.fs : nullptr);
     for (const auto [hw, sw] : {std::pair{HwStage::Fragment, SwStage::Fragment},
                                 std::pair{HwStage::Vertex, SwStage::Vertex}}) {
         const auto* info = sel.infos[u32(sw)];
@@ -969,7 +989,8 @@ void PipelineCache::RememberSelection(const GraphicsPipeline* pipeline) {
         }
         const bool use_ready_unified =
             pipeline->UsesReady() && ShaderV2::ReadyUnifiedFormatsActive();
-        const u64 v2_state = V2StageState(program->info, sw, params.code, use_ready_unified);
+        const u64 v2_state =
+            V2StageState(program->info, sw, params.code, use_ready_unified, use_sem_locs);
         if (sw == SwStage::Fragment) {
             ps_prog = program;
             ps_formats =

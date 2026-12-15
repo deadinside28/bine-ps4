@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (715)
+## Tuning (720)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -183,6 +183,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_CP_RUSAGE_INTERVAL_US` | =us (default 50000 on PC, 500000 with BB_CPU_DECK_OPT=1): minimum interval in microseconds between CP getrusage(RUSAGE_THREAD) samples when BB_FRAME_STATS=1; =0 samples on every guest submission |
 | `BB_D1_GBUFFER_PROXIES` | =0/1 (default 1): admit >=5-MRT G-buffer writers, non-image draws, and post-upscale UI-phase spans onto V2Ready and GameVkDirect D1 when SceneTargets::Reduced() is active while keeping <5-MRT proxy-sampling scene passes on the inline SampleProxy path in the translation layer; =0 restores the whole-scene reduced fallback |
 | `BB_D1_TRAPPED_STAMP_FIX` | =0/1 (default 1): reject BbMem::ChunkEpoch::GlobalFlag (untrapped CPU-hot pages) in D1 recorder SRT and V# table stamp reuse checks (dirty_fastpath, last_draw_token, SrtMaterialCache, and skip_hw_vb_rebind) so direct guest stores to untrapped per-frame descriptor rings are never mistaken for unchanged tables; =0 restores legacy StampHolds check |
+| `BB_D1_UI_EDGE_STRETCH_FIX` | =0/1 (default 1): resolve live PS T# dimensions for UI edge-stretch gating on both D1 (GameVkDirect) and inline V2 Ready draws (excluding >=2048px pictures/glyph atlases, stencil-masked UI, clip-disabled draws, and 16:9 outputs) so full-screen title art and logos keep 16:9 proportions on non-16:9 displays instead of reading stale flattened user data or inheriting stale env.ui_motion_param; =0 restores legacy behavior |
 | `BB_DEAD_IMAGES` | =0: images of freed memory left to the collector instead of dropped on the GPU thread |
 | `BB_DEAD_IMAGES_LATE` | set: dead images dropped at the frame's end only, as before |
 | `BB_DEDUP_SET0` | =1 (default 0): compare non-empty set-0 push descriptor writes against the previous draw in the same render pass |
@@ -272,6 +273,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_OMITTED_REPREP` | =0/1 (default 1): when a host-prepped span with omitted PrepInput sees a changed ResolveSnapshot while invalidation_epoch and ImageRebindGeneration still hold, re-resolve its flat buffer BDAs in place on bb:GpuComm instead of rejecting the span to inline |
 | `BB_GAME_VK_DIRECT_PIPE_MEMO` | =0 (default 1): memoize per-GX-thread pipeline directory lookups (exact Path A and template candidates Path B) keyed by DirectoryGeneration() (default: on) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT` | =0: dispatch coalesced prep chunks separately instead of packing a wave into a single slot-list compute dispatch (default: on) |
+| `BB_GAME_VK_DIRECT_PREP_CLEAR_MOTION_PARAM` | =0/1 (default 1): always clear motion_param=0 in FillReadyPrepInputFromRegs and non-cache HostPrep rows so recycled D1 prep arena slots cannot inherit stale dynamic motion_param values under BB_GAME_VK_DIRECT_PREP_NO_ZERO=1; =0 restores legacy omission |
 | `BB_GAME_VK_DIRECT_PREP_NO_ZERO` | =0 (default 1 with BB_GAME_VK_DIRECT): skip the per-draw 384-byte memset of the prep input record; the arena is zeroed once at allocation and only the recorder writes a record |
 | `BB_GAME_VK_DIRECT_PREP_REUSE` | =0 (default 1 with BB_GAME_VK_DIRECT): skip a repeated index-buffer bind and reuse a resolved index binding while the GPU memory source and mirror valid versions are unchanged |
 | `BB_GAME_VK_DIRECT_PREP_ROW_CACHE` | =0 (default 1 with BB_GAME_VK_DIRECT): cache pre-packed Ready T#/S# host index words and stage metadata in DrawCache::Entry to skip stage resolution and scalar index packing on DrawCache hits |
@@ -341,6 +343,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GPL_DEFER_STAGE_MISS` | =1 / =0 (default 1): offload cold GPL PreRaster/Fragment stage library misses to the deferred pipeline compiler thread instead of stalling the main GPU thread (=0 compiles missing GPL stage libraries synchronously) |
 | `BB_GPL_EDS3` | =0/1 (default 1): move GplPreRasterKey rasterizer fields (polygon_mode, provoking_vertex, negative_one_to_one, depth_clip_enable, depth_clamp_enable) to VK_EXT_extended_dynamic_state3 dynamic state when supported; =0 bakes them into GplPreRasterKey |
 | `BB_GPL_FOSSILIZE_CACHE` | =0/1 (default 1): Fossilize-style GPL cache: on cold/unwarmed start, warm all stage libraries into DriverPcache and immediately destroy their VkPipeline handles instead of retaining 11k+ pipelines in GplManager; on warm start (valid gpl_spirv_cache.bin + gpl_driver_warmed.bin), skip startup stage-library creation and build missing stage libraries on demand from DriverPcache; =0 restores retain-all-libs behavior |
+| `BB_GPL_FOSSILIZE_WARM_HIT_FIX` | =0/1 (default 1): under BB_GPL_FOSSILIZE_CACHE=1 with a driver-warmed cache, treat stage libraries already indexed in GplSpirvIndexedCache as warmed driver-cache hits instead of runtime shader compiles (skip defer_on_stage_miss and do not increment g_bb_compiles_total / the 'Compiling shaders' HUD); =0 restores legacy GplManager RAM-map miss counting |
 | `BB_GPL_FS_DYNAMIC_SPEC` | =0/1 (default 1): replace FragmentShader color-export specialization constants (SpecId 0..55) in Ready single-stage modules with dynamic push-constant / ReadyGpuDrawRow loads and zero color_spec_hash in GplFragmentShaderKey; =0 restores legacy OpSpecConstant + color_spec_hash |
 | `BB_GPL_MULTISTAGE` | =0/1 (default 1): build multistage Ready graphics pipelines (VS+TCS+TES / VS+GS) via GPL PreRaster libraries instead of monolithic fallback; =0 refuses multistage in BuildWithGpl |
 | `BB_GPL_NON_READY` | =0/1 (default 1): allow Graphics Pipeline Library (GPL) stage libraries and LinkFast for non-Ready all-V2 pipelines while preserving static color_spec constants on non-Ready FS libraries; =0 keeps monolithic compilation for non-Ready pipelines |
@@ -623,6 +626,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_TEX_STATE_FAST` | =1: a texture set bound again skips transitions of images already wholly in the sampled state |
 | `BB_TILE_BIND_VRAM` | =0: tiled data read in place over the bus instead of from a VRAM copy |
 | `BB_TIMELINE_POLL_US` | =N (default 50): timeline semaphore poll interval |
+| `BB_UI_KEEP_DISPLAY_REDIRECT` | =0/1 (default 1): keep UI-only display redirect across frames without UI redraws until guest draws to a non-display target or starts a scene; =0 resets display_redirect every frame |
 | `BB_UNIFIED_MEMORY` | =1 / 0: treat the GPU as unified memory or not (over the device type) |
 | `BB_V2_ACCESS_WORDS` | =1 (default 0): a multi-dword buffer or scalar load/store of the plain V# path addresses its words with one dword index plus the word offset (index+i, the old translator's form) instead of shifting a byte address per word ((address+4i)>>2); the driver then sees adjacent dwords and widens them into one buffer_load_dwordx4 / buffer_store_dwordx4 instead of four dword accesses, and the module carries one byte-to-dword conversion per access instead of one per word. Values are the same bits as before for the dword-aligned accesses the instruction set defines; an unaligned multi-dword access (not defined by the hardware) reads the dword index's words, as the old translator did. The page-table and Set 2 readers keep their per-word bounds checks |
 | `BB_V2_AUTO_WAVE32` | =1 (default 0, with BB_SHADER_V2=on): compile and run v2 modules and pipelines with a 32-lane subgroup (Wave32) on stages where the driver supports requiredSubgroupSize=32 when static IR/plan analysis proves the program has no 64-lane dependencies; wave-dependent shaders stay on Wave64 |
@@ -797,6 +801,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_VBAO_NORMALS` | =0: VBAO from depth only |
 | `BB_VBAO_POWER` | =f (default 1.5): VBAO strength |
 | `BB_VBAO_RADIUS` | =metres (default 1.5): VBAO radius |
+| `BB_VBAO_READY_NORMALS_FIX` | =0/1 (default 1): resolve G-buffer normals T# for GT-VBAO live from ps->UserData() via V2BindTables::Resolve on V2 Ready draws (preventing stale FlatUserData() reads and GPUVM TCP faults in pass vbao) and validate AO/depth/normals images before dispatch; =0 restores legacy GetSharp() lookup |
 | `BB_VBAO_THICKNESS` | =metres (default 0.4): VBAO assumed thickness |
 | `BB_VBLANK_DEADLINE_WAIT` | =0/1 (default 0, opt-in): sleep bb:Vblank on absolute event deadlines via condition-variable wait_until without the 200 us active-yield tail and lazily materialize VblankStatus ticks when no vblank observers are active in the translation layer; =0 restores periodic vblank ticking |
 | `BB_VBLANK_DECOUPLE_FLIP` | =0/1 (default 1): complete VideoOut flips immediately upon arrival when flip_rate==0 (respecting BB_FPS_LIMIT) instead of quantizing to the guest vblank tick grid while keeping guest vblank counters and events at BB_VBLANK_HZ; =0 restores legacy vblank-coupled flip timing |

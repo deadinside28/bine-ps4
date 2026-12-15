@@ -168,6 +168,11 @@ inline bool GplMissDiagEnabled() noexcept {
 inline bool GplUnifySynthEnabled() noexcept {
     return BB_ENV_CACHED_BOOL("BB_GPL_UNIFY_SYNTH", true);
 }
+/// BB_GPL_FOSSILIZE_WARM_HIT_FIX (default 1; =0 rollback): treat driver-warmed Fossilize-indexed
+/// GPL stage libraries as warmed driver-cache hits rather than runtime shader compiles.
+inline bool GplFossilizeWarmHitFix() noexcept {
+    return BB_ENV_CACHED_BOOL("BB_GPL_FOSSILIZE_WARM_HIT_FIX", true);
+}
 /// A temporary experiment switched on by bit `bit` of the second number in BB_TOGGLE_FILE.
 inline bool Experiment(std::uint64_t bit) {
     return (BineHost::ExperimentBits() & bit) != 0;

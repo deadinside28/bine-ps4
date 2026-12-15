@@ -574,9 +574,7 @@ void TestGplSpirvCacheAndStamp(const std::filesystem::path& tmp_dir) {
         ExpectEq(loaded[0].spirv.size(), 4, "Loaded VS spirv size");
         ExpectEq(loaded[1].stage, GplSpirvCacheEntry::StageFragment, "Loaded PS stage");
         Expect(loaded[1].sample_shading_enable, "Loaded PS sample_shading_enable");
-        Expect(bb_env_off("BB_GPL_FS_DYNAMIC_SPEC")
-                   ? loaded[1].has_spec_constants && loaded[1].spec_values[0] == 99u
-                   : !loaded[1].has_spec_constants,
+        Expect(loaded[1].has_spec_constants && loaded[1].spec_values[0] == 99u,
                "Loaded PS spec_values preserved");
         ExpectEq(loaded[2].stage, GplSpirvCacheEntry::StageCompute, "Loaded CS stage");
         ExpectEq(loaded[2].spirv.size(), 6, "Loaded CS spirv size");
@@ -586,9 +584,10 @@ void TestGplSpirvCacheAndStamp(const std::filesystem::path& tmp_dir) {
     bad_stamp.game_scan_fingerprint ^= 1ULL;
     Expect(!GplSpirvCache::IsHeaderValid(spirv_path, bad_stamp),
            "IsHeaderValid false on game_dir_stamp mismatch");
-    Expect(!GplSpirvCache::Load(spirv_path, bad_stamp, loaded),
+    std::vector<GplSpirvCacheEntry> bad_loaded = loaded;
+    Expect(!GplSpirvCache::Load(spirv_path, bad_stamp, bad_loaded),
            "Load fails on game_dir_stamp mismatch");
-    ExpectEq(loaded.size(), 0, "Failed Load clears out_entries");
+    ExpectEq(bad_loaded.size(), 0, "Failed Load clears out_entries");
 
     auto bad_hash = key;
     bad_hash.translator_hash ^= 1ULL;
@@ -683,6 +682,99 @@ void TestFossilizeWarmAndStamp(const std::filesystem::path& tmp_dir) {
     ExpectEq(warm.fragment_shader_compiled, 0, "Fossilize warm start skipped bulk FS libs");
     Expect(warm_mode_history.empty(), "Fossilize warm start did not enter warm-and-destroy");
     Expect(GplSpirvIndexedCache::Global().IsOpen(), "Global GplSpirvIndexedCache is open");
+    Expect(GplSpirvIndexedCache::Global().IsDriverWarmed(),
+           "Global GplSpirvIndexedCache marks driver_warmed=true after Fossilize warm start");
+
+    // Verify O(1) warmed stage lookup against indexed entries (both VS and FS, plus mismatch cases).
+    {
+        auto& gidx = GplSpirvIndexedCache::Global();
+        std::vector<u32> scratch;
+        GplSpirvEntryRef ref{};
+        bool checked_vs = false;
+        bool checked_fs = false;
+        for (size_t i = 0; i < gidx.EntryCount(); ++i) {
+            if (!gidx.ReadAt(i, ref, scratch)) {
+                continue;
+            }
+            if (ref.stage == GplSpirvCacheEntry::StageVertex) {
+                Expect(gidx.HasWarmedPreRaster(ref.pgm_hash, ref.stage_state_hash,
+                                               ref.subgroup_size),
+                       "HasWarmedPreRaster matches indexed VS stage");
+                Expect(!gidx.HasWarmedPreRaster(ref.pgm_hash, ref.stage_state_hash ^ 1ULL,
+                                                ref.subgroup_size),
+                       "HasWarmedPreRaster rejects mismatched stage_state_hash");
+                checked_vs = true;
+            } else if (ref.stage == GplSpirvCacheEntry::StageFragment) {
+                Expect(gidx.HasWarmedFragmentShader(
+                           ref.pgm_hash, ref.stage_state_hash, ref.subgroup_size,
+                           ref.sample_shading_enable, ref.has_spec_constants,
+                           ref.has_spec_constants ? &ref.spec_values : nullptr),
+                       "HasWarmedFragmentShader matches indexed FS stage");
+                Expect(!gidx.HasWarmedFragmentShader(
+                           ref.pgm_hash, ref.stage_state_hash, ref.subgroup_size,
+                           !ref.sample_shading_enable, ref.has_spec_constants,
+                           ref.has_spec_constants ? &ref.spec_values : nullptr),
+                       "HasWarmedFragmentShader rejects mismatched sample_shading_enable");
+                Expect(!gidx.HasWarmedFragmentShader(
+                           ref.pgm_hash, ref.stage_state_hash, ref.subgroup_size,
+                           ref.sample_shading_enable, !ref.has_spec_constants,
+                           !ref.has_spec_constants ? &ref.spec_values : nullptr),
+                       "HasWarmedFragmentShader rejects mismatched has_spec_constants");
+                checked_fs = true;
+            }
+        }
+        Expect(checked_vs && checked_fs, "Checked both VS and FS entries in Fossilize warm index");
+
+        // Multi-spec chain test on same LookupKey and Close() resetting driver_warmed.
+        GplSpirvIndexedCache spec_cache;
+        const std::filesystem::path multi_path = cache_dir / "multi_spec.bin";
+        GplStateCacheKey mk{};
+        mk.v2_module_version = 1;
+        mk.translator_hash = 0x12345678ULL;
+        mk.ready_flags = 0x55ULL;
+        mk.game_scan_fingerprint = 0x9999ULL;
+        GplSpirvCacheEntry e1{};
+        e1.stage = GplSpirvCacheEntry::StageFragment;
+        e1.pgm_hash = 0xABC1ULL;
+        e1.stage_state_hash = 0xDEF2ULL;
+        e1.subgroup_size = 64u;
+        e1.has_spec_constants = true;
+        e1.spec_values.fill(0u);
+        e1.spec_values[0] = 0x1111u;
+        e1.spirv = {0x07230203u, 0x00010600u, 0u, 1u, 0u};
+        GplSpirvCacheEntry e2 = e1;
+        e2.spec_values[0] = 0x2222u;
+        std::array<u32, GplMaxSpecConstants> missing_spec{};
+        missing_spec[0] = 0x3333u;
+        const bool prev_dyn = !bb_env_off("BB_GPL_FS_DYNAMIC_SPEC");
+        setenv("BB_GPL_FS_DYNAMIC_SPEC", "0", 1);
+        bb_env_invalidate_cache();
+        Expect(GplSpirvCache::Save(multi_path, mk, {e1, e2}),
+               "Save multi-spec GplSpirvCache succeeds");
+        Expect(spec_cache.Open(multi_path, mk, false), "Open multi-spec cache succeeds");
+        Expect(!spec_cache.IsDriverWarmed(), "Open starts with driver_warmed=false");
+        Expect(!spec_cache.HasWarmedFragmentShader(e1.pgm_hash, e1.stage_state_hash, 64u, false,
+                                                   true, &e1.spec_values),
+               "HasWarmedFragmentShader false while driver_warmed=false");
+        spec_cache.SetDriverWarmed(true);
+        Expect(spec_cache.HasWarmedFragmentShader(e1.pgm_hash, e1.stage_state_hash, 64u, false,
+                                                  true, &e1.spec_values),
+               "HasWarmedFragmentShader hits first spec_values entry on same LookupKey");
+        Expect(spec_cache.HasWarmedFragmentShader(e2.pgm_hash, e2.stage_state_hash, 64u, false,
+                                                  true, &e2.spec_values),
+               "HasWarmedFragmentShader hits second chained spec_values entry on same LookupKey");
+        Expect(!spec_cache.HasWarmedFragmentShader(e1.pgm_hash, e1.stage_state_hash, 64u, false,
+                                                   true, &missing_spec),
+               "HasWarmedFragmentShader misses absent spec_values on same LookupKey");
+        spec_cache.Close();
+        Expect(!spec_cache.IsDriverWarmed(), "Close resets driver_warmed=false");
+        if (prev_dyn) {
+            unsetenv("BB_GPL_FS_DYNAMIC_SPEC");
+        } else {
+            setenv("BB_GPL_FS_DYNAMIC_SPEC", "0", 1);
+        }
+        bb_env_invalidate_cache();
+    }
 
     // Mismatched driver UUID invalidates stamp.
     PrecompileOptions bad_uuid = opts;

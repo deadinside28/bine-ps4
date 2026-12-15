@@ -25,6 +25,7 @@
 #include <bine/gpu_upscale_abi.h>
 #include "common/types.h"
 #include "vulkan/vk_common.h"
+#include "upscale/ui_composition.h"
 #include "upscale/vk_dlss.h"
 #include "upscale/vk_fsr4.h"
 #include "textures/image.h"
@@ -344,6 +345,7 @@ private:
     const bool ui_trace_on = bb_env("BB_UI_TRACE") != nullptr; ///< diagnostics
     std::string ui_trace;
     bool display_redirect = false; ///< the display pass of an upscaled frame
+    UiComposition::PersistentRedirect ui_redirect{};
     bool ui_read_barrier = false;
     VideoCore::HostImage ui_image;
     VideoCore::HostImage ui_depth_image;

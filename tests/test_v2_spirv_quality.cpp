@@ -16,6 +16,9 @@
 #include <vector>
 
 #include "platform/ps4_core_api.h"
+#include "platforms/ps4/render/shader_scanner.h"
+#include "render/shader_v2.h"
+#include "shader/profile.h"
 #include "shader/v2/decode/gcn_cfg_adapter.h"
 #include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/decode/isa.h"
@@ -1075,6 +1078,60 @@ int main() {
                "MultiDraw=1 PS generates: " + err.reason + " " + err.detail);
         ValidateSpirvModule(ps_w_on, "Ready_PS_MultiDraw_1");
         Expect(ps_w_on != ps_w_off, "MultiDraw=1 PS differs from MultiDraw=0 PS");
+
+        // Regression: multistage Ready VS must mask draw_id with DynamicColorSpecRowMask (0x3FFFF)
+        // when BB_GPL_FS_DYNAMIC_SPEC=1 and BB_V2_READY_UNIFIED_FS_MULTISTAGE=1, otherwise upper
+        // packed color-spec bits multiply the row stride and cause an SQC GPUVM page fault.
+        auto has_u32_const = [](const std::vector<u32>& words, u32 val) {
+            for (size_t i = 5; i < words.size();) {
+                const u32 wc = words[i] >> 16;
+                const u32 op = words[i] & 0xFFFFu;
+                if (wc == 0) break;
+                if (op == u32(spv::Op::OpConstant) && wc == 4 && words[i + 3] == val) {
+                    return true;
+                }
+                i += wc;
+            }
+            return false;
+        };
+        Spirv::ReadyInfo r_ms = r_off;
+        r_ms.multistage = true;
+        Spirv::ReadyInfo r_ms_md = r_on;
+        r_ms_md.multistage = true;
+        {
+            ScopedEnv dyn_env("BB_GPL_FS_DYNAMIC_SPEC", "1");
+            ScopedEnv ms_env("BB_V2_READY_UNIFIED_FS_MULTISTAGE", "1");
+            std::vector<u32> ms_vs, ms_vs_md;
+            Expect(Spirv::Generate(vs_ir, vs_cfg, vs_plan, Spirv::Stage::Vertex, ms_vs, &err,
+                                   nullptr, 64u, nullptr, nullptr, nullptr, 65535u, &vs, nullptr,
+                                   0u, false, false, nullptr, nullptr, nullptr, false, false, 0u,
+                                   &r_ms),
+                   "Multistage unified FS VS generates: " + err.reason + " " + err.detail);
+            ValidateSpirvModule(ms_vs, "Ready_VS_Multistage_UnifiedFs");
+            Expect(has_u32_const(ms_vs, 0x3FFFFu),
+                   "Multistage Ready VS masks draw_id with DynamicColorSpecRowMask (0x3FFFF)");
+
+            Expect(Spirv::Generate(vs_ir, vs_cfg, vs_plan, Spirv::Stage::Vertex, ms_vs_md, &err,
+                                   nullptr, 64u, nullptr, nullptr, nullptr, 65535u, &vs, nullptr,
+                                   0u, false, false, nullptr, nullptr, nullptr, false, false, 0u,
+                                   &r_ms_md),
+                   "Multistage MultiDraw unified FS VS generates: " + err.reason + " " + err.detail);
+            ValidateSpirvModule(ms_vs_md, "Ready_VS_Multistage_MultiDraw_UnifiedFs");
+            Expect(has_u32_const(ms_vs_md, 0x3FFFFu),
+                   "Multistage MultiDraw Ready VS masks draw_id with DynamicColorSpecRowMask");
+        }
+        {
+            ScopedEnv dyn_env("BB_GPL_FS_DYNAMIC_SPEC", "1");
+            ScopedEnv ms_env("BB_V2_READY_UNIFIED_FS_MULTISTAGE", "0");
+            std::vector<u32> ms_vs_off;
+            Expect(Spirv::Generate(vs_ir, vs_cfg, vs_plan, Spirv::Stage::Vertex, ms_vs_off, &err,
+                                   nullptr, 64u, nullptr, nullptr, nullptr, 65535u, &vs, nullptr,
+                                   0u, false, false, nullptr, nullptr, nullptr, false, false, 0u,
+                                   &r_ms),
+                   "Multistage legacy FS VS generates: " + err.reason + " " + err.detail);
+            Expect(!has_u32_const(ms_vs_off, 0x3FFFFu),
+                   "Multistage Ready VS omits DynamicColorSpecRowMask when unified FS is off");
+        }
     }
 
     // Semantic-ID interpolant locations: VS PARAM0/PARAM1 mapped to semantics 5/2 match FS inputs.
@@ -1138,23 +1195,29 @@ int main() {
         Expect(has_loc_decorate(vs_words, 5u), "SemanticLoc VS exports PARAM0 at Location 5");
         Expect(has_loc_decorate(vs_words, 2u), "SemanticLoc VS exports PARAM1 at Location 2");
 
-        auto fs_m0 = Make("V_INTERP_MOV_F32", Encoding::VINTRP, InstCategory::VectorALU);
+        auto fs_m0 = Make("V_INTERP_MOV_F32", Encoding::VINTRP, InstCategory::VectorInterpolation);
         fs_m0.control.vintrp.attr = 0;
         fs_m0.control.vintrp.chan = 0;
         Dst(fs_m0, 0, OperandField::VectorGPR, 2);
-        Src(fs_m0, 0, OperandField::ConstZero, 0);
+        Src(fs_m0, 0, OperandField::VectorGPR, 2);
 
-        auto fs_m1 = Make("V_INTERP_MOV_F32", Encoding::VINTRP, InstCategory::VectorALU);
+        auto fs_m1 = Make("V_INTERP_MOV_F32", Encoding::VINTRP, InstCategory::VectorInterpolation);
         fs_m1.control.vintrp.attr = 1;
         fs_m1.control.vintrp.chan = 0;
         Dst(fs_m1, 0, OperandField::VectorGPR, 3);
-        Src(fs_m1, 0, OperandField::ConstZero, 0);
+        Src(fs_m1, 0, OperandField::VectorGPR, 2);
 
-        auto fs_m2 = Make("V_INTERP_MOV_F32", Encoding::VINTRP, InstCategory::VectorALU);
-        fs_m2.control.vintrp.attr = 2;
-        fs_m2.control.vintrp.chan = 0;
-        Dst(fs_m2, 0, OperandField::VectorGPR, 4);
-        Src(fs_m2, 0, OperandField::ConstZero, 0);
+        auto fs_m2_p1 = Make("V_INTERP_P1_F32", Encoding::VINTRP, InstCategory::VectorInterpolation);
+        fs_m2_p1.control.vintrp.attr = 2;
+        fs_m2_p1.control.vintrp.chan = 0;
+        Dst(fs_m2_p1, 0, OperandField::VectorGPR, 4);
+        Src(fs_m2_p1, 0, OperandField::VectorGPR, 0);
+
+        auto fs_m2_p2 = Make("V_INTERP_P2_F32", Encoding::VINTRP, InstCategory::VectorInterpolation);
+        fs_m2_p2.control.vintrp.attr = 2;
+        fs_m2_p2.control.vintrp.chan = 0;
+        Dst(fs_m2_p2, 0, OperandField::VectorGPR, 4);
+        Src(fs_m2_p2, 0, OperandField::VectorGPR, 1);
 
         auto fs_add = Make("V_ADD_F32", Encoding::VOP2, InstCategory::VectorALU);
         Dst(fs_add, 0, OperandField::VectorGPR, 2);
@@ -1176,11 +1239,14 @@ int main() {
         Ps4Abi::CfgState ps_cfg;
         Ps4Abi::IrProgram ps_ir;
         Plan::Plan ps_plan;
-        Expect(BuildGcnPipeline(std::array<GcnInst, 7>{fs_m0, fs_m1, fs_m2, fs_add, fs_add2, fs_ex, end},
-                                ps_cfg, ps_ir, ps_plan),
+        Expect(BuildGcnPipeline(
+                   std::array<GcnInst, 8>{fs_m0, fs_m1, fs_m2_p1, fs_m2_p2, fs_add, fs_add2, fs_ex,
+                                          end},
+                   ps_cfg, ps_ir, ps_plan),
                "SemanticLoc FS pipeline");
 
         Spirv::FragmentStageInfo fs{};
+        fs.persp_center = true;
         fs.num_inputs = 3;
         fs.inputs[0] = {.location = 2, .default_value = 0, .is_default = false, .is_flat = true};
         fs.inputs[1] = {.location = 5, .default_value = 0, .is_default = false, .is_flat = true};
@@ -1194,6 +1260,138 @@ int main() {
         Expect(has_loc_decorate(ps_words, 2u), "SemanticLoc FS reads slot 0 at Location 2");
         Expect(has_loc_decorate(ps_words, 5u), "SemanticLoc FS reads slot 1 at Location 5");
         Expect(!has_loc_decorate(ps_words, 9u), "SemanticLoc FS default slot 2 emits no Location 9 input");
+
+        // Regression tests for BB_V2_SEMANTIC_LOCATIONS pair consistency, QuadList/RectList
+        // auxiliary tessellation forwarding, and GS output remapping (prevents missing fire/fog/
+        // blood decal effects when VS/GS lacks vs_sem or TCS/TES drops semantic locations 15..25).
+        {
+            using Vulkan::ShaderV2::ShaderScanner;
+            ShaderScanner::ClearSemanticsForTest();
+
+            constexpr u64 kVsWithSem = 0x1111111111111111ull;
+            constexpr u64 kVsWithoutSem = 0x2222222222222222ull;
+            constexpr u64 kPsWithSem = 0x3333333333333333ull;
+            constexpr u64 kPsWithoutSem = 0x4444444444444444ull;
+            constexpr u64 kGsCopyMissing = 0x5555555555555555ull;
+
+            ShaderScanner::VsSemanticLookup vs_map{};
+            for (u32 i = 0; i < 32u; ++i) {
+                vs_map.out_to_semantic[i] = u8(i);
+            }
+            vs_map.out_to_semantic[0] = 15u;
+            vs_map.out_to_semantic[1] = 16u;
+            vs_map.out_to_semantic[2] = 18u;
+
+            ShaderScanner::PsSemanticLookup ps_map{};
+            ps_map.num_inputs = 3u;
+            ps_map.input_semantics[0] = 15u;
+            ps_map.input_semantics[1] = 16u;
+            ps_map.input_semantics[2] = 18u;
+
+            ShaderScanner::SetSemanticsForTest(kVsWithSem, &vs_map, kPsWithSem, &ps_map);
+
+            Shader::Profile prof{};
+            prof.max_vertex_output_components = 128u;
+            prof.max_fragment_input_components = 128u;
+
+            Shader::HwFragmentRuntimeInfo fs_hw{};
+            fs_hw.num_inputs = 3u;
+            fs_hw.inputs[0].param_index = 0u;
+            fs_hw.inputs[0].is_default = false;
+            fs_hw.inputs[1].param_index = 1u;
+            fs_hw.inputs[1].is_default = false;
+            fs_hw.inputs[2].param_index = 2u;
+            fs_hw.inputs[2].is_default = false;
+
+            Expect(Vulkan::ShaderV2::UseSemanticLocationsForPair(prof, kVsWithSem, kPsWithSem,
+                                                                 &fs_hw),
+                   "SemanticLoc pair: matching VS+PS enabled");
+            Expect(!Vulkan::ShaderV2::UseSemanticLocationsForPair(prof, kVsWithoutSem, kPsWithSem,
+                                                                  &fs_hw),
+                   "SemanticLoc pair: missing VS semantic map disables semantic locations");
+            Expect(!Vulkan::ShaderV2::UseSemanticLocationsForPair(prof, kVsWithSem, kPsWithoutSem,
+                                                                  &fs_hw),
+                   "SemanticLoc pair: missing PS semantic map disables semantic locations");
+            Expect(Vulkan::ShaderV2::UseSemanticLocationsForPair(prof, kVsWithSem, 0ull, nullptr),
+                   "SemanticLoc pair: depth-only draw with VS semantic map stays enabled");
+
+            // Custom SPI_PS_INPUT_CNTL mismatch (slot 1 reads param 2 = sem 18 != ps_sem 16).
+            Shader::HwFragmentRuntimeInfo mismatch_hw = fs_hw;
+            mismatch_hw.inputs[1].param_index = 2u;
+            Expect(!Vulkan::ShaderV2::UseSemanticLocationsForPair(prof, kVsWithSem, kPsWithSem,
+                                                                  &mismatch_hw),
+                   "SemanticLoc pair: SPI_PS_INPUT_CNTL mismatch disables semantic locations");
+
+            // QuadList/RectList aux tessellation must forward semantic locations 15, 16, 18.
+            const auto aux_sem_locs =
+                Vulkan::ShaderV2::ResolveAuxTessLocations(fs_hw, kPsWithSem, true);
+            ExpectEq(aux_sem_locs.size(), size_t{3u}, "AuxTess semantic loc count == 3");
+            if (aux_sem_locs.size() == 3u) {
+                ExpectEq(aux_sem_locs[0], 15u, "AuxTess semantic loc[0] == 15");
+                ExpectEq(aux_sem_locs[1], 16u, "AuxTess semantic loc[1] == 16");
+                ExpectEq(aux_sem_locs[2], 18u, "AuxTess semantic loc[2] == 18");
+            }
+            const auto aux_fs = Vulkan::ShaderV2::MakeAuxTessFragmentInfo(aux_sem_locs);
+            const auto tcs_words =
+                Spirv::EmitAuxTessShader(Spirv::AuxTessKind::QuadListTCS, aux_fs, true);
+            const auto tes_words =
+                Spirv::EmitAuxTessShader(Spirv::AuxTessKind::PassthroughTES, aux_fs, true);
+            Expect(has_loc_decorate(tcs_words, 15u) && has_loc_decorate(tcs_words, 16u) &&
+                       has_loc_decorate(tcs_words, 18u),
+                   "QuadListTCS forwards semantic locations 15, 16, 18");
+            Expect(!has_loc_decorate(tcs_words, 0u) && !has_loc_decorate(tcs_words, 1u),
+                   "QuadListTCS does not emit stale raw locations 0/1");
+            Expect(has_loc_decorate(tes_words, 15u) && has_loc_decorate(tes_words, 16u) &&
+                       has_loc_decorate(tes_words, 18u),
+                   "PassthroughTES forwards semantic locations 15, 16, 18");
+
+            const auto aux_raw_locs =
+                Vulkan::ShaderV2::ResolveAuxTessLocations(fs_hw, kPsWithSem, false);
+            ExpectEq(aux_raw_locs.size(), size_t{3u}, "AuxTess raw loc count == 3");
+            if (aux_raw_locs.size() == 3u) {
+                ExpectEq(aux_raw_locs[0], 0u, "AuxTess raw loc[0] == 0");
+                ExpectEq(aux_raw_locs[1], 1u, "AuxTess raw loc[1] == 1");
+                ExpectEq(aux_raw_locs[2], 2u, "AuxTess raw loc[2] == 2");
+            }
+
+            // GS copy shader missing from g_vs_semantics still remaps GS outputs to PS semantics
+            // 15, 16, 18, keeping all components of each param together and assigning a non-
+            // conflicting location to unread param 3.
+            std::vector<Spirv::GeometryOutput> gs_outs{
+                {.ring_offset = 0u, .location = 0u, .component = 0u, .position = true},
+                {.ring_offset = 16u, .location = 0u, .component = 0u, .position = false},
+                {.ring_offset = 20u, .location = 0u, .component = 1u, .position = false},
+                {.ring_offset = 32u, .location = 1u, .component = 0u, .position = false},
+                {.ring_offset = 48u, .location = 2u, .component = 0u, .position = false},
+                {.ring_offset = 64u, .location = 3u, .component = 0u, .position = false},
+            };
+            Expect(Vulkan::ShaderV2::RemapGeometryOutputsForSemantics(
+                       prof, kGsCopyMissing, kPsWithSem, &fs_hw, gs_outs),
+                   "GS remap succeeds without vs_copy_hash using PS semantic map");
+            Expect(gs_outs[0].position && gs_outs[0].location == 0u,
+                   "GS remap leaves position untouched");
+            ExpectEq(u32(gs_outs[1].location), 15u, "GS param 0.x -> semantic 15");
+            ExpectEq(u32(gs_outs[2].location), 15u, "GS param 0.y -> semantic 15");
+            ExpectEq(u32(gs_outs[3].location), 16u, "GS param 1.x -> semantic 16");
+            ExpectEq(u32(gs_outs[4].location), 18u, "GS param 2.x -> semantic 18");
+            Expect(gs_outs[5].location != 15u && gs_outs[5].location != 16u &&
+                       gs_outs[5].location != 18u,
+                   "GS unread param 3 avoids collision with active semantics");
+
+            // Conflict case: two FS inputs reference the same GS param 0 with different semantics.
+            Shader::HwFragmentRuntimeInfo conflict_hw = fs_hw;
+            conflict_hw.inputs[1].param_index = 0u;
+            std::vector<Spirv::GeometryOutput> gs_conflict{
+                {.ring_offset = 16u, .location = 0u, .component = 0u, .position = false},
+            };
+            Expect(!Vulkan::ShaderV2::RemapGeometryOutputsForSemantics(
+                       prof, kGsCopyMissing, kPsWithSem, &conflict_hw, gs_conflict),
+                   "GS remap falls back cleanly on conflicting param->semantic mapping");
+            ExpectEq(u32(gs_conflict[0].location), 0u,
+                     "GS conflict leaves output location unchanged at 0");
+
+            ShaderScanner::ClearSemanticsForTest();
+        }
     }
 
     if (failures != 0) {

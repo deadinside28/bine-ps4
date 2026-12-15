@@ -948,22 +948,47 @@ void Vbao::OnAoPass(VideoCore::ImageId target_id, VideoCore::ImageId normals_id,
     const auto depth_id = camera.Depth();
     const auto proj = camera.SceneProjection();
     if (!depth_id || proj[0] == 0.0f || proj[1] == 0.0f) return;
-    auto& ao = texture_cache.GetImage(target_id);
-    auto& depth = texture_cache.GetImage(depth_id);
+    auto* ao_ptr = texture_cache.TryGetImage(target_id, 0);
+    auto* depth_ptr = texture_cache.TryGetImage(depth_id, 0);
+    if (!ao_ptr || !depth_ptr || !ao_ptr->backing || !depth_ptr->backing ||
+        !ao_ptr->GetImage() || !depth_ptr->GetImage()) {
+        return;
+    }
+    auto& ao = *ao_ptr;
+    auto& depth = *depth_ptr;
+    if (ao.info.props.is_depth || ao.info.type != Gcn::ImageType::Color2D ||
+        ao.info.num_samples != 1 || !depth.info.props.is_depth ||
+        depth.info.type != Gcn::ImageType::Color2D || depth.info.num_samples != 1) {
+        return;
+    }
+    texture_cache.MarkFound(target_id);
+    texture_cache.MarkFound(depth_id);
     if (!(ao.usage_flags & vk::ImageUsageFlagBits::eStorage)) {
         runtime.EnsureBackingUsage(&ao, vk::ImageUsageFlagBits::eStorage);
-        if (!(ao.usage_flags & vk::ImageUsageFlagBits::eStorage)) return;
+        if (!(ao.usage_flags & vk::ImageUsageFlagBits::eStorage) || !ao.backing || !ao.GetImage()) {
+            return;
+        }
     }
     scheduler.EndRendering();
     runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderRead);
     runtime.Transit(&ao, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
-    VideoCore::Image* norm_img = normals_id ? &texture_cache.GetImage(normals_id) : nullptr;
+    VideoCore::Image* norm_img = normals_id ? texture_cache.TryGetImage(normals_id, 0) : nullptr;
     if (norm_img) {
-        runtime.Transit(norm_img, vk::ImageLayout::eGeneral,
-                        vk::PipelineStageFlagBits2::eComputeShader,
-                        vk::AccessFlagBits2::eShaderRead);
+        const bool norm_ok =
+            norm_img->backing != nullptr && norm_img->GetImage() != vk::Image{} &&
+            !norm_img->info.props.is_depth && !norm_img->info.props.is_block &&
+            norm_img->info.type == Gcn::ImageType::Color2D && norm_img->info.num_samples == 1 &&
+            norm_img->info.resources.layers == 1;
+        if (!norm_ok) {
+            norm_img = nullptr;
+        } else {
+            texture_cache.MarkFound(normals_id);
+            runtime.Transit(norm_img, vk::ImageLayout::eGeneral,
+                            vk::PipelineStageFlagBits2::eComputeShader,
+                            vk::AccessFlagBits2::eShaderRead);
+        }
     }
     runtime.FlushBarriers();
 
@@ -1681,7 +1706,13 @@ bool SceneTargets::SetSize(SceneResolution::Size next) {
     ResolveAll();
     const bool changed = Api()->scene_targets_set_size(backend_, next.width, next.height) != 0;
     if (changed) {
+        for (const auto& [uid, id] : uid_to_id_) {
+            if (auto* img = lookup(id, uid)) {
+                img->scene_proxy = false;
+            }
+        }
         uid_to_id_.clear();
+        V2Ready::ClearImageTagSceneProxies();
         static const bool taa_resize_fix = !bb_env_off("BB_TAA_RESIZE_FIX");
         if (taa_resize_fix) {
             VideoCore::BumpImageStateEpoch();
@@ -2367,6 +2398,7 @@ bool TemporalUpscaler::ReactiveOn() const {
 
 void TemporalUpscaler::OnSceneColor(VideoCore::ImageId color) {
     scene_color = color;
+    ui_redirect.OnSceneStart();
     scene_color_address.store(texture_cache.GetImage(color).info.guest_address,
                               std::memory_order_relaxed);
 }
@@ -2579,7 +2611,9 @@ bool TemporalUpscaler::OnFrameStart() {
     dispatched_last_frame = false;
     if (ui_trace_on) ui_trace.clear();
 
-    display_redirect = ui_phase;
+    static const bool keep_display_redirect = !bb_env_off("BB_UI_KEEP_DISPLAY_REDIRECT");
+    display_redirect = ui_redirect.OnFrameStart(keep_display_redirect, ui_phase, Scaled(),
+                                                output_changed, static_cast<bool>(ui_image_handle_));
     ui_phase = false;
     done_this_frame = false;
     hdr_upscaled_this_frame = false;
@@ -2901,6 +2935,7 @@ void TemporalUpscaler::RunScaled() {
     if (ok) {
         dispatched_last_frame = true;
         ui_phase = true;
+        ui_redirect.OnUiPhase();
         hudless_taken = false;
         ui_color = ldr_target;
         ui_depth = camera_motion.Depth();
@@ -2973,6 +3008,20 @@ void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
 void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId depth_id) {
     if (!backend_) return;
     auto& color = texture_cache.GetImage(color_id);
+    static const bool keep_display_redirect = !bb_env_off("BB_UI_KEEP_DISPLAY_REDIRECT");
+    const bool ui_res_match = ui_image_handle_ && ui_width == target_width &&
+                              ui_height == target_height && ui_format == color.info.pixel_format;
+    if (ui_redirect.CanPreserveUiImage(keep_display_redirect, color_id == ui_color,
+                                         static_cast<bool>(camera_motion.Depth()), ui_res_match)) {
+        if (depth_id) {
+            PrepareUiDepth(depth_id);
+        }
+        done_this_frame = ui_phase = true;
+        ui_redirect.OnUiPhase();
+        ui_depth = depth_id;
+        SyncFastState();
+        return;
+    }
     const auto depth_format = depth_id ? texture_cache.GetImage(depth_id).info.pixel_format
                                        : vk::Format::eD32SfloatS8Uint;
     BineUpscalerUiOnlyDesc ud{};
@@ -3024,6 +3073,7 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
     }
     Api()->upscaler_run_ui_only(backend_, &ud);
     done_this_frame = ui_phase = true;
+    ui_redirect.OnUiPhase();
     ui_color = color_id;
     ui_depth = depth_id;
     ui_width = target_width;
@@ -3150,6 +3200,7 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
     const VAddr address = image.info.guest_address;
     if (!FrameCapture::IsDisplayBuffer(address)) {
         display_redirect = false;
+        ui_redirect.OnNonDisplayTarget(color == ui_color);
         SyncFastState();
         return false;
     }

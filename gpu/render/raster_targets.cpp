@@ -13,6 +13,7 @@
 #include "render/v2_jitter_shader.h"
 #include "render/rate_limit.h"
 #include "render/shader_v2.h"
+#include "render/v2_bind_tables.h"
 #include "render/v2_ready.h"
 #include "render/skip_census.h"
 #include "render/vk_game_secondaries.h"
@@ -78,6 +79,77 @@ DrawPassInfo DrawPassOf(const Gcn::Regs& bine_regs) {
         return {DrawPass::DepthStencilCopy, bine_depthCopy, bine_stencilCopy};
     }
     return {DrawPass::Draw};
+}
+
+struct UiPrimaryTextureInfo {
+    bool has_texture = false;
+    bool known = true;
+    u32 width = 0;
+    u32 height = 0;
+    VAddr address = 0;
+};
+
+/// Resolves the live PS sampled image dimensions for UI edge-stretch gating.
+/// On Ready pipelines `PipelineCache::TryReadySelection` updates `ps->user_data` without
+/// calling `RefreshFlatBuf()`, so reading `ps->images[0].GetSharp(*ps)` would inspect stale
+/// `flattened_ud_buf` from an earlier draw (stretching full-screen 2048px title art on non-16:9).
+UiPrimaryTextureInfo ResolveUiPrimaryTexture(const GraphicsPipeline* bine_pipeline,
+                                             const Shader::Info* bine_ps) noexcept {
+    UiPrimaryTextureInfo out{};
+    if (bine_pipeline == nullptr || bine_ps == nullptr) {
+        return out;
+    }
+    if (BB_ENV_CACHED_BOOL("BB_D1_UI_EDGE_STRETCH_FIX", true) && bine_pipeline->UsesReady()) {
+        const auto descs = bine_pipeline->V2Descriptors(u32(Shader::SwStage::Fragment));
+        const auto ud = bine_ps->UserData();
+        bool found_sampled = false;
+        for (const auto& desc : descs) {
+            if (desc.kind != ShaderV2::DescriptorKind::SampledImage) {
+                continue;
+            }
+            found_sampled = true;
+            out.has_texture = true;
+            std::array<u32, 8> dwords{};
+            if (!V2BindTables::Resolve(desc, ud, dwords)) {
+                out.known = false;
+                return out;
+            }
+            Gcn::Image tex{};
+            static_assert(sizeof(tex) == sizeof(dwords));
+            std::memcpy(&tex, dwords.data(), sizeof(tex));
+            if (!tex.Valid()) {
+                continue;
+            }
+            const u32 w = u32(tex.width) + 1u;
+            const u32 h = u32(tex.height) + 1u;
+            if (out.width == 0u || w >= 2048u || h >= 2048u) {
+                out.width = w;
+                out.height = h;
+                out.address = tex.Address();
+            }
+            if (w >= 2048u || h >= 2048u) {
+                out.known = true;
+                return out;
+            }
+        }
+        if (found_sampled) {
+            return out;
+        }
+        if (!bine_ps->images.empty()) {
+            out.has_texture = true;
+            out.known = false;
+            return out;
+        }
+        return out;
+    }
+    if (!bine_ps->images.empty()) {
+        out.has_texture = true;
+        const auto bine_texture = bine_ps->images[0].GetSharp(*bine_ps);
+        out.width = u32(bine_texture.width) + 1u;
+        out.height = u32(bine_texture.height) + 1u;
+        out.address = bine_texture.Address();
+    }
+    return out;
 }
 
 } // namespace
@@ -1749,10 +1821,15 @@ void Rasterizer::UiEdgeStretch(const GraphicsPipeline* bine_pipeline, DrawBindin
             const auto* bine_ps = bine_pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
             const auto& bine_vp = Regs().viewports[0];
             u32 bine_tw = 0, bine_th = 0;
-            if (bine_ps && !bine_ps->images.empty()) {
-                const auto bine_tex = bine_ps->images[0].GetSharp(*bine_ps);
-                bine_tw = u32(bine_tex.width) + 1;
-                bine_th = u32(bine_tex.height) + 1;
+            u64 bine_texAddr = 0;
+            if (bine_ps) {
+                const UiPrimaryTextureInfo bine_texInfo =
+                    ResolveUiPrimaryTexture(bine_pipeline, bine_ps);
+                if (bine_texInfo.has_texture && bine_texInfo.known) {
+                    bine_tw = bine_texInfo.width;
+                    bine_th = bine_texInfo.height;
+                    bine_texAddr = bine_texInfo.address;
+                }
             }
             const auto& bine_sc = Regs().screen_scissor;
             const auto& bine_wsc = Regs().window_scissor;
@@ -1777,10 +1854,6 @@ void Rasterizer::UiEdgeStretch(const GraphicsPipeline* bine_pipeline, DrawBindin
                         u32(Regs().stencil_ref_front.stencil_test_val),
                         u32(Regs().stencil_ref_front.stencil_mask),
                         u32(Regs().stencil_ref_front.stencil_write_mask));
-            u64 bine_texAddr = 0;
-            if (bine_ps && !bine_ps->images.empty()) {
-                bine_texAddr = bine_ps->images[0].GetSharp(*bine_ps).Address();
-            }
             const auto& bine_r = Regs().reg_array;
             std::printf("UI draw:   cmask %#x blend %#x ztest %d zfunc %u tex %#llx cliprule %#x "
                         "rects %x-%x %x-%x %x-%x %x-%x generic %x-%x woff %x ui_color %u ui_depth %u "
@@ -1851,9 +1924,10 @@ void Rasterizer::UiEdgeStretch(const GraphicsPipeline* bine_pipeline, DrawBindin
     }
     const auto* bine_ps = bine_pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     // Experiment bit 32 (BB_TOGGLE_FILE, while the game runs): big textures stretched too.
-    if (bine_ps && !bine_ps->images.empty() && !BbToggle::Experiment(32)) {
-        const auto bine_texture = bine_ps->images[0].GetSharp(*bine_ps);
-        if (u32(bine_texture.width) + 1 >= 2048 || u32(bine_texture.height) + 1 >= 2048) {
+    if (bine_ps && !BbToggle::Experiment(32)) {
+        const UiPrimaryTextureInfo bine_texInfo = ResolveUiPrimaryTexture(bine_pipeline, bine_ps);
+        if (bine_texInfo.has_texture &&
+            (!bine_texInfo.known || bine_texInfo.width >= 2048u || bine_texInfo.height >= 2048u)) {
             return;
         }
     }

@@ -2531,6 +2531,12 @@ void NoteImageTagSceneProxy(u32 image_tag) noexcept {
     SetSceneProxyTag(image_tag, true);
 }
 
+void ClearImageTagSceneProxies() noexcept {
+    for (auto& w : g_scene_proxy_tags) {
+        w.store(0, std::memory_order_release);
+    }
+}
+
 bool IsImageTagSceneProxy(u32 image_tag) noexcept {
     if (image_tag == 0 || image_tag >= kMaxTrackedImageTags) {
         return false;

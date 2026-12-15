@@ -1074,12 +1074,17 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     bool vs_pulled = false; ///< BB_V2_READY_VERTEX_PULL: the Ready vertex module is the pulled one
     GcnV2::Spirv::FloatModes vs_float_modes{};
     const auto vs_code = Gcn::GetParams(regs.vs_program).code;
+    // Only enable BB_V2_SEMANTIC_LOCATIONS when both VS and FS have consistent semantic maps
+    // matching the draw's SPI_PS_INPUT_CNTL table; otherwise both stages stay on raw param_index.
+    const bool use_sem_locs = ShaderV2::UseSemanticLocationsForPair(
+        profile, vs->pgm_hash, fs != nullptr ? fs->pgm_hash : 0ull,
+        fs != nullptr ? &selection.runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs : nullptr);
     // The key half of the stage state, shared with the remembered selection: a v1 permutation
     // does not name every field of the v2 module (the exact T# class and attribute format).
     const bool vs_state_ok = ShaderV2::ModuleStageState(
         *vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)], profile,
         regs.vs_output_control, regs.clip_user_data, vs_code, vs_state_hash, &vs_state, nullptr,
-        &vs_float_modes, vs_reason);
+        &vs_float_modes, vs_reason, /*ready_unified_formats=*/false, use_sem_locs);
     if (!vs_state_ok) {
         selection.ready_refusal = ShaderV2::ReadyRefusal::VsState;
         selection.ready_refusal_stage = u32(Shader::SwStage::Vertex);
@@ -1161,7 +1166,7 @@ void PipelineCache::TryV2Stages(PipelineSelection& selection) {
     const bool fs_state_ok = ShaderV2::ModuleStageState(
         *fs, selection.runtime_infos[u32(Shader::SwStage::Fragment)], profile,
         regs.vs_output_control, regs.clip_user_data, fs_code, fs_state_hash, nullptr, &fs_state,
-        &fs_float_modes, fs_reason);
+        &fs_float_modes, fs_reason, /*ready_unified_formats=*/false, use_sem_locs);
     if (!fs_state_ok) {
         if (vs_state_ok) {
             selection.ready_refusal = ShaderV2::ReadyRefusal::FsState;

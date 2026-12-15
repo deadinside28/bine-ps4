@@ -8,8 +8,16 @@
 #include "shim/bbport_toggles.h"
 
 namespace Vulkan {
+inline bool UsesDynamicReadyFsColorSpec(bool uses_ready, bool is_multistage) noexcept {
+    if (!uses_ready || !BbToggle::GplFsDynamicSpec()) {
+        return false;
+    }
+    return !is_multistage || !bb_env_off("BB_V2_READY_UNIFIED_FS_MULTISTAGE");
+}
+
 inline Shader::AbiV2::PackedDynamicColorSpec ReadyColorSpec(const Pipeline& pipeline) {
-    if (!BbToggle::GplFsDynamicSpec() || pipeline.IsCompute() || pipeline.IsMultiStageReady()) {
+    if (pipeline.IsCompute() ||
+        !UsesDynamicReadyFsColorSpec(pipeline.UsesReady(), pipeline.IsMultiStageReady())) {
         return {};
     }
     const auto& key = static_cast<const GraphicsPipeline&>(pipeline).GetGraphicsKey();

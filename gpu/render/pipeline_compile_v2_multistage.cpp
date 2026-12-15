@@ -297,7 +297,8 @@ struct MultiStageInfos {
 
 bool BuildMultiStageInfos(const PipelineSelection& selection, const Shader::Profile& profile,
                           bool tess_mode, bool geometry_mode, std::span<const u32> vs_code,
-                          MultiStageInfos& out, std::string& refuse_reason) {
+                          bool allow_semantic_locations, MultiStageInfos& out,
+                          std::string& refuse_reason) {
     const auto& regs = *selection.regs;
     const auto* vs = selection.infos[u32(Shader::SwStage::Vertex)];
     const auto* hs = selection.infos[u32(Shader::SwStage::TessellationControl)];
@@ -307,7 +308,8 @@ bool BuildMultiStageInfos(const PipelineSelection& selection, const Shader::Prof
     std::string state_reason;
     if (!ShaderV2::BuildVertexStageInfo(*vs, selection.runtime_infos[u32(Shader::SwStage::Vertex)],
                                         profile, regs.vs_output_control, regs.clip_user_data,
-                                        vs_code, out.vs_state, state_reason)) {
+                                        vs_code, out.vs_state, state_reason,
+                                        /*allow_semantic_locations=*/false)) {
         refuse_reason = "multistage_stage_state: " + state_reason;
         return false;
     }
@@ -323,7 +325,7 @@ bool BuildMultiStageInfos(const PipelineSelection& selection, const Shader::Prof
         if (!ShaderV2::BuildVertexStageInfo(
                 *ds, selection.runtime_infos[u32(Shader::SwStage::TessellationEval)], profile,
                 regs.vs_output_control, regs.clip_user_data, Gcn::GetParams(regs.vs_program).code,
-                out.ds_state, state_reason)) {
+                out.ds_state, state_reason, allow_semantic_locations)) {
             refuse_reason = "multistage_stage_state: " + state_reason;
             return false;
         }
@@ -340,7 +342,8 @@ bool BuildMultiStageInfos(const PipelineSelection& selection, const Shader::Prof
     if (fs != nullptr) {
         if (!ShaderV2::BuildFragmentStageInfo(
                 *fs, selection.runtime_infos[u32(Shader::SwStage::Fragment)], profile,
-                Gcn::GetParams(regs.ps_program).code, out.fs_state, state_reason)) {
+                Gcn::GetParams(regs.ps_program).code, out.fs_state, state_reason,
+                allow_semantic_locations)) {
             refuse_reason = "multistage_stage_state: " + state_reason;
             return false;
         }
@@ -351,10 +354,11 @@ bool BuildMultiStageInfos(const PipelineSelection& selection, const Shader::Prof
 
 } // namespace
 
-bool BuildGeometryConfig(const PipelineSelection& selection,
+bool BuildGeometryConfig(const PipelineSelection& selection, const Shader::Profile& profile,
                          GcnV2::Spirv::GeometryInfo& geometry,
                          std::vector<GcnV2::Spirv::GeometryOutput>& geometry_outputs,
-                         std::string& refuse_reason) {
+                         bool& out_use_semantic_locations, std::string& refuse_reason) {
+    out_use_semantic_locations = false;
     const auto& regs = *selection.regs;
     const auto* gs = selection.infos[u32(Shader::SwStage::Geometry)];
     if (gs == nullptr) {
@@ -385,18 +389,24 @@ bool BuildGeometryConfig(const PipelineSelection& selection,
                               geometry_outputs, refuse_reason, ring_offset_fix)) {
         return false;
     }
-    if (!bb_env_off("BB_V2_SEMANTIC_LOCATIONS")) {
-        if (const auto sem =
-                ShaderV2::ShaderScanner::LookupVsSemanticMap(gs_runtime.hw.gs.vs_copy_hash)) {
-            for (auto& output : geometry_outputs) {
-                if (!output.position && output.location < sem->out_to_semantic.size()) {
-                    output.location = sem->out_to_semantic[output.location];
-                }
-            }
-        }
-    }
+    const auto* fs = selection.infos[u32(Shader::SwStage::Fragment)];
+    const Shader::HwFragmentRuntimeInfo* fs_hw =
+        fs != nullptr ? &selection.runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs : nullptr;
+    out_use_semantic_locations = ShaderV2::RemapGeometryOutputsForSemantics(
+        profile, gs_runtime.hw.gs.vs_copy_hash, fs != nullptr ? fs->pgm_hash : 0ull, fs_hw,
+        geometry_outputs);
     geometry.outputs = geometry_outputs;
     return true;
+}
+
+bool BuildGeometryConfig(const PipelineSelection& selection,
+                         GcnV2::Spirv::GeometryInfo& geometry,
+                         std::vector<GcnV2::Spirv::GeometryOutput>& geometry_outputs,
+                         std::string& refuse_reason) {
+    Shader::Profile default_profile{};
+    bool unused_sem = false;
+    return BuildGeometryConfig(selection, default_profile, geometry, geometry_outputs, unused_sem,
+                               refuse_reason);
 }
 
 bool PipelineCache::TryV2MultiStageReady(
@@ -563,11 +573,22 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
     GeometryInfo geometry{};
     std::vector<GeometryOutput> geometry_outputs;
     std::string cfg_reason;
-    if (tess_mode && !BuildTessellationConfig(selection, tess, cfg_reason)) {
-        refuse(std::move(cfg_reason));
-        return;
+    bool use_sem_locs = false;
+    if (tess_mode) {
+        if (!BuildTessellationConfig(selection, tess, cfg_reason)) {
+            refuse(std::move(cfg_reason));
+            return;
+        }
+        const auto* ds = selection.infos[u32(Shader::SwStage::TessellationEval)];
+        use_sem_locs =
+            ds != nullptr &&
+            ShaderV2::UseSemanticLocationsForPair(
+                profile, ds->pgm_hash, fs != nullptr ? fs->pgm_hash : 0ull,
+                fs != nullptr ? &selection.runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs
+                              : nullptr);
     }
-    if (geometry_mode && !BuildGeometryConfig(selection, geometry, geometry_outputs, cfg_reason)) {
+    if (geometry_mode && !BuildGeometryConfig(selection, profile, geometry, geometry_outputs,
+                                              use_sem_locs, cfg_reason)) {
         refuse(std::move(cfg_reason));
         return;
     }
@@ -579,8 +600,8 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
     const std::span<const u32> vs_code =
         tess_mode ? Gcn::GetParams(regs.ls_program).code : Gcn::GetParams(regs.es_program).code;
     MultiStageInfos infos{};
-    if (!BuildMultiStageInfos(selection, profile, tess_mode, geometry_mode, vs_code, infos,
-                              cfg_reason)) {
+    if (!BuildMultiStageInfos(selection, profile, tess_mode, geometry_mode, vs_code, use_sem_locs,
+                              infos, cfg_reason)) {
         refuse(std::move(cfg_reason));
         return;
     }
@@ -648,7 +669,7 @@ void PipelineCache::TryV2MultiStage(PipelineSelection& selection) {
             if (!ShaderV2::FragmentStageCompatible(
                     *fs, selection.runtime_infos[u32(Shader::SwStage::Fragment)],
                     /*vs_motion_vectors=*/false, /*vs_clip_emulation=*/false, key.color_buffers,
-                    profile, stage.module->interp, reason)) {
+                    profile, stage.module->interp, reason, use_sem_locs)) {
                 refuse(std::move(reason));
                 return;
             }

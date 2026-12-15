@@ -1036,26 +1036,33 @@ void NoteSpanExecuted() noexcept {
 }
 
 bool BatchEnabled() noexcept {
-    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_BATCH");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_BATCH");
+    });
 }
 
 bool BatchAcrossReadyWork() noexcept {
-    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_BATCH_READY");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return bb_env_on("BB_GAME_VK_DIRECT_BATCH_READY") != 0;
+    });
 }
 
 bool PreDispatchEnabled() noexcept {
-    static const bool enabled =
-        bb_env_on("BB_GAME_VK_DIRECT_PREDISPATCH") ||
-        (!bb_env_on("BB_GAME_VK_DIRECT_SAFE_PASS_END") &&
-         !bb_env_off("BB_GAME_VK_DIRECT_PREDISPATCH"));
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return bb_env_on("BB_GAME_VK_DIRECT_PREDISPATCH") ||
+               (!bb_env_on("BB_GAME_VK_DIRECT_SAFE_PASS_END") &&
+                !bb_env_off("BB_GAME_VK_DIRECT_PREDISPATCH"));
+    });
 }
 
 bool ExecOptEnabled() noexcept {
-    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_EXEC_OPT");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_EXEC_OPT");
+    });
 }
 
 void CollectPublishedPrepChunks(const PrepChunkPool& pool,
@@ -1084,75 +1091,102 @@ void CollectPublishedPrepChunks(const PrepChunkPool& pool,
 }
 
 bool MixedPassEnabled() noexcept {
-    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_MIXED_PASS");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_MIXED_PASS");
+    });
 }
 
 bool TmaskSpanEnabled() noexcept {
-    static const bool enabled = !bb_env_off("BB_GAME_VK_DIRECT_TMASK_SPAN");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_TMASK_SPAN");
+    });
 }
 
 bool TmaskInPassEnabled() noexcept {
-    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_TMASK_IN_PASS");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_TMASK_IN_PASS");
+    });
 }
 
 bool SmaskInPassEnabled() noexcept {
-    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_SMASK_IN_PASS");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_SMASK_IN_PASS");
+    });
 }
 
 bool DbCtlFilterEnabled() noexcept {
-    static const bool enabled =
-        (Enabled() && !bb_env_off("BB_PASS_DB_CTL_FILTER")) || bb_env_on("BB_PASS_DB_CTL_FILTER");
+    static std::atomic<uint64_t> cache{0};
+    const bool enabled = bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return (Enabled() && !bb_env_off("BB_PASS_DB_CTL_FILTER")) ||
+               bb_env_on("BB_PASS_DB_CTL_FILTER");
+    });
+    if (enabled) {
+        return true;
+    }
     // =exp:N: the same decision while experiment bit N is set, so one run with
     // BB_EXPERIMENT_CYCLE gives an A/B on the same scene. The mode is read per packet: a toggle
     // changes the decision from the next packet on (each packet's break decision is independent,
     // so an open span simply ends or continues at that packet).
-    static const std::uint64_t experiment = [] {
+    static std::atomic<uint64_t> exp_bit_cache{0};
+    const uint32_t exp_bit = bb_env_detail::cached_epoch_value<uint32_t>(exp_bit_cache, []() noexcept {
         const char* value = bb_env("BB_PASS_DB_CTL_FILTER");
         if (value == nullptr || std::strncmp(value, "exp:", 4) != 0) {
-            return std::uint64_t{0};
+            return uint32_t{0xFFFFFFFFu};
         }
         char* end = nullptr;
         const unsigned long bit = strtoul(value + 4, &end, 10);
-        if (end == value + 4 || end == nullptr || *end != '\0') {
-            return std::uint64_t{0};
+        if (end == value + 4 || end == nullptr || *end != '\0' || bit >= 64) {
+            return uint32_t{0xFFFFFFFFu};
         }
-        return bit < 64 ? std::uint64_t{1} << bit : std::uint64_t{0};
-    }();
-    return enabled || (experiment != 0 && BbToggle::Experiment(experiment));
+        return static_cast<uint32_t>(bit);
+    });
+    return exp_bit < 64u && BbToggle::Experiment(std::uint64_t{1} << exp_bit);
 }
 
 bool MotionKeyEnabled() noexcept {
-    static const bool enabled = bb_env_on("BB_GAME_VK_DIRECT_MOTION_KEY");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return bb_env_on("BB_GAME_VK_DIRECT_MOTION_KEY") != 0;
+    });
 }
 
 bool MotionDynamicEnabled() noexcept {
-    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_MOTION_DYNAMIC");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_MOTION_DYNAMIC");
+    });
 }
 
 bool MultistageEnabled() noexcept {
-    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_MULTISTAGE");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_MULTISTAGE");
+    });
 }
 
 bool UpscalerEnabled() noexcept {
-    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_UPSCALER");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_UPSCALER");
+    });
 }
 
 bool OcclusionBatchEnabled() noexcept {
-    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_OCCLUSION_BATCH");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_OCCLUSION_BATCH");
+    });
 }
 
 bool SpanOcclusionEnabled() noexcept {
-    static const bool enabled = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_SPAN_OCCLUSION");
-    return enabled;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_SPAN_OCCLUSION");
+    });
 }
 
 void FillReadyPrepInputFromRegs(const Gcn::Regs& regs, u32 plan_id, u32 slot, u32 table_epoch,
@@ -1167,6 +1201,11 @@ void FillReadyPrepInputFromRegs(const Gcn::Regs& regs, u32 plan_id, u32 slot, u3
     out.page_shift = page_shift;
     out.row_id = slot;
     out.aux_stage_mask = 0;
+    static const bool clear_motion_param =
+        !bb_env_off("BB_GAME_VK_DIRECT_PREP_CLEAR_MOTION_PARAM");
+    if (clear_motion_param) {
+        out.motion_param = 0;
+    }
     out.ce_override_bda_lo = 0;
     out.ce_override_bda_hi = 0;
     const StagePrograms progs = ResolveStagePrograms(regs);
@@ -1449,13 +1488,17 @@ void NoteNonReadyDetail(const GraphicsPipeline& pipeline, u32 prim) noexcept {
 }
 
 bool GpuVbIbEnabled() noexcept {
-    static const bool on = Enabled() && !bb_env_off("BB_GAME_VK_DIRECT_GPU_VB_IB");
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return Enabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_GPU_VB_IB");
+    });
 }
 
 bool GpuVbHwEnabled() noexcept {
-    static const bool on = GpuVbIbEnabled() && !bb_env_off("BB_GAME_VK_DIRECT_GPU_VB_HW");
-    return on;
+    static std::atomic<uint64_t> cache{0};
+    return GpuVbIbEnabled() && bb_env_detail::cached_epoch_value<bool>(cache, []() noexcept {
+        return !bb_env_off("BB_GAME_VK_DIRECT_GPU_VB_HW");
+    });
 }
 
 bool ReadVbMirrorsEnabled() noexcept {

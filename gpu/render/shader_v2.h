@@ -33,6 +33,7 @@ using UpscaleHints = Ps4Abi::UpscaleHints;
 #endif
 
 namespace Shader {
+struct HwFragmentRuntimeInfo;
 struct Info;
 struct Profile;
 struct PsColorBuffer;
@@ -48,6 +49,7 @@ struct ReadyInfo;
 struct FloatModes;
 struct FragmentStageInfo;
 struct GeometryInfo;
+struct GeometryOutput;
 struct TessellationInfo;
 struct VertexExportMap;
 struct VertexStageInfo;
@@ -630,7 +632,8 @@ struct Generated {
                                         std::span<const Gcn::ClipUserData> clip_planes,
                                         std::span<const u32> code,
                                         GcnV2::Spirv::VertexStageInfo& out,
-                                        std::string& reason);
+                                        std::string& reason,
+                                        bool allow_semantic_locations = true);
 
 /// The hash of the fields above: the v2 module of one program differs per vertex state.
 [[nodiscard]] u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info);
@@ -654,7 +657,44 @@ struct Generated {
                                           const Shader::Profile& profile,
                                           std::span<const u32> code,
                                           GcnV2::Spirv::FragmentStageInfo& out,
-                                          std::string& reason);
+                                          std::string& reason,
+                                          bool allow_semantic_locations = true);
+
+/// Returns true iff BB_V2_SEMANTIC_LOCATIONS is active and both the producer stage
+/// (`producer_hash`, VS/DS/GS copy shader) and the fragment stage (`fs_hash`, when `fs_hw != nullptr`)
+/// have consistent semantic maps matching every active non-default SPI_PS_INPUT_CNTL entry.
+/// When false, both stages must stay on raw compacted `param_index` locations (0..N) so
+/// producer outputs and fragment inputs never disagree.
+[[nodiscard]] bool UseSemanticLocationsForPair(u32 max_vertex_output_components,
+                                               u32 max_fragment_input_components,
+                                               u64 producer_hash, u64 fs_hash,
+                                               const Shader::HwFragmentRuntimeInfo* fs_hw) noexcept;
+[[nodiscard]] bool UseSemanticLocationsForPair(const Shader::Profile& profile,
+                                               u64 producer_hash, u64 fs_hash,
+                                               const Shader::HwFragmentRuntimeInfo* fs_hw) noexcept;
+
+/// Computes the sorted, deduplicated Vulkan Location list that synthetic RectList/QuadList
+/// TCS+TES shaders must forward between VS and FS (respecting BB_V2_SEMANTIC_LOCATIONS when
+/// active for the pair, and clip_distance_emulation shift).
+[[nodiscard]] std::vector<u32> ResolveAuxTessLocations(
+    const Shader::HwFragmentRuntimeInfo& fs_info, u64 fs_hash,
+    bool use_semantic_locations);
+
+/// Builds a compact HwFragmentRuntimeInfo whose non-default inputs carry `locations` verbatim
+/// for `GcnV2::Spirv::EmitAuxTessShader` (matching `bine_core_api_populate.cpp` pre-warming).
+[[nodiscard]] Shader::HwFragmentRuntimeInfo MakeAuxTessFragmentInfo(
+    std::span<const u32> locations) noexcept;
+
+/// Remaps GS `geometry_outputs` locations to match the paired FS semantic locations when
+/// BB_V2_SEMANTIC_LOCATIONS is active. Uses `LookupVsSemanticMap(vs_copy_hash)` if present and
+/// consistent with `fs_hw`, otherwise derives a conflict-free mapping directly from
+/// `fs_hw.inputs[i].param_index -> ps_sem->input_semantics[i]` so GS pairs still hit
+/// precompiled FS GPL libraries even when the GS copy shader header was not scanned.
+/// Returns true iff semantic locations are active and matched on both GS and FS.
+[[nodiscard]] bool RemapGeometryOutputsForSemantics(
+    const Shader::Profile& profile, u64 vs_copy_hash, u64 fs_hash,
+    const Shader::HwFragmentRuntimeInfo* fs_hw,
+    std::vector<GcnV2::Spirv::GeometryOutput>& geometry_outputs);
 
 /// The hash of the fields above: the v2 fragment module of one program differs per SPI state.
 [[nodiscard]] u64 FragmentStageHash(const GcnV2::Spirv::FragmentStageInfo& info);
@@ -677,7 +717,8 @@ struct Generated {
                                     GcnV2::Spirv::FragmentStageInfo* fragment,
                                     GcnV2::Spirv::FloatModes* float_modes,
                                     std::string& reason,
-                                    bool ready_unified_formats = false);
+                                    bool ready_unified_formats = false,
+                                    bool allow_semantic_locations = true);
 
 /// Counts a module refusal the caller found before Generate (the same counters and summary as
 /// Generate's own refusals).
@@ -770,7 +811,8 @@ const GcnV2::Spirv::ReadyInfo* ready = nullptr,
 [[nodiscard]] bool FragmentStageCompatible(
     const Shader::Info& fs, const Shader::RuntimeInfo& fs_runtime, bool vs_motion_vectors,
     bool vs_clip_emulation, std::span<const Shader::PsColorBuffer> fs_key_colors,
-    const Shader::Profile& profile, const FragmentInterface& v2_fs, std::string& reason);
+    const Shader::Profile& profile, const FragmentInterface& v2_fs, std::string& reason,
+    bool allow_semantic_locations = true);
 
 /// Statistics: a pair was bound to v2 modules, or refused for `reason` after both modules existed.
 void NotePair(bool used, std::string reason);

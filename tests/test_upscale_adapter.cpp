@@ -15,6 +15,7 @@
 #include "shader/runtime_info.h"
 #include "textures/image.h"
 #include "textures/texture_cache.h"
+#include "upscale/ui_composition.h"
 #include "upscale/vk_camera_motion.h"
 #include "upscale/vk_object_motion.h"
 #include "upscale/vk_scene_resolution.h"
@@ -209,12 +210,126 @@ void TestSceneTargetsWithLiveVulkanIfAvailable() {
     s.object_motion = saved_obj;
 }
 
+void TestUiKeepDisplayRedirect() {
+    Vulkan::UiComposition::PersistentRedirect state{};
+
+    // Frame K: UI-only draw updates off-screen ui_image.
+    assert(!state.CanPreserveUiImage(true, true, false, true));
+    state.OnUiPhase();
+    assert(state.CanPreserveUiImage(true, true, false, true));
+
+    // Frame K+1: display pass uses redirect; OnDisplayPassEnd clears display_redirect afterwards.
+    assert(state.OnFrameStart(true, true, true, false, true));
+
+    // Frame K+2..N: idle title/menu loop only re-presents display buffer without UI redraws.
+    // display_redirect must stay active so DisplayPass reads ui_image instead of stale gray ui_color.
+    assert(state.OnFrameStart(true, false, true, false, true));
+    assert(state.OnFrameStart(true, false, true, false, true));
+
+    // Rollback (BB_UI_KEEP_DISPLAY_REDIRECT=0) clears display_redirect when ui_phase is false.
+    assert(!state.OnFrameStart(false, false, true, false, true));
+
+    // Subsequent UI-only overlay/text redraw on the same ui_color preserves existing background.
+    state.OnNonDisplayTarget(/*same_ui_color=*/true);
+    assert(state.CanPreserveUiImage(true, true, false, true));
+    state.OnUiPhase();
+    assert(state.OnFrameStart(true, true, true, false, true));
+
+    // Guest drawing into ui_color without entering UI phase invalidates ui_image at next frame.
+    state.OnNonDisplayTarget(/*same_ui_color=*/true);
+    assert(!state.OnFrameStart(true, false, true, false, true));
+
+    // Guest drawing into another non-display buffer or starting a 3D scene invalidates immediately.
+    state.OnUiPhase();
+    state.OnNonDisplayTarget(/*same_ui_color=*/false);
+    assert(!state.OnFrameStart(true, false, true, false, true));
+
+    state.OnUiPhase();
+    state.OnSceneStart();
+    assert(!state.OnFrameStart(true, false, true, false, true));
+
+    // Leaving scaled mode or changing output resolution also invalidates.
+    state.OnUiPhase();
+    assert(!state.OnFrameStart(true, false, /*scaled=*/false, false, true));
+    state.OnUiPhase();
+    assert(!state.OnFrameStart(true, false, true, /*output_changed=*/true, true));
+}
+
+void TestUiDrawEdgeParam() {
+    using namespace Vulkan::UiComposition;
+
+    // 21:9 untextured fullscreen fade/dim quad stretches to output edges.
+    EdgeStretchInput fade{};
+    fade.output_width = 2560;
+    fade.output_height = 1080;
+    fade.native_ui = true;
+    fade.native_viewport = true;
+    fade.y_down = true;
+    const uint32_t expected_21_9 = EdgeParam(0.75f, 1.0f, true);
+    assert(DrawEdgeParam(fade) == expected_21_9);
+
+    // 16:10 (e.g. Steam Deck 1280x800) untextured fullscreen fade stretches vertically.
+    EdgeStretchInput deck = fade;
+    deck.output_width = 1280;
+    deck.output_height = 800;
+    const auto deck_edges = ScreenEdges(1280, 800);
+    assert(deck_edges[1] < 1.0f);
+    assert(DrawEdgeParam(deck) == EdgeParam(deck_edges[0], deck_edges[1], true));
+
+    // 16:9 output needs no edge stretch.
+    EdgeStretchInput w16_9 = fade;
+    w16_9.output_width = 1920;
+    w16_9.output_height = 1080;
+    assert(DrawEdgeParam(w16_9) == 0u);
+
+    // Full-screen title art (2048x1024) and glyph atlases (2048x2048) MUST NOT stretch on 21:9.
+    EdgeStretchInput title_art = fade;
+    title_art.has_primary_texture = true;
+    title_art.primary_texture_known = true;
+    title_art.primary_tex_width = 2048;
+    title_art.primary_tex_height = 1024;
+    assert(DrawEdgeParam(title_art) == 0u);
+
+    EdgeStretchInput glyphs = title_art;
+    glyphs.primary_tex_width = 2048;
+    glyphs.primary_tex_height = 2048;
+    assert(DrawEdgeParam(glyphs) == 0u);
+
+    // Unknown primary texture on a textured PS stays unstretched conservatively.
+    EdgeStretchInput unknown_tex = title_art;
+    unknown_tex.primary_texture_known = false;
+    unknown_tex.primary_tex_width = 0;
+    unknown_tex.primary_tex_height = 0;
+    assert(DrawEdgeParam(unknown_tex) == 0u);
+
+    // Small texture (e.g. 64x64 fade gradient) without stencil still stretches.
+    EdgeStretchInput small_tex = title_art;
+    small_tex.primary_tex_width = 64;
+    small_tex.primary_tex_height = 64;
+    assert(DrawEdgeParam(small_tex) == expected_21_9);
+
+    // Stencil-masked UI, clip-disabled draws, and motion-vector draws MUST NOT stretch.
+    EdgeStretchInput stenciled = fade;
+    stenciled.stencil_active = true;
+    assert(DrawEdgeParam(stenciled) == 0u);
+
+    EdgeStretchInput unclipped = fade;
+    unclipped.clip_disabled = true;
+    assert(DrawEdgeParam(unclipped) == 0u);
+
+    EdgeStretchInput motion = fade;
+    motion.motion_vectors = true;
+    assert(DrawEdgeParam(motion) == 0u);
+}
+
 } // namespace
 
 int main() {
     TestSceneTargetsNullGuards();
     TestUpscalerModeSettingsAndPresets();
     TestSceneTargetsWithLiveVulkanIfAvailable();
+    TestUiKeepDisplayRedirect();
+    TestUiDrawEdgeParam();
     std::printf("test_upscale_adapter: all tests passed\n");
     return 0;
 }

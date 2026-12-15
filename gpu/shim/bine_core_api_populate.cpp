@@ -30,6 +30,7 @@
 #include "common/thread.h"
 #include "core/emulator_settings.h"
 #include "cp/command_processor.h"
+#include "games/game_profile.h"
 #include "gcn/regs.h"
 #include "layer/bblayer_gpu_memory.h"
 #include "memory/chunk_epoch.h"
@@ -980,7 +981,11 @@ int32_t RdyGplCreateFragment(void* gpl_manager, uint64_t device_handle, uint64_t
     key.layout = vk::PipelineLayout{reinterpret_cast<VkPipelineLayout>(layout_handle)};
     key.rasterization_samples = vk::SampleCountFlagBits::e1;
     key.sample_shading_enable = (sample_shading_enable != 0);
-    key.has_spec_constants = true;
+    // ShaderScanner passes color_spec_hash == 0 for dynamic-spec Ready FS libraries
+    // (BB_GPL_FS_DYNAMIC_SPEC=1) and a non-zero hash for static-spec FS libraries.
+    // Match runtime BuildWithGpl (pSpecializationInfo == nullptr when dynamic spec is on)
+    // so DriverPcache and GplManager keys agree bit-for-bit.
+    key.has_spec_constants = (color_spec_hash != 0ull);
     Vulkan::GplFragmentShaderDesc desc{};
     desc.fs_module = *mod;
     desc.fs_subgroup_size = subgroup_size != 0u ? std::optional<u32>{subgroup_size} : std::nullopt;
@@ -1829,6 +1834,13 @@ int CoreExperimentBit(uint64_t bit) {
 
 } // namespace
 
+void RefreshGameVkEnvFlags() noexcept {
+    std::atomic_ref<int32_t>{g_gvd_enabled_flag}.store(
+        Vulkan::GameVkDirect::Enabled() ? 1 : 0, std::memory_order_release);
+    std::atomic_ref<int32_t>{g_gvd_hook_direct_flag}.store(
+        Vulkan::GameVkDirect::HookDirectEnabled() ? 1 : 0, std::memory_order_release);
+}
+
 void PopulateCoreApiTables(BineCoreApi& api) {
     bb_env_populate_bine_ops(&g_env_ops);
     g_env_ops.experiment_bit = EnvOpsExperimentBit;
@@ -1971,8 +1983,8 @@ void PopulateCoreApiTables(BineCoreApi& api) {
     g_ready_ops.gpl_precompile_pipelines = RdyGplPrecompilePipelines;
 
     bine_game_vk_direct_ops_init(&g_game_vk_ops);
-    g_gvd_enabled_flag = Vulkan::GameVkDirect::Enabled() ? 1 : 0;
-    g_gvd_hook_direct_flag = Vulkan::GameVkDirect::HookDirectEnabled() ? 1 : 0;
+    RefreshGameVkEnvFlags();
+    Game::RegisterEnvRefreshCallback(RefreshGameVkEnvFlags);
     Vulkan::GameVkDirect::RegisterHookDirectEnabledFlagPtr(&g_gvd_hook_direct_flag);
     g_game_vk_ops.enabled_ptr = &g_gvd_enabled_flag;
     g_game_vk_ops.hook_direct_enabled_ptr = &g_gvd_hook_direct_flag;

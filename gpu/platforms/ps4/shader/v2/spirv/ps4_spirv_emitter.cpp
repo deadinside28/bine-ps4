@@ -2010,7 +2010,9 @@ void Ps4SpirvContext::DeclareReadyMultiDraw() {
         const Sirit::Id pinned_bits =
             module_.OpBitwiseAnd(u32_type, pushed, ConstU32(ReadyMultiDrawPinnedRowBit));
         const Sirit::Id is_pinned = module_.OpINotEqual(b1, pinned_bits, ConstU32(0u));
-        const bool dyn_fs_spec = !bb_env_off("BB_GPL_FS_DYNAMIC_SPEC") && !ready_->multistage;
+        const bool dyn_fs_spec =
+            !bb_env_off("BB_GPL_FS_DYNAMIC_SPEC") &&
+            (!ready_->multistage || !bb_env_off("BB_V2_READY_UNIFIED_FS_MULTISTAGE"));
         const u32 row_mask = dyn_fs_spec ? ::Shader::AbiV2::DynamicColorSpecRowMask
                                          : ~ReadyMultiDrawPinnedRowBit;
         const Sirit::Id unpinned =
@@ -2144,7 +2146,8 @@ void Ps4SpirvContext::DeclareFunctions() {
                     module_.AddLabel(module_.OpLabel());
                     // The fallback function cannot load main's Function-local row variable.
                     const auto row = ReadyRowBdaInline();
-                    const auto offset = ::Shader::AbiV2::ReadyGpuRowClipPlanesOffset(false) +
+                    const auto offset =
+                        ::Shader::AbiV2::ReadyGpuRowClipPlanesOffset(ready_->multistage) +
                         (::Shader::AbiV2::DynamicColorSpecRowClipDwordBase + cb) * sizeof(u32);
                     const auto address = module_.OpSelect(
                         T(Basic::U64), module_.OpINotEqual(b1, row, ConstU64(0)),

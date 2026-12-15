@@ -34,9 +34,7 @@ namespace {
 [[nodiscard]] BineGpuGplSpirvEntry ToAbiSpirvEntry(const GplSpirvCacheEntry& e) noexcept {
     BineGpuGplSpirvEntry out{};
     bine_gpu_gpl_spirv_entry_init(&out);
-    const bool use_spec =
-        e.has_spec_constants &&
-        !(e.stage == GplSpirvCacheEntry::StageFragment && BbToggle::GplFsDynamicSpec());
+    const bool use_spec = e.has_spec_constants;
     out.stage = e.stage;
     out.sample_shading_enable = e.sample_shading_enable ? 1u : 0u;
     out.has_spec_constants = use_spec ? 1u : 0u;
@@ -59,9 +57,7 @@ void VisitSpirvEntryTrampoline(void* user_data, const BineGpuGplSpirvEntry* entr
         if (out_vec == nullptr || entry == nullptr) {
             return;
         }
-        const bool use_spec =
-            (entry->has_spec_constants != 0u) &&
-            !(entry->stage == GplSpirvCacheEntry::StageFragment && BbToggle::GplFsDynamicSpec());
+        const bool use_spec = (entry->has_spec_constants != 0u);
         GplSpirvCacheEntry item{};
         item.stage = entry->stage;
         item.sample_shading_enable = entry->sample_shading_enable != 0u;

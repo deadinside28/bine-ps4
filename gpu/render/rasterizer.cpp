@@ -3143,14 +3143,53 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     V2Ready::DrawPhases::Phase ph_post{ready_cpu, V2Ready::PhB_Post};
     if (ps_info && Vbao::AoShader(ps_info->pgm_hash)) {
         // The G-buffer normals the game's SSAO reads (its texture 1): the normal-map detail.
+        // On the V2 Ready path, TryReadySelection() does not refresh FlatUserData(), so reading
+        // res.GetSharp(*ps_info) can return a stale T# pointing at a freed or unrelated texture
+        // (GPUVM TCP fault in pass vbao). Resolve texture 1 live from ps_info->UserData().
         VideoCore::ImageId normals{};
-        if (ps_info->images.size() > 1) {
+        const bool ready_normals_fix = BB_ENV_CACHED_BOOL("BB_VBAO_READY_NORMALS_FIX", true);
+        if (ready_normals_fix && pipeline->UsesReady()) {
+            const auto descs = pipeline->V2Descriptors(u32(Shader::SwStage::Fragment));
+            const auto ud = ps_info->UserData();
+            u32 sampled_idx = 0;
+            for (const auto& desc : descs) {
+                if (desc.kind != ShaderV2::DescriptorKind::SampledImage) {
+                    continue;
+                }
+                if (sampled_idx++ != 1u) {
+                    continue;
+                }
+                std::array<u32, 8> dwords{};
+                if (V2BindTables::Resolve(desc, ud, dwords)) {
+                    Gcn::Image sharp{};
+                    static_assert(sizeof(sharp) == sizeof(dwords));
+                    std::memcpy(&sharp, dwords.data(), sizeof(sharp));
+                    if (sharp.Valid() && memory->IsValidGpuMapping(sharp.Address(), 0)) {
+                        Shader::ImageResource dummy_res{};
+                        dummy_res.is_depth = false;
+                        dummy_res.is_written = false;
+                        dummy_res.is_array = false;
+                        const auto& entry = CachedImageDescEntry(sharp, dummy_res);
+                        if (texture_cache.HoldsRangeGeneration(entry.found_generation,
+                                                               entry.desc.info.guest_address,
+                                                               entry.desc.info.guest_size)) {
+                            normals = entry.found_id;
+                        }
+                    }
+                }
+                break;
+            }
+        } else if (ps_info->images.size() > 1) {
             const auto& res = ps_info->images[1];
-            const auto& entry = CachedImageDescEntry(res.GetSharp(*ps_info), res);
-            if (texture_cache.HoldsRangeGeneration(entry.found_generation,
-                                                   entry.desc.info.guest_address,
-                                                   entry.desc.info.guest_size)) {
-                normals = entry.found_id;
+            const auto sharp = res.GetSharp(*ps_info);
+            if (!ready_normals_fix ||
+                (sharp.Valid() && memory->IsValidGpuMapping(sharp.Address(), 0))) {
+                const auto& entry = CachedImageDescEntry(sharp, res);
+                if (texture_cache.HoldsRangeGeneration(entry.found_generation,
+                                                       entry.desc.info.guest_address,
+                                                       entry.desc.info.guest_size)) {
+                    normals = entry.found_id;
+                }
             }
         }
         vbao->OnAoPass(ctx.cb_descs[0].first, normals, FastUpscalerAccumulating());

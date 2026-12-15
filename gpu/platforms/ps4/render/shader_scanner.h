@@ -227,8 +227,13 @@ public:
         std::array<u8, 32> input_semantics{};
     };
     [[nodiscard]] static bool SemanticLocationsActive(const Shader::Profile& profile) noexcept;
+    [[nodiscard]] static bool SemanticLocationsActive(u32 max_vertex_output_components,
+                                                      u32 max_fragment_input_components) noexcept;
     [[nodiscard]] static std::optional<VsSemanticLookup> LookupVsSemanticMap(u64 pgm_hash);
     [[nodiscard]] static std::optional<PsSemanticLookup> LookupPsSemanticMap(u64 pgm_hash);
+    static void SetSemanticsForTest(u64 vs_hash, const VsSemanticLookup* vs_map,
+                                    u64 ps_hash, const PsSemanticLookup* ps_map);
+    static void ClearSemanticsForTest();
 };
 
 } // namespace Vulkan::ShaderV2

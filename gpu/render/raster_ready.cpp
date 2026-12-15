@@ -608,6 +608,7 @@ bool Rasterizer::FillReadyCompactHostRow(const Pipeline& pipeline, DrawBindingCo
         if (HasDynamicClipPlanes(Regs())) {
             row->clip_planes = ReadClipPlanes(Regs());
         }
+        StoreReadyColorSpec(pipeline, row->clip_planes);
         row->ps_image_index_ext = ctx.ready_index.ps_image_ext;
         row->ps_sampler_index_ext = ctx.ready_index.ps_sampler_ext;
         std::memcpy(data, staging.data(), row_bytes);
@@ -1071,7 +1072,7 @@ void Rasterizer::RecordReadyBindings(const Pipeline& pipeline, DrawBindingContex
         cpass.rows_base_bda_lo = u32(rows_base);
         cpass.rows_base_bda_hi = u32(rows_base >> 32);
         V2Ready::MarkBoundThisPass();
-        if (BbToggle::GplFsDynamicSpec() && !multistage) {
+        if (UsesDynamicReadyFsColorSpec(true, multistage)) {
             row_id = Shader::AbiV2::ComposeDynamicColorSpecDrawId(
                 row_id, ReadyColorSpec(pipeline).draw_id_upper_bits);
         }
@@ -1343,7 +1344,8 @@ u32 Rasterizer::PublishReadyResources(bool republish_active_targets) {
         // Scene proxy images are excluded from D1 host-prep (draw_samples_scene_proxy in
         // game_vk_recorder_emit.cpp), so their per-frame proxy <-> native slot updates do not
         // need to invalidate host-prepped G-buffer/static spans via global image_rebind_gen.
-        const bool suppress_rebind_gen = ready_proxy_views && image.scene_proxy;
+        // Only suppress while proxy sampling is actually active (Reduced()), never on native frames.
+        const bool suppress_rebind_gen = sample_proxies_active && image.scene_proxy;
         const bool external_view = choice.overridden || used_proxy;
         const VideoCore::ImageViewId bound_view_id =
             (!view_memo.view_id && V2Ready::PartialTexFixEnabled()) ? view.self_id
