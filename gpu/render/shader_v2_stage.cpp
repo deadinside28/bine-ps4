@@ -117,7 +117,8 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
                           const Gcn::VsOutputControl& output_control,
                           std::span<const Gcn::ClipUserData> clip_planes,
                           std::span<const u32> code,
-                          GcnV2::Spirv::VertexStageInfo& out, std::string& reason) {
+                          GcnV2::Spirv::VertexStageInfo& out, std::string& reason,
+                          bool allow_semantic_locations) {
     if (info.sw_stage == Shader::SwStage::TessellationEval &&
         info.hw_stage == Shader::HwStage::Vertex) {
         // The domain stage is a Vulkan tessellation evaluation program: it has no vertex
@@ -146,7 +147,8 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
         if (!FillImageSpecs(info, code, force_degamma, out.images, reason)) {
             return false;
         }
-        if (Vulkan::ShaderV2::ShaderScanner::SemanticLocationsActive(profile)) {
+        if (allow_semantic_locations &&
+            Vulkan::ShaderV2::ShaderScanner::SemanticLocationsActive(profile)) {
             if (const auto sem = Vulkan::ShaderV2::ShaderScanner::LookupVsSemanticMap(info.pgm_hash)) {
                 out.has_param_locations = true;
                 out.param_locations = sem->out_to_semantic;
@@ -375,7 +377,7 @@ bool BuildVertexStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& r
         }
         CanonicalizeVertexStageInfoForIr(info, profile, code, attr_dfmts, out);
     }
-    if (info.hw_stage == Shader::HwStage::Vertex &&
+    if (allow_semantic_locations && info.hw_stage == Shader::HwStage::Vertex &&
         Vulkan::ShaderV2::ShaderScanner::SemanticLocationsActive(profile)) {
         if (const auto sem = Vulkan::ShaderV2::ShaderScanner::LookupVsSemanticMap(info.pgm_hash)) {
             out.has_param_locations = true;
@@ -402,10 +404,185 @@ bool BuildAuxStageImageSpecs(const Shader::Info& info, std::span<const u32> code
 u64 VertexStageHash(const GcnV2::Spirv::VertexStageInfo& info) {
     return BinePs4::StageHashUtil::VertexStageHash(info);
 }
+bool UseSemanticLocationsForPair(u32 max_vertex_output_components,
+                                 u32 max_fragment_input_components, u64 producer_hash,
+                                 u64 fs_hash, const Shader::HwFragmentRuntimeInfo* fs_hw) noexcept {
+    if (!ShaderScanner::SemanticLocationsActive(max_vertex_output_components,
+                                                max_fragment_input_components)) {
+        return false;
+    }
+    const auto vs_sem = ShaderScanner::LookupVsSemanticMap(producer_hash);
+    if (!vs_sem.has_value()) {
+        return false;
+    }
+    if (fs_hw == nullptr) {
+        return true;
+    }
+    const u32 count = std::min<u32>(fs_hw->num_inputs, 32u);
+    bool any_non_default = false;
+    for (u32 i = 0; i < count; ++i) {
+        if (!fs_hw->inputs[i].IsDefault()) {
+            any_non_default = true;
+            break;
+        }
+    }
+    if (!any_non_default) {
+        return true;
+    }
+    const auto ps_sem = ShaderScanner::LookupPsSemanticMap(fs_hash);
+    if (!ps_sem.has_value()) {
+        return false;
+    }
+    for (u32 i = 0; i < count; ++i) {
+        const auto& input = fs_hw->inputs[i];
+        if (input.IsDefault()) {
+            continue;
+        }
+        if (i >= ps_sem->num_inputs || input.param_index >= 32u) {
+            return false;
+        }
+        if (vs_sem->out_to_semantic[input.param_index] != ps_sem->input_semantics[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool UseSemanticLocationsForPair(const Shader::Profile& profile, u64 producer_hash, u64 fs_hash,
+                                 const Shader::HwFragmentRuntimeInfo* fs_hw) noexcept {
+    return UseSemanticLocationsForPair(profile.max_vertex_output_components,
+                                       profile.max_fragment_input_components, producer_hash,
+                                       fs_hash, fs_hw);
+}
+
+std::vector<u32> ResolveAuxTessLocations(const Shader::HwFragmentRuntimeInfo& fs_info,
+                                         u64 fs_hash, bool use_semantic_locations) {
+    const auto ps_sem =
+        use_semantic_locations ? ShaderScanner::LookupPsSemanticMap(fs_hash) : std::nullopt;
+    const u32 shift = fs_info.clip_distance_emulation ? 1u : 0u;
+    std::vector<u32> locations;
+    const u32 count = std::min<u32>(fs_info.num_inputs, 32u);
+    locations.reserve(count + shift);
+    if (fs_info.clip_distance_emulation) {
+        locations.push_back(0u);
+    }
+    for (u32 k = 0; k < count; ++k) {
+        const auto& input = fs_info.inputs[k];
+        if (input.IsDefault()) {
+            continue;
+        }
+        const u32 base_loc = (ps_sem.has_value() && k < ps_sem->num_inputs)
+                                 ? u32(ps_sem->input_semantics[k])
+                                 : u32(input.param_index);
+        locations.push_back(base_loc + shift);
+    }
+    std::sort(locations.begin(), locations.end());
+    locations.erase(std::unique(locations.begin(), locations.end()), locations.end());
+    return locations;
+}
+
+Shader::HwFragmentRuntimeInfo MakeAuxTessFragmentInfo(std::span<const u32> locations) noexcept {
+    Shader::HwFragmentRuntimeInfo out{};
+    const size_t count = std::min(locations.size(), out.inputs.size());
+    out.num_inputs = static_cast<u32>(count);
+    for (size_t k = 0; k < count; ++k) {
+        out.inputs[k].param_index = static_cast<u8>(locations[k]);
+        out.inputs[k].is_default = false;
+    }
+    return out;
+}
+
+bool RemapGeometryOutputsForSemantics(
+    const Shader::Profile& profile, u64 vs_copy_hash, u64 fs_hash,
+    const Shader::HwFragmentRuntimeInfo* fs_hw,
+    std::vector<GcnV2::Spirv::GeometryOutput>& geometry_outputs) {
+    if (!ShaderScanner::SemanticLocationsActive(profile)) {
+        return false;
+    }
+    if (UseSemanticLocationsForPair(profile, vs_copy_hash, fs_hash, fs_hw)) {
+        if (const auto vs_sem = ShaderScanner::LookupVsSemanticMap(vs_copy_hash)) {
+            for (auto& output : geometry_outputs) {
+                if (!output.position && output.location < vs_sem->out_to_semantic.size()) {
+                    output.location = vs_sem->out_to_semantic[output.location];
+                }
+            }
+            return true;
+        }
+    }
+    if (fs_hw == nullptr) {
+        return false;
+    }
+    const auto ps_sem = ShaderScanner::LookupPsSemanticMap(fs_hash);
+    if (!ps_sem.has_value()) {
+        return false;
+    }
+    const u32 count = std::min<u32>(fs_hw->num_inputs, 32u);
+    std::array<u8, 32> param_to_sem{};
+    param_to_sem.fill(0xFFu);
+    std::array<bool, 32> sem_used{};
+    for (u32 i = 0; i < count; ++i) {
+        const auto& input = fs_hw->inputs[i];
+        if (input.IsDefault()) {
+            continue;
+        }
+        if (i >= ps_sem->num_inputs || input.param_index >= 32u) {
+            return false;
+        }
+        const u8 p = input.param_index;
+        const u8 s = ps_sem->input_semantics[i];
+        if (s >= 32u) {
+            return false;
+        }
+        if (param_to_sem[p] != 0xFFu && param_to_sem[p] != s) {
+            return false;
+        }
+        param_to_sem[p] = s;
+        sem_used[s] = true;
+    }
+    std::array<u8, 32> final_map = param_to_sem;
+    for (const auto& output : geometry_outputs) {
+        if (output.position) {
+            continue;
+        }
+        if (output.location >= 32u) {
+            return false;
+        }
+        if (final_map[output.location] != 0xFFu) {
+            continue;
+        }
+        u8 chosen = 0xFFu;
+        if (!sem_used[output.location] && output.location < 31u) {
+            chosen = static_cast<u8>(output.location);
+        } else {
+            for (u32 loc = 0; loc < 31u; ++loc) {
+                if (!sem_used[loc]) {
+                    chosen = static_cast<u8>(loc);
+                    break;
+                }
+            }
+            if (chosen == 0xFFu && !sem_used[31u]) {
+                chosen = 31u;
+            }
+        }
+        if (chosen == 0xFFu) {
+            return false;
+        }
+        final_map[output.location] = chosen;
+        sem_used[chosen] = true;
+    }
+    for (auto& output : geometry_outputs) {
+        if (!output.position) {
+            output.location = final_map[output.location];
+        }
+    }
+    return true;
+}
+
 bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo& runtime,
                             const Shader::Profile& profile,
                             std::span<const u32> code,
-                            GcnV2::Spirv::FragmentStageInfo& out, std::string& reason) {
+                            GcnV2::Spirv::FragmentStageInfo& out, std::string& reason,
+                            bool allow_semantic_locations) {
     if (info.hw_stage != Shader::HwStage::Fragment) {
         reason = "fs_stage";
         return false;
@@ -456,7 +633,8 @@ bool BuildFragmentStageInfo(const Shader::Info& info, const Shader::RuntimeInfo&
     out.front_face_all_bits = fs.front_face_all_bits;
     out.num_samples = fs.num_samples;
     out.num_inputs = fs.num_inputs;
-    const auto ps_sem = Vulkan::ShaderV2::ShaderScanner::SemanticLocationsActive(profile)
+    const auto ps_sem = (allow_semantic_locations &&
+                         Vulkan::ShaderV2::ShaderScanner::SemanticLocationsActive(profile))
                             ? Vulkan::ShaderV2::ShaderScanner::LookupPsSemanticMap(info.pgm_hash)
                             : std::nullopt;
     for (u32 i = 0; i < out.inputs.size(); ++i) {
@@ -512,7 +690,7 @@ bool ModuleStageState(const Shader::Info& info, const Shader::RuntimeInfo& runti
                       GcnV2::Spirv::VertexStageInfo* vertex,
                       GcnV2::Spirv::FragmentStageInfo* fragment,
                       GcnV2::Spirv::FloatModes* float_modes, std::string& reason,
-                      bool ready_unified_formats) {
+                      bool ready_unified_formats, bool allow_semantic_locations) {
     hash = 0;
     // The modes come from the stage's runtime registers and the program's widths; a module
     // under another mode is another module (the old backend declares them in the module).
@@ -528,14 +706,15 @@ bool ModuleStageState(const Shader::Info& info, const Shader::RuntimeInfo& runti
         GcnV2::Spirv::VertexStageInfo local;
         GcnV2::Spirv::VertexStageInfo& stage = vertex != nullptr ? *vertex : local;
         if (!BuildVertexStageInfo(info, runtime, profile, output_control, clip_planes, code, stage,
-                                  reason)) {
+                                  reason, allow_semantic_locations)) {
             return false;
         }
         state = VertexStageHash(stage);
     } else if (info.sw_stage == Shader::SwStage::Fragment) {
         GcnV2::Spirv::FragmentStageInfo local;
         GcnV2::Spirv::FragmentStageInfo& stage = fragment != nullptr ? *fragment : local;
-        if (!BuildFragmentStageInfo(info, runtime, profile, code, stage, reason)) {
+        if (!BuildFragmentStageInfo(info, runtime, profile, code, stage, reason,
+                                    allow_semantic_locations)) {
             return false;
         }
         state = FragmentStageHash(stage);
@@ -1459,7 +1638,8 @@ bool FragmentStageCompatible(const Shader::Info& fs, const Shader::RuntimeInfo& 
                               bool vs_motion_vectors, bool vs_clip_emulation,
                               std::span<const Shader::PsColorBuffer> fs_key_colors,
                               const Shader::Profile& profile,
-                              const FragmentInterface& v2_fs_iface, std::string& reason) {
+                              const FragmentInterface& v2_fs_iface, std::string& reason,
+                              bool allow_semantic_locations) {
     if (!StageImagesCompatible(fs, reason)) {
         return false;
     }
@@ -1512,7 +1692,8 @@ bool FragmentStageCompatible(const Shader::Info& fs, const Shader::RuntimeInfo& 
     // (the old backend's OFFSET); a module built for another slot layout does not name the same
     // vertex output. A preloaded program's Info stores only its persistent prefix, so its
     // `loads` mask is empty: the module's own input list is what has to be checked here.
-    const auto ps_sem = !bb_env_off("BB_V2_SEMANTIC_LOCATIONS")
+    const auto ps_sem = (allow_semantic_locations &&
+                         Vulkan::ShaderV2::ShaderScanner::SemanticLocationsActive(profile))
                             ? Vulkan::ShaderV2::ShaderScanner::LookupPsSemanticMap(fs.pgm_hash)
                             : std::nullopt;
     for (u32 i = 0; i < 32; ++i) {
@@ -1657,8 +1838,11 @@ bool PairCompatible(const Shader::Info& vs, const Shader::RuntimeInfo& vs_runtim
     const bool vs_clip_emulation =
         profile.needs_clip_distance_emulation &&
         VertexEmulatesClipDistances(vs, vs_runtime, vs_output_control);
+    const bool use_sem_locs =
+        v2_vs && UseSemanticLocationsForPair(profile, vs.pgm_hash, fs.pgm_hash, &fs_runtime.hw.fs);
     return FragmentStageCompatible(fs, fs_runtime, vs_runtime.hw.vs.motion_vectors,
-                                   vs_clip_emulation, fs_key_colors, profile, v2_fs_iface, reason);
+                                   vs_clip_emulation, fs_key_colors, profile, v2_fs_iface, reason,
+                                   use_sem_locs);
 }
 
 } // namespace Vulkan::ShaderV2

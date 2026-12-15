@@ -1681,7 +1681,13 @@ bool SceneTargets::SetSize(SceneResolution::Size next) {
     ResolveAll();
     const bool changed = Api()->scene_targets_set_size(backend_, next.width, next.height) != 0;
     if (changed) {
+        for (const auto& [uid, id] : uid_to_id_) {
+            if (auto* img = lookup(id, uid)) {
+                img->scene_proxy = false;
+            }
+        }
         uid_to_id_.clear();
+        V2Ready::ClearImageTagSceneProxies();
         static const bool taa_resize_fix = !bb_env_off("BB_TAA_RESIZE_FIX");
         if (taa_resize_fix) {
             VideoCore::BumpImageStateEpoch();

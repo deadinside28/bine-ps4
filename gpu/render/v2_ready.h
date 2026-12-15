@@ -263,6 +263,8 @@ void NoteWrittenTarget(VideoCore::ImageId image_id, u64 image_uid = 0) noexcept;
 [[nodiscard]] bool IsImageTagEverWrittenTarget(u32 image_tag) noexcept;
 /// Records that `image_tag` (`image_id.index + 1`) has an active SceneTargets reduced proxy.
 void NoteImageTagSceneProxy(u32 image_tag) noexcept;
+/// Clears all tracked SceneTargets proxy tags (called when SceneTargets destroys proxies on resize).
+void ClearImageTagSceneProxies() noexcept;
 /// True when `image_tag` (`image_id.index + 1`) has been marked as a SceneTargets proxy image.
 [[nodiscard]] bool IsImageTagSceneProxy(u32 image_tag) noexcept;
 

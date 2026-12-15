@@ -2821,10 +2821,16 @@ void ShaderScanner::ResetDiagRecords() {
     g_diag_precompile_completed.store(false, std::memory_order_release);
 }
 
-bool ShaderScanner::SemanticLocationsActive(const Shader::Profile& profile) noexcept {
+bool ShaderScanner::SemanticLocationsActive(u32 max_vertex_output_components,
+                                            u32 max_fragment_input_components) noexcept {
     return !bb_env_off("BB_V2_SEMANTIC_LOCATIONS") &&
-           profile.max_vertex_output_components >= 128u &&
-           profile.max_fragment_input_components >= 128u;
+           max_vertex_output_components >= 128u &&
+           max_fragment_input_components >= 128u;
+}
+
+bool ShaderScanner::SemanticLocationsActive(const Shader::Profile& profile) noexcept {
+    return SemanticLocationsActive(profile.max_vertex_output_components,
+                                   profile.max_fragment_input_components);
 }
 
 std::optional<ShaderScanner::VsSemanticLookup> ShaderScanner::LookupVsSemanticMap(u64 pgm_hash) {
@@ -2843,6 +2849,31 @@ std::optional<ShaderScanner::PsSemanticLookup> ShaderScanner::LookupPsSemanticMa
         return std::nullopt;
     }
     return it->second;
+}
+
+void ShaderScanner::SetSemanticsForTest(u64 vs_hash, const VsSemanticLookup* vs_map,
+                                        u64 ps_hash, const PsSemanticLookup* ps_map) {
+    std::lock_guard lock{g_sem_mutex};
+    if (vs_hash != 0ull) {
+        if (vs_map != nullptr) {
+            g_vs_semantics[vs_hash] = *vs_map;
+        } else {
+            g_vs_semantics.erase(vs_hash);
+        }
+    }
+    if (ps_hash != 0ull) {
+        if (ps_map != nullptr) {
+            g_ps_semantics[ps_hash] = *ps_map;
+        } else {
+            g_ps_semantics.erase(ps_hash);
+        }
+    }
+}
+
+void ShaderScanner::ClearSemanticsForTest() {
+    std::lock_guard lock{g_sem_mutex};
+    g_vs_semantics.clear();
+    g_ps_semantics.clear();
 }
 
 } // namespace Vulkan::ShaderV2

@@ -571,16 +571,32 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     if (const auto module = translated(Shader::SwStage::Geometry)) {
         add_stage(vk::ShaderStageFlagBits::eGeometry, module, nullptr, Shader::SwStage::Geometry);
     }
+    const auto resolve_aux_tess_fs = [&](const Shader::HwFragmentRuntimeInfo& eff_fs) {
+        const auto* vs_stage = stages[u32(Shader::SwStage::Vertex)];
+        const auto* fs_stage = stages[u32(Shader::SwStage::Fragment)];
+        const auto& limits = instance.GetProperties().limits;
+        const bool use_sem =
+            vs_stage != nullptr && fs_stage != nullptr &&
+            (key.v2_stages & (1u << u32(Shader::SwStage::Vertex))) != 0 &&
+            (key.v2_stages & (1u << u32(Shader::SwStage::Fragment))) != 0 &&
+            ShaderV2::UseSemanticLocationsForPair(
+                limits.maxVertexOutputComponents, limits.maxFragmentInputComponents,
+                vs_stage->pgm_hash, fs_stage->pgm_hash, &eff_fs);
+        const auto aux_locs = ShaderV2::ResolveAuxTessLocations(
+            eff_fs, fs_stage != nullptr ? fs_stage->pgm_hash : 0ull, use_sem);
+        return ShaderV2::MakeAuxTessFragmentInfo(aux_locs);
+    };
     if (const auto module = translated(Shader::SwStage::TessellationControl)) {
         add_stage(vk::ShaderStageFlagBits::eTessellationControl, module, nullptr,
                   Shader::SwStage::TessellationControl);
     } else if (is_rect_list || is_quad_list) {
         if (!preloading) {
             const bool forward_ready_row = SupportsReadyMultiDraw();
+            const auto aux_fs = resolve_aux_tess_fs(fs_info);
             sdata.tcs = GcnV2::Spirv::EmitAuxTessShader(
                 is_quad_list ? GcnV2::Spirv::AuxTessKind::QuadListTCS
                              : GcnV2::Spirv::AuxTessKind::RectListTCS,
-                fs_info, forward_ready_row);
+                aux_fs, forward_ready_row);
         }
         add_stage(vk::ShaderStageFlagBits::eTessellationControl, CompileSPV(sdata.tcs, device));
     }
@@ -590,8 +606,9 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     } else if (is_rect_list || is_quad_list) {
         if (!preloading) {
             const bool forward_ready_row = SupportsReadyMultiDraw();
+            const auto aux_fs = resolve_aux_tess_fs(fs_info);
             sdata.tes = GcnV2::Spirv::EmitAuxTessShader(
-                GcnV2::Spirv::AuxTessKind::PassthroughTES, fs_info, forward_ready_row);
+                GcnV2::Spirv::AuxTessKind::PassthroughTES, aux_fs, forward_ready_row);
         }
         add_stage(vk::ShaderStageFlagBits::eTessellationEvaluation, CompileSPV(sdata.tes, device));
     }
@@ -826,12 +843,22 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         const bool forward_ready_row = SupportsReadyMultiDraw();
         Shader::HwFragmentRuntimeInfo empty_fs_info{};
         const auto& eff_fs_info = has_fs ? fs_info : empty_fs_info;
+        const auto& limits = instance.GetProperties().limits;
+        const bool use_sem =
+            has_fs && stages[kVs] != nullptr &&
+            (key.v2_stages & (1u << kVs)) != 0 && (key.v2_stages & (1u << kFs)) != 0 &&
+            ShaderV2::UseSemanticLocationsForPair(
+                limits.maxVertexOutputComponents, limits.maxFragmentInputComponents,
+                stages[kVs]->pgm_hash, stages[kFs]->pgm_hash, &eff_fs_info);
+        const auto aux_locs = ShaderV2::ResolveAuxTessLocations(
+            eff_fs_info, has_fs ? stages[kFs]->pgm_hash : 0ull, use_sem);
+        const auto aux_fs = ShaderV2::MakeAuxTessFragmentInfo(aux_locs);
         sdata.tcs = GcnV2::Spirv::EmitAuxTessShader(
             is_quad_list ? GcnV2::Spirv::AuxTessKind::QuadListTCS
                          : GcnV2::Spirv::AuxTessKind::RectListTCS,
-            eff_fs_info, forward_ready_row);
+            aux_fs, forward_ready_row);
         sdata.tes = GcnV2::Spirv::EmitAuxTessShader(
-            GcnV2::Spirv::AuxTessKind::PassthroughTES, eff_fs_info, forward_ready_row);
+            GcnV2::Spirv::AuxTessKind::PassthroughTES, aux_fs, forward_ready_row);
         aux_tcs_hash = XXH3_64bits(sdata.tcs.data(), sdata.tcs.size() * sizeof(u32));
         aux_tes_hash = XXH3_64bits(sdata.tes.data(), sdata.tes.size() * sizeof(u32));
     }

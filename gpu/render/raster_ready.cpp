@@ -1344,7 +1344,8 @@ u32 Rasterizer::PublishReadyResources(bool republish_active_targets) {
         // Scene proxy images are excluded from D1 host-prep (draw_samples_scene_proxy in
         // game_vk_recorder_emit.cpp), so their per-frame proxy <-> native slot updates do not
         // need to invalidate host-prepped G-buffer/static spans via global image_rebind_gen.
-        const bool suppress_rebind_gen = ready_proxy_views && image.scene_proxy;
+        // Only suppress while proxy sampling is actually active (Reduced()), never on native frames.
+        const bool suppress_rebind_gen = sample_proxies_active && image.scene_proxy;
         const bool external_view = choice.overridden || used_proxy;
         const VideoCore::ImageViewId bound_view_id =
             (!view_memo.view_id && V2Ready::PartialTexFixEnabled()) ? view.self_id
