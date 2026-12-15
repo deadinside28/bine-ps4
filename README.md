@@ -1,6 +1,12 @@
+<p align="left">
+  <a href="https://discord.gg/hgdauHFrM">
+    <img src="https://img.shields.io/badge/Discord-Join%20the%20Server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join our Discord" height="36" />
+  </a>
+</p>
+
 # `bine-ps4` Architecture
 
-> **Russian version:** [README.ru.md](README.ru.md) · **Discord:** https://discord.gg/hgdauHFrM
+> **Russian version:** [README.ru.md](README.ru.md)
 
 ## Documentation Index
 
