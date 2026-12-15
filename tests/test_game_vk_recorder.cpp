@@ -3862,12 +3862,14 @@ void TestMultistagePrepInputAndDirectory() {
     Check(input.aux_ud[Shader::AbiV2::ReadyAuxSlotGeometry][0] == 0x500u,
           "LsHsEsGs geometry aux_ud comes from GS");
 
-    // Vs with zero_input=false clears stale aux_ud
+    // Vs with zero_input=false clears stale aux_ud and stale motion_param
+    input.motion_param = 0xDEADBEEFu;
     regs.stage_enable.raw = Gcn::ShaderStageEnable::VgtStages::Vs;
     GVK::FillReadyPrepInputFromRegs(regs, 45, 10, 6, 0xDu, 12, false, input);
     Check(input.vs_ud[0] == 0x100u && input.aux_ud[0][0] == 0 && input.aux_ud[1][0] == 0 &&
-              input.aux_ud[2][0] == 0 && (input.flags & GVK::kInputMultistageFlag) == 0u,
-          "Vs clears stale aux_ud on slot reuse");
+              input.aux_ud[2][0] == 0 && (input.flags & GVK::kInputMultistageFlag) == 0u &&
+              input.motion_param == 0u,
+          "Vs clears stale aux_ud and motion_param on slot reuse");
 
     // Directory keying by (vs, ps, hs, ds, gs)
     GVK::Initialize();

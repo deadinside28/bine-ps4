@@ -3590,6 +3590,11 @@ bool RecordDrawCore(GameThreadCtx& ctx, BbCp::Op op, u32 body_words, u64 packet_
                                 dst.vs_ud.begin());
                     std::copy_n(ps_ud.begin(), std::min(ps_ud.size(), dst.ps_ud.size()),
                                 dst.ps_ud.begin());
+                    static const bool clear_motion_param =
+                        !bb_env_off("BB_GAME_VK_DIRECT_PREP_CLEAR_MOTION_PARAM");
+                    if (clear_motion_param) {
+                        dst.motion_param = 0;
+                    }
                 }
                 if (active_prep_tpl != nullptr) {
                     active_prep_tpl->CopyPackedIndicesTo(dst.image_index, dst.sampler_index);

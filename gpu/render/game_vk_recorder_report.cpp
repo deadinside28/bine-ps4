@@ -1201,6 +1201,11 @@ void FillReadyPrepInputFromRegs(const Gcn::Regs& regs, u32 plan_id, u32 slot, u3
     out.page_shift = page_shift;
     out.row_id = slot;
     out.aux_stage_mask = 0;
+    static const bool clear_motion_param =
+        !bb_env_off("BB_GAME_VK_DIRECT_PREP_CLEAR_MOTION_PARAM");
+    if (clear_motion_param) {
+        out.motion_param = 0;
+    }
     out.ce_override_bda_lo = 0;
     out.ce_override_bda_hi = 0;
     const StagePrograms progs = ResolveStagePrograms(regs);

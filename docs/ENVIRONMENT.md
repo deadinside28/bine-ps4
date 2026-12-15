@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (719)
+## Tuning (720)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -273,6 +273,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GAME_VK_DIRECT_OMITTED_REPREP` | =0/1 (default 1): when a host-prepped span with omitted PrepInput sees a changed ResolveSnapshot while invalidation_epoch and ImageRebindGeneration still hold, re-resolve its flat buffer BDAs in place on bb:GpuComm instead of rejecting the span to inline |
 | `BB_GAME_VK_DIRECT_PIPE_MEMO` | =0 (default 1): memoize per-GX-thread pipeline directory lookups (exact Path A and template candidates Path B) keyed by DirectoryGeneration() (default: on) |
 | `BB_GAME_VK_DIRECT_PREDISPATCH_COMPACT` | =0: dispatch coalesced prep chunks separately instead of packing a wave into a single slot-list compute dispatch (default: on) |
+| `BB_GAME_VK_DIRECT_PREP_CLEAR_MOTION_PARAM` | =0/1 (default 1): always clear motion_param=0 in FillReadyPrepInputFromRegs and non-cache HostPrep rows so recycled D1 prep arena slots cannot inherit stale dynamic motion_param values under BB_GAME_VK_DIRECT_PREP_NO_ZERO=1; =0 restores legacy omission |
 | `BB_GAME_VK_DIRECT_PREP_NO_ZERO` | =0 (default 1 with BB_GAME_VK_DIRECT): skip the per-draw 384-byte memset of the prep input record; the arena is zeroed once at allocation and only the recorder writes a record |
 | `BB_GAME_VK_DIRECT_PREP_REUSE` | =0 (default 1 with BB_GAME_VK_DIRECT): skip a repeated index-buffer bind and reuse a resolved index binding while the GPU memory source and mirror valid versions are unchanged |
 | `BB_GAME_VK_DIRECT_PREP_ROW_CACHE` | =0 (default 1 with BB_GAME_VK_DIRECT): cache pre-packed Ready T#/S# host index words and stage metadata in DrawCache::Entry to skip stage resolution and scalar index packing on DrawCache hits |
