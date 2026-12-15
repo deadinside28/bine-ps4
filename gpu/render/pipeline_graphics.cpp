@@ -18,6 +18,7 @@
 #include "render/pipeline.h"
 #include "render/pipeline_common.h"
 #include "render/gpl_pipeline_cache.h"
+#include "render/gpl_spirv_cache.h"
 #include "render/pipeline_gpl.h"
 #include "render/pipeline_rendering_formats.h"
 #include "render/ready_color_spec.h"
@@ -974,8 +975,38 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         return true;
     }
 
-    if (defer_on_stage_miss &&
-        (!gpl_manager.HasPreRaster(pr_key) || !gpl_manager.HasFragmentShader(fs_key))) {
+    const vk::PipelineLayout ready_pipe_layout = V2Ready::PipelineLayout();
+    const bool fossilize_warm_fix =
+        BbToggle::GplFossilizeWarmHitFix() &&
+        ShaderV2::GplSpirvIndexedCache::Global().IsDriverWarmed();
+    const u32 vs_sg_resolved =
+        pr_desc.vs_subgroup_size.value_or(instance.SubgroupSize(vk::ShaderStageFlagBits::eVertex));
+    const u32 fs_sg_resolved =
+        has_fs ? fs_desc.fs_subgroup_size.value_or(
+                     instance.SubgroupSize(vk::ShaderStageFlagBits::eFragment))
+               : 0u;
+    const bool pr_canonical_raster =
+        gpl_manager.IsEds3PreRasterEnabled() ||
+        (pr_key.polygon_mode == vk::PolygonMode::eFill &&
+         pr_key.provoking_vertex == vk::ProvokingVertexModeEXT::eFirstVertex &&
+         !pr_key.negative_one_to_one && pr_key.depth_clip_enable && !pr_key.depth_clamp_enable);
+    const bool pr_fossilize_warmed =
+        fossilize_warm_fix && UsesReady() && !has_gs && !has_tcs && !has_tes && !use_aux_tess &&
+        pr_key.patch_control_points == 0u && pr_key.layout == ready_pipe_layout &&
+        pr_canonical_raster &&
+        ShaderV2::GplSpirvIndexedCache::Global().HasWarmedPreRaster(
+            stages[kVs]->pgm_hash, vs_stage_state, vs_sg_resolved);
+    const bool fs_fossilize_warmed =
+        fossilize_warm_fix && has_fs && UsesReady() && fs_key.layout == ready_pipe_layout &&
+        fs_key.rasterization_samples == vk::SampleCountFlagBits::e1 &&
+        ShaderV2::GplSpirvIndexedCache::Global().HasWarmedFragmentShader(
+            stages[kFs]->pgm_hash, fs_stage_state, fs_sg_resolved, fs_key.sample_shading_enable,
+            fs_key.has_spec_constants, fs_key.has_spec_constants ? &fs_desc.spec_values : nullptr);
+
+    const bool pr_needs_compile = !gpl_manager.HasPreRaster(pr_key) && !pr_fossilize_warmed;
+    const bool fs_needs_compile =
+        has_fs && !gpl_manager.HasFragmentShader(fs_key) && !fs_fossilize_warmed;
+    if (defer_on_stage_miss && (pr_needs_compile || fs_needs_compile)) {
         if (out_would_miss != nullptr) {
             *out_would_miss = true;
         }
@@ -989,13 +1020,11 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         rec.pr_key = pr_key;
         rec.vs_pgm_hash = stages[kVs]->pgm_hash;
         rec.vs_stage_state_hash = vs_stage_state;
-        rec.vs_subgroup_size = pr_desc.vs_subgroup_size.value_or(
-            instance.SubgroupSize(vk::ShaderStageFlagBits::eVertex));
+        rec.vs_subgroup_size = vs_sg_resolved;
         rec.fs_key = fs_key;
         rec.fs_pgm_hash = stages[kFs]->pgm_hash;
         rec.fs_stage_state_hash = fs_stage_state;
-        rec.fs_subgroup_size = fs_desc.fs_subgroup_size.value_or(
-            instance.SubgroupSize(vk::ShaderStageFlagBits::eFragment));
+        rec.fs_subgroup_size = fs_sg_resolved;
         rec.fs_spec_values = fs_desc.spec_values;
         rec.fo_key = fo_key;
         rec.fo_desc = fo_desc;
@@ -1011,13 +1040,14 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     const vk::Pipeline fs_lib = gpl_manager.GetOrCreateFragmentShader(fs_key, fs_desc, cache, &fs_miss);
     const vk::Pipeline fo_lib = gpl_manager.GetOrCreateFragmentOutput(fo_key, fo_desc, cache, &fo_miss);
     const bool real_fs_miss = has_fs && fs_miss;
-    if ((pr_miss || real_fs_miss) && BbToggle::GplMissDiagEnabled()) [[unlikely]] {
-        const vk::PipelineLayout ready_pipe_layout = V2Ready::PipelineLayout();
-        if (pr_miss) {
+    const bool pr_real_miss = pr_miss && !pr_fossilize_warmed;
+    const bool fs_real_miss = real_fs_miss && !fs_fossilize_warmed;
+    if ((pr_real_miss || fs_real_miss) && BbToggle::GplMissDiagEnabled()) [[unlikely]] {
+        if (pr_real_miss) {
             ReportRuntimeGplPreRasterMiss(stages[kVs]->pgm_hash, vs_stage_state, pr_key,
                                           pr_desc.vs_subgroup_size, ready_pipe_layout);
         }
-        if (real_fs_miss) {
+        if (fs_real_miss) {
             ReportRuntimeGplFragmentMiss(stages[kFs]->pgm_hash, fs_stage_state, fs_key,
                                          fs_desc, u32(stages[kFs]->mrt_mask),
                                          ready_pipe_layout);
@@ -1028,17 +1058,19 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
     // A real vkCreateGraphicsPipelines link (the optimized-cache hit above returned early).
     // The background LTO link (LinkOptimized) is cache preparation, not this count.
     // Only increment g_bb_compiles / g_bb_compiles_total on an actual shader stage library miss
-    // (PreRaster / FragmentShader) so ~2.8 us LinkFast hits and shaderless vi/fo/depth-only
-    // state-lib misses do not spam the HUD shader-compile counter.
-    if (pr_miss || real_fs_miss) {
+    // (PreRaster / FragmentShader) not already warmed in DriverPcache via Fossilize, so ~2.8 us
+    // LinkFast hits, Fossilize driver-cache restores, and shaderless vi/fo/depth-only state-lib
+    // misses do not spam the HUD shader-compile counter.
+    if (pr_real_miss || fs_real_miss) {
         ++g_bb_compiles;
         g_bb_compiles_total.fetch_add(1, std::memory_order_relaxed);
     }
     if (trace) {
         std::printf("Pipe trace: gpl_link %#llx vi_miss=%d pr_miss=%d fs_miss=%d "
-                    "fo_miss=%d vs=%016llx:%016llx fs=%016llx:%016llx color_spec=%016llx "
+                    "fo_miss=%d pr_warm=%d fs_warm=%d vs=%016llx:%016llx fs=%016llx:%016llx color_spec=%016llx "
                     "poly=%u provoking=%u depth=%u%u%u samples=%u mrt=%u blend=%016llx\n",
                     static_cast<unsigned long long>(trace_hash), vi_miss, pr_miss, real_fs_miss, fo_miss,
+                    pr_fossilize_warmed ? 1 : 0, fs_fossilize_warmed ? 1 : 0,
                     static_cast<unsigned long long>(stages[kVs]->pgm_hash),
                     static_cast<unsigned long long>(vs_stage_state),
                     static_cast<unsigned long long>(has_fs ? stages[kFs]->pgm_hash : 0ull),

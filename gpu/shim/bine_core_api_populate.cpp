@@ -981,7 +981,11 @@ int32_t RdyGplCreateFragment(void* gpl_manager, uint64_t device_handle, uint64_t
     key.layout = vk::PipelineLayout{reinterpret_cast<VkPipelineLayout>(layout_handle)};
     key.rasterization_samples = vk::SampleCountFlagBits::e1;
     key.sample_shading_enable = (sample_shading_enable != 0);
-    key.has_spec_constants = true;
+    // ShaderScanner passes color_spec_hash == 0 for dynamic-spec Ready FS libraries
+    // (BB_GPL_FS_DYNAMIC_SPEC=1) and a non-zero hash for static-spec FS libraries.
+    // Match runtime BuildWithGpl (pSpecializationInfo == nullptr when dynamic spec is on)
+    // so DriverPcache and GplManager keys agree bit-for-bit.
+    key.has_spec_constants = (color_spec_hash != 0ull);
     Vulkan::GplFragmentShaderDesc desc{};
     desc.fs_module = *mod;
     desc.fs_subgroup_size = subgroup_size != 0u ? std::optional<u32>{subgroup_size} : std::nullopt;

@@ -106,6 +106,7 @@ void GplSpirvIndexedCache::Close() noexcept {
     records_.clear();
     index_.clear();
     open_ = false;
+    driver_warmed_ = false;
 }
 
 bool GplSpirvIndexedCache::IsOpen() const noexcept {
@@ -121,6 +122,16 @@ bool GplSpirvIndexedCache::IsMapped() const noexcept {
 size_t GplSpirvIndexedCache::EntryCount() const noexcept {
     std::shared_lock lock{mutex_};
     return records_.size();
+}
+
+void GplSpirvIndexedCache::SetDriverWarmed(bool warmed) noexcept {
+    std::unique_lock lock{mutex_};
+    driver_warmed_ = open_ && warmed;
+}
+
+bool GplSpirvIndexedCache::IsDriverWarmed() const noexcept {
+    std::shared_lock lock{mutex_};
+    return open_ && driver_warmed_;
 }
 
 bool GplSpirvIndexedCache::ReadBytesAt(const MappedFile& file, u64 offset, void* dst,
@@ -170,6 +181,7 @@ bool GplSpirvIndexedCache::Open(const std::filesystem::path& path,
     records_.clear();
     index_.clear();
     open_ = false;
+    driver_warmed_ = false;
     if (!AppendFileLocked(path, expected_key, use_mmap)) {
         return false;
     }
@@ -298,10 +310,17 @@ bool GplSpirvIndexedCache::AppendFileLocked(const std::filesystem::path& path,
         idx_rec.spirv_bytes = rec.spirv_bytes;
         offset += rec.spirv_bytes;
 
-        const size_t rec_idx = records_.size();
         records_.push_back(idx_rec);
-        index_.try_emplace(
+    }
+
+    for (size_t rec_idx = base_records; rec_idx < records_.size(); ++rec_idx) {
+        const IndexedRecord& rec = records_[rec_idx];
+        const auto [it, inserted] = index_.try_emplace(
             LookupKey{rec.pgm_hash, rec.stage_state_hash, rec.subgroup_size, rec.stage}, rec_idx);
+        if (!inserted) {
+            records_[rec_idx].next_same_key = records_[it->second].next_same_key;
+            records_[it->second].next_same_key = static_cast<u32>(rec_idx);
+        }
     }
 
     files_.push_back(std::move(mf));
@@ -368,6 +387,47 @@ bool GplSpirvIndexedCache::Lookup(u8 stage, u64 pgm_hash, u64 stage_state_hash, 
         return false;
     }
     return ReadAtLocked(it->second, out_ref, scratch_spirv);
+}
+
+bool GplSpirvIndexedCache::HasWarmedPreRaster(u64 pgm_hash, u64 stage_state_hash,
+                                              u32 subgroup_size) const noexcept {
+    std::shared_lock lock{mutex_};
+    if (!open_ || !driver_warmed_) {
+        return false;
+    }
+    return index_.find(LookupKey{pgm_hash, stage_state_hash, subgroup_size,
+                                 GplSpirvCacheEntry::StageVertex}) != index_.end();
+}
+
+bool GplSpirvIndexedCache::HasWarmedFragmentShader(
+    u64 pgm_hash, u64 stage_state_hash, u32 subgroup_size, bool sample_shading_enable,
+    bool has_spec_constants,
+    const std::array<u32, GplMaxSpecConstants>* spec_values) const noexcept {
+    std::shared_lock lock{mutex_};
+    if (!open_ || !driver_warmed_) {
+        return false;
+    }
+    const auto it = index_.find(
+        LookupKey{pgm_hash, stage_state_hash, subgroup_size, GplSpirvCacheEntry::StageFragment});
+    if (it == index_.end()) {
+        return false;
+    }
+    const u8 want_ss = sample_shading_enable ? 1u : 0u;
+    const u8 want_spec = has_spec_constants ? 1u : 0u;
+    for (u32 idx = static_cast<u32>(it->second); idx != kNoNext && idx < records_.size();
+         idx = records_[idx].next_same_key) {
+        const IndexedRecord& rec = records_[idx];
+        if (rec.sample_shading_enable != want_ss || rec.has_spec_constants != want_spec) {
+            continue;
+        }
+        if (!has_spec_constants) {
+            return true;
+        }
+        if (spec_values != nullptr && rec.spec_values == *spec_values) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace Vulkan::ShaderV2

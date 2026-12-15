@@ -110,6 +110,16 @@ public:
     [[nodiscard]] bool IsMapped() const noexcept;
     [[nodiscard]] size_t EntryCount() const noexcept;
 
+    void SetDriverWarmed(bool warmed) noexcept;
+    [[nodiscard]] bool IsDriverWarmed() const noexcept;
+
+    [[nodiscard]] bool HasWarmedPreRaster(u64 pgm_hash, u64 stage_state_hash,
+                                          u32 subgroup_size) const noexcept;
+    [[nodiscard]] bool HasWarmedFragmentShader(
+        u64 pgm_hash, u64 stage_state_hash, u32 subgroup_size, bool sample_shading_enable,
+        bool has_spec_constants,
+        const std::array<u32, GplMaxSpecConstants>* spec_values = nullptr) const noexcept;
+
     [[nodiscard]] bool Lookup(u8 stage, u64 pgm_hash, u64 stage_state_hash, u32 subgroup_size,
                               GplSpirvEntryRef& out_ref, std::vector<u32>& scratch_spirv) const;
 
@@ -125,12 +135,15 @@ private:
         u64 file_size = 0;
     };
 
+    static constexpr u32 kNoNext = ~0u;
+
     struct IndexedRecord {
         u64 pgm_hash = 0;
         u64 stage_state_hash = 0;
         u64 spirv_offset = 0;
         u32 spirv_bytes = 0;
         u32 subgroup_size = 64;
+        u32 next_same_key = kNoNext;
         u16 file_index = 0;
         u8 stage = 0;
         u8 sample_shading_enable = 0;
@@ -166,6 +179,7 @@ private:
 
     mutable std::shared_mutex mutex_{};
     bool open_ = false;
+    bool driver_warmed_ = false;
     std::vector<MappedFile> files_{};
     std::vector<IndexedRecord> records_{};
     std::unordered_map<LookupKey, size_t, LookupKeyHash> index_{};

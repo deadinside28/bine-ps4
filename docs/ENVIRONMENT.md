@@ -119,7 +119,7 @@ What players and the launchers set. The menu, bbport.ini and the launcher write 
 | `BB_UPSCALE_PRESET` | the upscaler quality preset (the menu's) |
 | `BB_USER_NAME` | the PS4 user name (default Hunter) |
 
-## Tuning (717)
+## Tuning (718)
 
 Defaults to change on a machine where they misbehave, workarounds, and switches that turn a fix off for comparison.
 
@@ -342,6 +342,7 @@ Defaults to change on a machine where they misbehave, workarounds, and switches 
 | `BB_GPL_DEFER_STAGE_MISS` | =1 / =0 (default 1): offload cold GPL PreRaster/Fragment stage library misses to the deferred pipeline compiler thread instead of stalling the main GPU thread (=0 compiles missing GPL stage libraries synchronously) |
 | `BB_GPL_EDS3` | =0/1 (default 1): move GplPreRasterKey rasterizer fields (polygon_mode, provoking_vertex, negative_one_to_one, depth_clip_enable, depth_clamp_enable) to VK_EXT_extended_dynamic_state3 dynamic state when supported; =0 bakes them into GplPreRasterKey |
 | `BB_GPL_FOSSILIZE_CACHE` | =0/1 (default 1): Fossilize-style GPL cache: on cold/unwarmed start, warm all stage libraries into DriverPcache and immediately destroy their VkPipeline handles instead of retaining 11k+ pipelines in GplManager; on warm start (valid gpl_spirv_cache.bin + gpl_driver_warmed.bin), skip startup stage-library creation and build missing stage libraries on demand from DriverPcache; =0 restores retain-all-libs behavior |
+| `BB_GPL_FOSSILIZE_WARM_HIT_FIX` | =0/1 (default 1): under BB_GPL_FOSSILIZE_CACHE=1 with a driver-warmed cache, treat stage libraries already indexed in GplSpirvIndexedCache as warmed driver-cache hits instead of runtime shader compiles (skip defer_on_stage_miss and do not increment g_bb_compiles_total / the 'Compiling shaders' HUD); =0 restores legacy GplManager RAM-map miss counting |
 | `BB_GPL_FS_DYNAMIC_SPEC` | =0/1 (default 1): replace FragmentShader color-export specialization constants (SpecId 0..55) in Ready single-stage modules with dynamic push-constant / ReadyGpuDrawRow loads and zero color_spec_hash in GplFragmentShaderKey; =0 restores legacy OpSpecConstant + color_spec_hash |
 | `BB_GPL_MULTISTAGE` | =0/1 (default 1): build multistage Ready graphics pipelines (VS+TCS+TES / VS+GS) via GPL PreRaster libraries instead of monolithic fallback; =0 refuses multistage in BuildWithGpl |
 | `BB_GPL_NON_READY` | =0/1 (default 1): allow Graphics Pipeline Library (GPL) stage libraries and LinkFast for non-Ready all-V2 pipelines while preserving static color_spec constants on non-Ready FS libraries; =0 keeps monolithic compilation for non-Ready pipelines |

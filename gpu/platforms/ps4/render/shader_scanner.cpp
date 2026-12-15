@@ -1209,6 +1209,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
             }
         }
 
+        index_cache.SetDriverWarmed(stats.driver_warmed);
         stats.wall_ms = BbTime::MillisecondsSince(t_start);
         LOG_INFO(Render,
                  "ShaderScanner: cache_hit=1 (fossilize=1, mmap={}, driver_warmed={}), indexed {} "
@@ -1685,8 +1686,10 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                     }
                     return false;
                 }
+                const bool compile_libs =
+                    options.compile_stage_libraries && options.gpl_manager != nullptr;
                 bool lib_ok = true;
-                if (options.compile_stage_libraries) {
+                if (compile_libs) {
                     const auto t_lib = std::chrono::steady_clock::now();
                     lib_ok = CompileGplStageLibrary(
                         options, prog.hash, GcnV2::Spirv::Stage::Vertex, sh, vres.subgroup_size,
@@ -1698,7 +1701,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                         std::memory_order_relaxed);
                 }
                 if (lib_ok) {
-                    if (options.compile_stage_libraries) {
+                    if (compile_libs) {
                         pre_raster_compiled.fetch_add(1, std::memory_order_relaxed);
                     }
                     if (options.use_spirv_cache) {
@@ -1774,12 +1777,14 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                     }
                     return false;
                 }
+                const bool compile_libs =
+                    options.compile_stage_libraries && options.gpl_manager != nullptr;
                 std::vector<u64> compiled_cspec_hashes;
-                bool any_lib_ok = !options.compile_stage_libraries;
+                bool any_lib_ok = !compile_libs;
                 for (const auto& [cspec_hash, cspec_opt] : fs_color_specs) {
                     const ColorSpecArray* spec_ptr = cspec_opt.has_value() ? &*cspec_opt : nullptr;
                     bool lib_ok = true;
-                    if (options.compile_stage_libraries) {
+                    if (compile_libs) {
                         const auto t_lib = std::chrono::steady_clock::now();
                         lib_ok = CompileGplStageLibrary(options, prog.hash, prog.stage, sh,
                                                         fres.subgroup_size, sample_shading,
@@ -1792,7 +1797,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
                     }
                     if (lib_ok) {
                         any_lib_ok = true;
-                        if (options.compile_stage_libraries) {
+                        if (compile_libs) {
                             fragment_shader_compiled.fetch_add(1, std::memory_order_relaxed);
                         }
                         if (cspec_hash != 0ULL) {
@@ -2668,6 +2673,7 @@ PrecompileStats ShaderScanner::RunStartupPrecompile(const PrecompileOptions& opt
         if (options.compile_stage_libraries && spirv_saved > 0) {
             stats.driver_warmed =
                 SaveDriverWarmedStamp(driver_warmed_path, cache_key, options, spirv_saved);
+            GplSpirvIndexedCache::Global().SetDriverWarmed(stats.driver_warmed);
         }
     }
 
