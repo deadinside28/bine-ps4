@@ -1075,6 +1075,60 @@ int main() {
                "MultiDraw=1 PS generates: " + err.reason + " " + err.detail);
         ValidateSpirvModule(ps_w_on, "Ready_PS_MultiDraw_1");
         Expect(ps_w_on != ps_w_off, "MultiDraw=1 PS differs from MultiDraw=0 PS");
+
+        // Regression: multistage Ready VS must mask draw_id with DynamicColorSpecRowMask (0x3FFFF)
+        // when BB_GPL_FS_DYNAMIC_SPEC=1 and BB_V2_READY_UNIFIED_FS_MULTISTAGE=1, otherwise upper
+        // packed color-spec bits multiply the row stride and cause an SQC GPUVM page fault.
+        auto has_u32_const = [](const std::vector<u32>& words, u32 val) {
+            for (size_t i = 5; i < words.size();) {
+                const u32 wc = words[i] >> 16;
+                const u32 op = words[i] & 0xFFFFu;
+                if (wc == 0) break;
+                if (op == u32(spv::Op::OpConstant) && wc == 4 && words[i + 3] == val) {
+                    return true;
+                }
+                i += wc;
+            }
+            return false;
+        };
+        Spirv::ReadyInfo r_ms = r_off;
+        r_ms.multistage = true;
+        Spirv::ReadyInfo r_ms_md = r_on;
+        r_ms_md.multistage = true;
+        {
+            ScopedEnv dyn_env("BB_GPL_FS_DYNAMIC_SPEC", "1");
+            ScopedEnv ms_env("BB_V2_READY_UNIFIED_FS_MULTISTAGE", "1");
+            std::vector<u32> ms_vs, ms_vs_md;
+            Expect(Spirv::Generate(vs_ir, vs_cfg, vs_plan, Spirv::Stage::Vertex, ms_vs, &err,
+                                   nullptr, 64u, nullptr, nullptr, nullptr, 65535u, &vs, nullptr,
+                                   0u, false, false, nullptr, nullptr, nullptr, false, false, 0u,
+                                   &r_ms),
+                   "Multistage unified FS VS generates: " + err.reason + " " + err.detail);
+            ValidateSpirvModule(ms_vs, "Ready_VS_Multistage_UnifiedFs");
+            Expect(has_u32_const(ms_vs, 0x3FFFFu),
+                   "Multistage Ready VS masks draw_id with DynamicColorSpecRowMask (0x3FFFF)");
+
+            Expect(Spirv::Generate(vs_ir, vs_cfg, vs_plan, Spirv::Stage::Vertex, ms_vs_md, &err,
+                                   nullptr, 64u, nullptr, nullptr, nullptr, 65535u, &vs, nullptr,
+                                   0u, false, false, nullptr, nullptr, nullptr, false, false, 0u,
+                                   &r_ms_md),
+                   "Multistage MultiDraw unified FS VS generates: " + err.reason + " " + err.detail);
+            ValidateSpirvModule(ms_vs_md, "Ready_VS_Multistage_MultiDraw_UnifiedFs");
+            Expect(has_u32_const(ms_vs_md, 0x3FFFFu),
+                   "Multistage MultiDraw Ready VS masks draw_id with DynamicColorSpecRowMask");
+        }
+        {
+            ScopedEnv dyn_env("BB_GPL_FS_DYNAMIC_SPEC", "1");
+            ScopedEnv ms_env("BB_V2_READY_UNIFIED_FS_MULTISTAGE", "0");
+            std::vector<u32> ms_vs_off;
+            Expect(Spirv::Generate(vs_ir, vs_cfg, vs_plan, Spirv::Stage::Vertex, ms_vs_off, &err,
+                                   nullptr, 64u, nullptr, nullptr, nullptr, 65535u, &vs, nullptr,
+                                   0u, false, false, nullptr, nullptr, nullptr, false, false, 0u,
+                                   &r_ms),
+                   "Multistage legacy FS VS generates: " + err.reason + " " + err.detail);
+            Expect(!has_u32_const(ms_vs_off, 0x3FFFFu),
+                   "Multistage Ready VS omits DynamicColorSpecRowMask when unified FS is off");
+        }
     }
 
     // Semantic-ID interpolant locations: VS PARAM0/PARAM1 mapped to semantics 5/2 match FS inputs.

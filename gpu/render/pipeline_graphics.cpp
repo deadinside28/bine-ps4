@@ -20,6 +20,7 @@
 #include "render/gpl_pipeline_cache.h"
 #include "render/pipeline_gpl.h"
 #include "render/pipeline_rendering_formats.h"
+#include "render/ready_color_spec.h"
 #include "bine_dev_inspector.h"
 #include "render/scheduler.h"
 #include "render/shader_stats.h"
@@ -519,7 +520,7 @@ void GraphicsPipeline::Build(std::span<const Shader::RuntimeInfo, MaxShaderStage
     std::array<vk::SpecializationMapEntry, Shader::AbiV2::SpecConstantCount> spec_entries{};
     vk::SpecializationInfo fragment_spec{};
     const bool dyn_ready_fs_spec =
-        BbToggle::GplFsDynamicSpec() && UsesReady() && !IsMultiStageReady() &&
+        UsesDynamicReadyFsColorSpec(UsesReady(), IsMultiStageReady()) &&
         V2Ready::GpuFlatPrepUsable();
     if (!dyn_ready_fs_spec && (v2_fragment || Shader::AbiV2::Enabled()) &&
         stages[u32(Shader::SwStage::Fragment)] &&
@@ -901,7 +902,8 @@ bool GraphicsPipeline::BuildWithGpl(GplManager& gpl_manager,
         has_fs ? (UsesReady() ? ShaderV2::StageHash(stages[kFs]->pgm_hash, kFs, fs_stage_state)
                               : key.stage_hashes[kFs])
                : 0ull;
-    const bool dyn_fs_spec = (UsesReady() && BbToggle::GplFsDynamicSpec()) || !has_fs;
+    const bool dyn_fs_spec =
+        UsesDynamicReadyFsColorSpec(UsesReady(), is_multistage) || !has_fs;
     GplFragmentShaderDesc fs_desc{
         .fs_module = has_fs ? modules[kFs] : vk::ShaderModule{},
         .fs_subgroup_size =

@@ -318,9 +318,7 @@ bool GplSpirvIndexedCache::ReadAtLocked(size_t index, GplSpirvEntryRef& out_ref,
         return false;
     }
     const MappedFile& file = files_[rec.file_index];
-    const bool use_spec =
-        (rec.has_spec_constants != 0u) &&
-        !(rec.stage == GplSpirvCacheEntry::StageFragment && BbToggle::GplFsDynamicSpec());
+    const bool use_spec = (rec.has_spec_constants != 0u);
 
     out_ref.stage = rec.stage;
     out_ref.sample_shading_enable = rec.sample_shading_enable != 0u;

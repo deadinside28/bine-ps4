@@ -507,7 +507,8 @@ Sirit::Id Ps4SpirvContext::ReadyRowBdaInline() {
                                            : module_.OpLoad(u32_type, ready_md_row_io_var_);
         }
         const auto pushed = ReadyCompactWord(12);
-        if (ready_->multistage || bb_env_off("BB_GPL_FS_DYNAMIC_SPEC")) {
+        const bool unified_fs_ms = !bb_env_off("BB_V2_READY_UNIFIED_FS_MULTISTAGE");
+        if ((ready_->multistage && !unified_fs_ms) || bb_env_off("BB_GPL_FS_DYNAMIC_SPEC")) {
             return pushed;
         }
         const auto no_row = ConstU32(Shader::AbiV2::ReadyCompactNoRow);

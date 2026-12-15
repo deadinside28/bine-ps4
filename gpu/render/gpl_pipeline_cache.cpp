@@ -137,7 +137,7 @@ namespace {
     out.vs_subgroup_size = e.vs_subgroup_size;
     out.fs_subgroup_size = e.fs_subgroup_size;
 
-    const bool use_fs_spec = !BbToggle::GplFsDynamicSpec() && (e.fs_key.has_spec_constants != 0u);
+    const bool use_fs_spec = (e.fs_key.has_spec_constants != 0u);
     out.fs_key.fs_hash = e.fs_key.fs_hash;
     out.fs_key.color_spec_hash = use_fs_spec ? e.fs_key.color_spec_hash : 0ull;
     out.fs_key.rasterization_samples =

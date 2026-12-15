@@ -139,9 +139,12 @@ BineGpuGplPreRasterKey ToAbiPrKey(const GplPreRasterKey& k) noexcept {
 
 GplFragmentShaderKey NormalizeFsKey(const GplFragmentShaderKey& k) noexcept {
     GplFragmentShaderKey out = k;
-    if (BbToggle::GplFsDynamicSpec() || !out.has_spec_constants) {
+    // Callers already set has_spec_constants=false for dynamic-spec Ready FS libraries and
+    // has_spec_constants=true for static-spec non-Ready GPL FS libraries (BB_GPL_NON_READY=1).
+    // Preserving out.has_spec_constants here ensures non-Ready FS modules (e.g. display copy
+    // passes with CB_COMP_SWAP=BGRA) keep their SpecId 0..55 specialization constants.
+    if (!out.has_spec_constants) {
         out.color_spec_hash = 0;
-        out.has_spec_constants = false;
     }
     return out;
 }

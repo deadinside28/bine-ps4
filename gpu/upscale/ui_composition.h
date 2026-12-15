@@ -62,6 +62,45 @@ inline uint32_t EdgeParam(float edge_x, float edge_y, bool y_down) {
     return std::max(2u, q(edge_x, 65535.0f) << 16 | q(edge_y, 32767.0f) << 1) | (y_down ? 1u : 0u);
 }
 
+// Per-draw UI edge stretch decision shared by inline (Rasterizer::UiEdgeStretch) and D1
+// (GameVkDirect) paths. Full-screen pictures (e.g. 2048x1024 title art), font glyph atlases
+// (2048x2048), stencil-masked UI, clip-disabled draws, and motion-vector draws keep their
+// 16:9 proportions (returns 0). Non-masked full-screen fills/fades snap their 16:9 corners
+// to any non-16:9 output aspect ratio (21:9, 16:10, 4:3, etc.).
+struct EdgeStretchInput {
+    uint32_t output_width = 0;
+    uint32_t output_height = 0;
+    bool native_ui = false;
+    bool native_viewport = false;
+    bool clip_disabled = false;
+    bool motion_vectors = false;
+    bool stencil_active = false;
+    bool allow_big_textures = false;
+    bool has_primary_texture = false;
+    bool primary_texture_known = true;
+    uint32_t primary_tex_width = 0;
+    uint32_t primary_tex_height = 0;
+    bool y_down = false;
+};
+
+inline uint32_t DrawEdgeParam(const EdgeStretchInput& in) noexcept {
+    if (!in.native_ui || !in.native_viewport || in.clip_disabled || in.motion_vectors ||
+        in.stencil_active || in.output_width == 0 || in.output_height == 0) {
+        return 0u;
+    }
+    const auto edges = ScreenEdges(in.output_width, in.output_height);
+    if (edges[0] >= 1.0f && edges[1] >= 1.0f) {
+        return 0u;
+    }
+    if (in.has_primary_texture && !in.allow_big_textures) {
+        if (!in.primary_texture_known || in.primary_tex_width >= 2048u ||
+            in.primary_tex_height >= 2048u) {
+            return 0u;
+        }
+    }
+    return EdgeParam(edges[0], edges[1], in.y_down);
+}
+
 // Tracks whether the off-screen UI image still holds the latest UI across frames where the guest
 // only re-presents its display buffer without redrawing UI (e.g., title/menu idle loops).
 struct PersistentRedirect {
